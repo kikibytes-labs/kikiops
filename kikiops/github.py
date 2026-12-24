@@ -29,10 +29,13 @@ def gh_json(args):
     return json.loads(p.stdout)
 
 def normalize(pr):
-    if not SHA.fullmatch(pr.get("headRefOid","")) or not SHA.fullmatch(pr.get("baseRefOid","")):
+    if not isinstance(pr,dict) or any(not isinstance(pr.get(k),str) or not SHA.fullmatch(pr[k]) for k in ("headRefOid","baseRefOid")):
         raise ValueError("GitHub did not provide exact base and head SHAs")
+    raw_checks=pr.get("statusCheckRollup")
+    if raw_checks is not None and (not isinstance(raw_checks,list) or any(not isinstance(c,dict) for c in raw_checks)):
+        raise ValueError("Malformed PR status-check evidence")
     checks = [{k: c.get(k) for k in ("__typename","name","context","workflowName","status","state","conclusion","detailsUrl","targetUrl")} 
-              for c in (pr.get("statusCheckRollup") or [])]
+              for c in (raw_checks or [])]
     checks.sort(key=lambda x: json.dumps(x,sort_keys=True))
     return {**{k:pr.get(k) for k in FIELDS.split(",") if k != "statusCheckRollup"},"checks":checks}
 
@@ -50,15 +53,19 @@ def sync(queue, project):
         raise RuntimeError("PR intake may be incomplete; no changes applied")
     seen = set()
     count = 0
+    normalized=[]
     for pr in records:
         evidence = normalize(pr)
-        if evidence["baseRefName"] != project.base or type(evidence["number"]) is not int:
-            raise ValueError("Unexpected PR identity")
-        seen.add(evidence["number"])
+        number=evidence["number"]
+        if evidence["baseRefName"] != project.base or type(number) is not int or number<1 or number in seen:
+            raise ValueError("Unexpected or duplicate PR identity")
+        seen.add(number)
+        normalized.append(evidence)
+    for evidence in normalized:
         key = key_for(evidence)
         _,new = queue.enqueue(project.name,"reviewer",key,"P2",
                               f"Review PR #{evidence['number']}: {evidence['title']}",
-                              {"kind":"pr","repository":project.repository,"evidence":evidence})
+                              {"kind":"pr","repository":project.repository,"evidence":evidence},revive_unstarted=True)
         queue.supersede(project.name,evidence["number"],key)
         count += new
     # Closure handling prevents stale ready jobs from being reviewed.

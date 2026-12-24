@@ -9,16 +9,19 @@
 <header><div class="logo"><div class="mark">K</div><div><h1>KikiOps</h1><p class="muted">Engineering operations</p></div></div><span class="badge">Local · read-only</span></header>
 <main><section id="unlock" class="unlock"><h2>Unlock local dashboard</h2><p class="muted">Paste the private access token printed in the terminal when this dashboard started.</p><form id="unlock-form"><label for="access-token">Access token</label><input id="access-token" type="password" autocomplete="off" spellcheck="false" required><button type="submit">Unlock</button></form><p id="auth-error" class="auth-error muted" role="status" aria-live="polite"></p></section><div id="workspace" hidden><section class="health"><div><h2>Control Center</h2><p id="health" class="muted">Loading local queue…</p></div><div><button id="refresh">Refresh</button> <button id="lock">Lock</button></div></section>
 <section class="stats" aria-label="Queue counts" id="stats"></section><div class="layout"><section class="panel"><div class="heading"><h2>Work queue</h2><select aria-label="Filter task status" id="filter"><option value="">All statuses</option><option>ready</option><option>running</option><option>waiting_ci</option><option>waiting_owner</option><option>complete</option><option>failed</option><option>interrupted</option><option>superseded</option></select></div><div class="table"><table><thead><tr><th>Task</th><th>Priority</th><th>Status</th></tr></thead><tbody id="tasks"></tbody></table></div></section>
-<section class="panel"><div class="heading"><h2>Activity</h2></div><div id="events"></div></section></div><footer>Task metadata stays on this machine. Use the CLI to inspect private reports. Pause, resume, retry and intake are managed through the CLI. A task report is not a release or merge approval.</footer></div></main>
+<section class="panel"><div class="heading"><h2>Agent queues</h2></div><div id="roles"></div><div class="heading" style="margin-top:20px"><h2>Activity</h2></div><div id="events"></div></section></div><footer>Task metadata stays on this machine. Use the CLI to inspect private reports. Pause, resume, retry and intake are managed through the CLI. A task report is not a release or merge approval.</footer></div></main>
 <script>
 let data;
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};
 const statusName=s=>s.replaceAll('_',' ');
 function render(){
 const c=data.counts, health=document.querySelector('#health');health.textContent=data.paused?'Dispatch paused — inspect CLI status for details':(c.running||0)>0?'Task execution recorded in queue':'Dispatch enabled · no task recorded running';
+if(data.recovery_pending){health.textContent='Recovery required — verify abandoned workers have stopped before resuming.'}
 if(data.controller_observed_at){health.textContent+=' · Last recorded: '+data.controller_state+' '+new Date(Number(data.controller_observed_at)*1000).toLocaleString();}
+if(data.controller_stop_reason){health.textContent+=' · '+data.controller_stop_reason;}
 const stats=document.querySelector('#stats');stats.replaceChildren();for(const [label,n] of [['Ready',c.ready||0],['Running',c.running||0],['Waiting',(c.waiting_ci||0)+(c.waiting_owner||0)],['Complete',c.complete||0],['Needs attention',(c.failed||0)+(c.interrupted||0)],['Model dispatches (24h)',data.dispatches_last_24h||0],['Local dispatches (24h)',data.local_dispatches_last_24h||0]]){const e=el('div',undefined,'metric');e.append(el('span',label,'muted'),el('b',n));stats.append(e)}
 const tbody=document.querySelector('#tasks');tbody.replaceChildren();const selected=document.querySelector('#filter').value;const ts=data.tasks.filter(t=>!selected||t.status===selected);for(const t of ts){const tr=el('tr'),task=el('td'),pri=el('td'),st=el('td');task.append(el('span','#'+t.id+' '+t.title,'task'),el('span',t.project+' · '+t.role,'muted'));if(t.has_report)task.append(el('p','Private report available via CLI: report '+t.id,'muted'));pri.append(el('span',t.severity,'badge'));st.append(el('span',statusName(t.status),'badge '+t.status));tr.append(task,pri,st);tbody.append(tr)}if(!ts.length){const tr=el('tr'),td=el('td','No tasks match this view.','muted');td.colSpan=3;tr.append(td);tbody.append(tr)}
+const roles=document.querySelector('#roles');roles.replaceChildren();for(const r of data.roles||[]){const item=el('div',undefined,'event');item.append(el('strong',r.role),el('p',r.running+' running · '+r.ready+' ready · '+r.waiting+' waiting','muted'));roles.append(item)}if(!roles.children.length)roles.append(el('p','No active agent queues.','muted'));
 const events=document.querySelector('#events');events.replaceChildren();for(const e of data.events.slice(0,20)){const item=el('div',undefined,'event'),row=el('div',undefined,'event-row');row.append(el('strong',statusName(e.kind)),el('span',new Date(e.created*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),'muted'));item.append(row);if(e.task_id)item.append(el('p','Task #'+e.task_id,'muted'));events.append(item)}if(!data.events.length)events.append(el('p','No recorded activity.','muted'))
 }
 
@@ -27,7 +30,7 @@ const unlock=document.querySelector("#unlock"),workspace=document.querySelector(
 function lock(message=""){
   generation++;accessToken="";data=undefined;field.value="";refreshing=false;
   workspace.hidden=true;unlock.hidden=false;error.textContent=message;
-  for(const id of ["stats","tasks","events"])document.getElementById(id).replaceChildren();
+  for(const id of ["stats","tasks","events","roles"])document.getElementById(id).replaceChildren();
   document.querySelector("#health").textContent="Dashboard locked.";
 }
 async function refresh(){

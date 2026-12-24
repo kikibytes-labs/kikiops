@@ -57,3 +57,6 @@ tests/test_host_security.py
 kikiops/providers.py
 tests/test_providers.py
 docs/agent-adapters.md
+tests/test_continuity.py
+kikiops/dependencies.py
+tests/test_dependencies.py

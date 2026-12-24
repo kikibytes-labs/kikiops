@@ -36,6 +36,8 @@ def parser():
     doctor.add_argument("--check-login",action="store_true",help="Explicitly check Codex login status (no model invocation)")
     doctor.add_argument("--check-claude-login",action="store_true",help="Explicitly check Claude subscription login mode (no model invocation)")
     sub.add_parser("provider-plan",help="Inspect configured project/role agent mappings without calling any agent")
+    dep=sub.add_parser("dependency-plan",help="Read-only exact local dependency scope inventory; no upgrade or model calls")
+    dep.add_argument("project");dep.add_argument("head");dep.add_argument("--base")
     host=sub.add_parser("host-check",help="Read only local security metadata, no credentials or remote requests")
     host.add_argument("--state",type=Path,default=Path("~/.local/state/kikiops"),help="Explicit intended state directory; does not load config contents")
     host.add_argument("--check-filevault",action="store_true",help="Read macOS boot FileVault status only")
@@ -100,7 +102,7 @@ def parser():
     report=sub.add_parser("report",help="Explicitly show a private stored task report in the local terminal")
     report.add_argument("task",type=int)
     sub.add_parser("pause")
-    sub.add_parser("resume")
+    resume=sub.add_parser("resume");resume.add_argument("--acknowledge-recovery",action="store_true",help="Only after verifying abandoned workers and containers have stopped")
     r=sub.add_parser("retry");r.add_argument("task",type=int)
     s=sub.add_parser("dashboard");s.add_argument("--port",type=int,default=8787)
     return p
@@ -166,6 +168,13 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
+        if a.command=="dependency-plan":
+            from .dependencies import inventory
+            project=cfg.projects.get(a.project)
+            if not project:raise ValueError("Project not allowlisted")
+            try:report=inventory(project,a.head,a.base)
+            except subprocess.TimeoutExpired:raise ValueError("Local dependency inventory timed out; no scope certified") from None
+            print(json.dumps(report,indent=2));return 0
         if a.command=="provider-plan":
             rows=[{"project":project.name,"role":role,"provider":name,"operator_opt_in":provider_authorized(cfg,name)}
                   for project in cfg.projects.values() for role in project.roles for name in [provider_for(project,role)]]
@@ -210,7 +219,7 @@ def main(argv=None):
         try:
             if a.command=="status":
                 s=q.snapshot()
-                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"local_dispatches_last_24h":s["local_dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],
+                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"local_dispatches_last_24h":s["local_dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],"controller_stop_reason":s["controller_stop_reason"],"recovery_pending":s["recovery_pending"],
                                   "tasks":[{k:t[k] for k in ("id","project","role","title","severity","status")} for t in s["tasks"]]},indent=2))
             elif a.command=="report":
                 row=q.db.execute("SELECT result FROM tasks WHERE id=?",(a.task,)).fetchone()
@@ -269,7 +278,7 @@ def main(argv=None):
                         count,blocked=ingest(q,cfg)
                         print(json.dumps({"new_tasks":count,"blocked_sources":len(blocked)}))
                     except Pause as error:
-                        q.control("pause_reason",str(error));q.control("paused","1")
+                        q.pause(str(error))
                         print("GitHub intake quota blocked; inspect privately.");return 1
             elif a.command=="service-plan":
                 print(f"Private LaunchAgent plan: {save_plan(cfg,Path(a.config))}")
@@ -285,11 +294,12 @@ def main(argv=None):
                     signal.signal(signal.SIGTERM,previous)
                 print(f"Dispatched {n} task(s); {why}")
             elif a.command=="pause":
-                q.control("pause_reason","Operator requested pause after active task");q.control("paused","1")
+                q.pause("Operator requested pause after active task")
                 print("Paused new dispatch; active analysis is not cancelled")
             elif a.command=="resume":
                 with controller_lock(cfg.state):
-                    q.control("pause_reason","");q.control("paused","0")
+                    q.recover()
+                    q.resume(acknowledge_recovery=a.acknowledge_recovery)
                 print("Dispatch enabled; run controller explicitly")
             elif a.command=="retry":
                 with controller_lock(cfg.state):q.retry(a.task)

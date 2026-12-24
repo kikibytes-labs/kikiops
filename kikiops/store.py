@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,8 +16,8 @@ class Queue:
         private_state(state)
         self.state = state
         dbpath=state/"queue.sqlite"
-        for path in (dbpath,state/"queue.sqlite-wal",state/"queue.sqlite-shm"):
-            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_mode&0o077)):
+        for path in (dbpath,state/"queue.sqlite-wal",state/"queue.sqlite-shm",state/"queue.sqlite-journal"):
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid!=os.getuid() or path.stat().st_nlink!=1 or path.stat().st_mode&0o077)):
                 raise ValueError("Queue files must be private regular files")
         try:
             fd=os.open(dbpath,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -67,7 +68,7 @@ class Queue:
         self.db.execute("INSERT INTO events(task_id,kind,message,created) VALUES(?,?,?,?)",
                         (task_id, kind, message, time.time()))
 
-    def enqueue(self, project, role, key, severity, title, payload):
+    def enqueue(self, project, role, key, severity, title, payload, *, revive_unstarted=False):
         if severity not in SEVERITY or not key or not title:
             raise ValueError("Invalid task")
         now = time.time()
@@ -78,7 +79,19 @@ class Queue:
             row = self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?", (project,key)).fetchone()
             if cur.rowcount:
                 self.event("queued", title, row["id"])
-            return row["id"], bool(cur.rowcount)
+                return row["id"], True
+            if revive_unstarted:
+                # Only rediscovered evidence that never began dispatch may be revived.
+                # Completed, failed, interrupted and previously reviewed jobs stay deduped.
+                revived=self.db.execute("""UPDATE tasks SET status='ready',updated=?,
+                    role=?,severity=?,rank=?,title=?,payload=?
+                    WHERE id=? AND status='superseded' AND result IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM events WHERE task_id=tasks.id AND kind='started')""",
+                    (now,role,severity,SEVERITY[severity],title,json.dumps(payload),row["id"]))
+                if revived.rowcount:
+                    self.event("requeued","Previously unstarted evidence is current again",row["id"])
+                    return row["id"],True
+            return row["id"],False
 
     def control(self, key, value=None):
         if value is not None:
@@ -86,6 +99,27 @@ class Queue:
                             (key, str(value)))
         row = self.db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def pause(self, reason, *, recovery=False):
+        with self.transaction():
+            self._pause_locked(reason,recovery=recovery)
+
+    def _pause_locked(self, reason, *, recovery=False):
+        if recovery:self.control("recovery_pending","1")
+        # Preserve the more serious crash gate across subsequent pauses.
+        if self.control("recovery_pending")=="1":
+            reason="Previous execution interrupted by unexpected controller exit; verify cleanup"
+        self.control("pause_reason",reason)
+        self.control("paused","1")
+        self.event("paused",reason)
+
+    def resume(self, *, acknowledge_recovery=False):
+        with self.transaction():
+            if self.control("recovery_pending")=="1" and not acknowledge_recovery:
+                raise ValueError("Inspect abandoned workers/containers and acknowledge recovery before resuming")
+            self.control("recovery_pending","0")
+            self.control("pause_reason","")
+            self.control("paused","0")
 
     def usage_count(self, now=None):
         now = time.time() if now is None else now
@@ -108,9 +142,7 @@ class Queue:
                      OR (COALESCE(json_extract(payload,'$.kind'),'')!='local_validation' AND ?))
                     ORDER BY rank,id LIMIT 1""",(local_allowed,model_allowed)).fetchone()
             if row and daily_limit is not None and self.usage_count() >= daily_limit:
-                self.control("pause_reason", "Rolling 24-hour dispatch cap reached")
-                self.control("paused", "1")
-                self.event("paused", "Rolling 24-hour dispatch cap reached")
+                self._pause_locked("Rolling 24-hour dispatch cap reached")
                 return None
             if row:
                 self.db.execute("UPDATE tasks SET status='running',updated=? WHERE id=?", (time.time(),row["id"]))
@@ -123,7 +155,7 @@ class Queue:
                 return dict(row)
         return None
 
-    def finish(self, task_id, status, result):
+    def finish(self, task_id, status, result, *, pause_reason=None):
         if status not in STATES or status in ("ready","running"):
             raise ValueError("Invalid terminal or waiting state")
         with self.transaction():
@@ -132,6 +164,7 @@ class Queue:
             if cur.rowcount != 1:
                 raise RuntimeError("Task no longer running")
             self.event(status, str(result.get("summary",""))[:500],task_id)
+            if pause_reason is not None:self._pause_locked(pause_reason)
 
     def finish_proposal(self, task_id, report, manifest):
         """Atomically record a proposal and queue its separate reviewer task."""
@@ -197,10 +230,17 @@ class Queue:
 
     def recover(self):
         with self.transaction():
-            rows = self.db.execute("SELECT id FROM tasks WHERE status='running'").fetchall()
+            rows = self.db.execute("""SELECT id,
+                EXISTS(SELECT 1 FROM usage WHERE task_id=tasks.id)
+                OR EXISTS(SELECT 1 FROM local_usage WHERE task_id=tasks.id) AS reserved
+                FROM tasks WHERE status='running'""").fetchall()
             for row in rows:
                 self.db.execute("UPDATE tasks SET status='interrupted',updated=? WHERE id=?", (time.time(),row["id"]))
                 self.event("interrupted","Previous controller exited; explicit retry required.",row["id"])
+            if any(row["reserved"] for row in rows):
+                # A SIGKILL or OS crash may leave an external CLI or container
+                # alive. Never silently start another paid-capable execution.
+                self._pause_locked("Unconfirmed abandoned execution",recovery=True)
             return len(rows)
 
     def retry(self, task_id):
@@ -223,13 +263,17 @@ class Queue:
                     self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?",(time.time(),row["id"]))
                     self.event("superseded","Issue changed, closed, or no longer opted in",row["id"])
 
-    def heartbeat(self,state):
-        self.control("controller_state",state)
-        self.control("controller_observed_at",str(time.time()))
+    def heartbeat(self,state,stop_reason=None):
+        with self.transaction():
+            self.control("controller_state",state)
+            self.control("controller_observed_at",str(time.time()))
+            self.control("controller_stop_reason",stop_reason or "")
 
     def snapshot_marker(self):
         return {"controller_state":self.control("controller_state") or "unknown",
-                "controller_observed_at":self.control("controller_observed_at")}
+                "controller_observed_at":self.control("controller_observed_at"),
+                "controller_stop_reason":self.control("controller_stop_reason") or None,
+                "recovery_pending":self.control("recovery_pending")=="1"}
 
     def supersede(self, project, number, keep_key):
         # Only non-running PR review tasks belonging to the same exact PR.
@@ -250,7 +294,7 @@ class Queue:
 
 def private_state(state: Path):
     state.mkdir(parents=True,exist_ok=True,mode=0o700)
-    if state.is_symlink() or not state.is_dir() or state.stat().st_mode&0o077:
+    if state.is_symlink() or not state.is_dir() or state.stat().st_uid!=os.getuid() or state.stat().st_mode&0o077:
         raise ValueError("Controller state directory must be private (0700)")
     return state
 
@@ -259,6 +303,9 @@ def controller_lock(state: Path):
     private_state(state)
     fd = os.open(state / "controller.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o077:
+            raise ValueError("Controller lock must be private and regular")
         try:
             fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

@@ -2,7 +2,27 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.10.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.11.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+
+## Queue continuity and recovery
+
+Unstarted PR/issue evidence that becomes current again is requeued once, without replaying completed or previously dispatched work. The controller drains independently eligible tasks even when another waits for CI or owner input. Session and rolling usage limits, an operator pause, and a genuine provider quota failure are deliberate stop conditions.
+
+After an **unexpected** controller exit with a reserved execution still running, the next controller marks that task interrupted and persists a recovery gate. Verify that **all abandoned agent processes and local validation containers have stopped**, and inspect private receipt/snapshot cleanup before:
+
+```sh
+python3 -m kikiops --config /path/to/private/config.json resume --acknowledge-recovery
+```
+
+Then start an explicitly authorized session. This does not retry the interrupted task, refund its reservation, or guarantee process cleanup. Retry it only by explicit choice after inspection. No automatic process kill, restart or usage-limit reset. The dashboard shows active role queues and recorded stop reasons (not live process proof).
+
+## No-cost dependency scope triage
+
+```sh
+python3 -m kikiops --config /path/to/private/config.json dependency-plan PROJECT FULL_HEAD_SHA --base FULL_BASE_SHA
+```
+
+This read-only local command inventories recognized manifests, lockfiles and checksum/requirements files from exact committed Git trees. With a base, it lists files changed between the two snapshots, including deleted manifests and locks, and counts other changed paths. It supports common Node, Python, Dart, JVM, Go, Rust, Ruby, PHP, Swift, .NET and Deno conventions. Detection is heuristic, not a complete dependency graph; generated, renamed or nonstandard manifests require manual review. It never runs a package manager, resolves packages, queries advisories, downloads revisions, changes the worktree, dispatches an agent or certifies risk. Review actual versions, upstream evidence, usage, peer/SDK constraints and test coverage before any dependency PR. Package upgrades and lockfile mutation remain outside automated proposal scope.
 
 ## Start locally (no AI calls)
 
@@ -139,7 +159,7 @@ launchctl print "gui/$(id -u)/com.kikiops.controller"
 launchctl bootout "gui/$(id -u)/com.kikiops.controller"
 ```
 
-Do not run foreground and background controllers together. A clean stop or hard allowance cap is not automatically restarted. Pause from the CLI to finish the active unit before stopping; an abrupt stop may interrupt active work. After inspecting the cause and available allowance, resume manually and explicitly start a new authorized session. The dashboard and CLI report the last recorded queue state and timestamp, not proof of a live process. This plan is offline-tested; deployment on the target Mac is not yet verified.
+Do not run foreground and background controllers together. A clean stop or hard allowance cap is not automatically restarted. Unexpected abandoned reserved execution requires explicit recovery acknowledgment as described above. Pause from the CLI to finish the active unit before stopping; an abrupt stop may interrupt active work. After inspecting the cause and available allowance, resume manually and explicitly start a new authorized session. The dashboard and CLI report the last recorded queue state and timestamp, not proof of a live process. This plan is offline-tested; deployment on the target Mac is not yet verified.
 
 ## Local validation without GitHub Actions
 

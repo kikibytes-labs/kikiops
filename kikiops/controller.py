@@ -48,43 +48,45 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
         raise ValueError("Local-only drain requires explicit local queue opt-in and no model/intake/watch")
     local_limit=config.daily_max_local_jobs if config.local_validation_queue_enabled and local_runner is not None else None
     processed=0;next_sync=0.0;blocked=set()
+    stop_reason="controller interrupted"
+    def stop(reason):
+        nonlocal stop_reason
+        stop_reason=reason
+        return processed,reason
     with controller_lock(queue.state):
         queue.recover()
         queue.heartbeat("starting")
         try:
             while background or processed<config.max_jobs:
                 if queue.control("paused")=="1":
-                    return processed,"paused"
+                    return stop("paused")
                 if background and queue.usage_count() >= config.daily_max_jobs:
-                    queue.control("pause_reason","Rolling 24-hour dispatch cap reached")
-                    queue.control("paused","1")
-                    queue.event("paused","Rolling 24-hour dispatch cap reached")
-                    return processed,"paused"
+                    queue.pause("Rolling 24-hour dispatch cap reached")
+                    return stop("paused")
                 if intake and time.monotonic() >= next_sync:
                     queue.heartbeat("intake")
                     try:
                         _,blocked=ingest(queue,config,blocked)
                     except Pause as error:
-                        queue.control("pause_reason",str(error));queue.control("paused","1")
-                        queue.event("paused",str(error))
-                        return processed,"intake quota blocked"
+                        queue.pause(str(error))
+                        return stop("intake quota blocked")
                     next_sync=time.monotonic()+config.poll_seconds
                 task=queue.claim(config.daily_max_jobs if live else None,local_limit=local_limit,model_allowed=not local_only)
                 if task is None:
                     if queue.control("paused")=="1":
-                        return processed,"paused"
+                        return stop("paused")
                     sources={(p.name,kind) for p,kind,_ in intake_sources(config)} if intake else set()
                     if local_only:
-                        return processed,"local queue capped" if queue.local_ready_count() else "local queue exhausted"
+                        return stop("local queue capped" if queue.local_ready_count() else "local queue exhausted")
                     if sources and sources<=blocked:
-                        return processed,"all intake sources blocked"
+                        return stop("all intake sources blocked")
                     if queue.local_ready_count() and not sources:
-                        return processed,"local validation pending approval or capacity"
+                        return stop("local validation pending approval or capacity")
                     if watch:
                         queue.heartbeat("idle")
                         sleep(config.poll_seconds)
                         continue
-                    return processed,"queue exhausted"
+                    return stop("queue exhausted")
                 processed+=1
                 queue.heartbeat("dispatching")
                 is_local=False
@@ -110,16 +112,14 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         queue.finish(task["id"],"failed",{"summary":"Remote evidence unavailable; inspect privately."})
                         continue
                     reason=str(error)
-                    queue.finish(task["id"],"interrupted",{"summary":reason})
-                    queue.control("pause_reason",reason);queue.control("paused","1")
-                    return processed,"paused"
+                    queue.finish(task["id"],"interrupted",{"summary":reason},pause_reason=reason)
+                    return stop("paused")
                 except subprocess.TimeoutExpired:
                     if is_local:
                         queue.finish(task["id"],"waiting_owner",{"summary":"Local validation inspection timed out; inspect privately, no automatic retry"})
                         continue
-                    queue.finish(task["id"],"interrupted",{"summary":"Execution timed out; explicit retry required."})
-                    queue.control("pause_reason","Execution timed out");queue.control("paused","1")
-                    return processed,"paused"
+                    queue.finish(task["id"],"interrupted",{"summary":"Execution timed out; explicit retry required."},pause_reason="Execution timed out")
+                    return stop("paused")
                 except (KeyboardInterrupt,SystemExit):
                     queue.finish(task["id"],"interrupted",{"summary":"Controller stopped by operator"})
                     raise
@@ -127,10 +127,8 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     # Never log raw command output, private issue text or model text from exceptions.
                     queue.finish(task["id"],"failed",{"summary":f"Task failed validation/execution ({type(error).__name__}); inspect local configuration and evidence."})
             if local_only:
-                return processed,"local session job cap reached"
-            queue.control("pause_reason","Configured session job cap reached")
-            queue.control("paused","1")
-            queue.event("paused","Session job cap reached")
-            return processed,"job cap reached"
+                return stop("local session job cap reached")
+            queue.pause("Configured session job cap reached")
+            return stop("job cap reached")
         finally:
-            queue.heartbeat("stopped")
+            queue.heartbeat("stopped",stop_reason)

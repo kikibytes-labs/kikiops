@@ -44,6 +44,7 @@ def sync_issues(queue,project):
             raise ValueError("Issue list did not match requested opt-in label/state")
         accepted.append(record)
     active={r["number"] for r in accepted}
+    if len(active)!=len(accepted):raise ValueError("Duplicate issue identity")
     count=0
     head=None
     for record in accepted:
@@ -65,7 +66,7 @@ def sync_issues(queue,project):
             key=prefix+head
             _,new=queue.enqueue(project.name,project.issue_role,key,project.issue_priority,
                               f"Analyze opted-in issue #{n}",{"kind":"issue","repository":project.repository,
-                              "number":n,"fingerprint":fingerprint,"head":head,"base":project.base,"label":project.issue_label})
+                              "number":n,"fingerprint":fingerprint,"head":head,"base":project.base,"label":project.issue_label},revive_unstarted=True)
             count+=new;keep.add(key)
         queue.supersede_issue(project.name,n,keep)
     for row in queue.db.execute("SELECT payload FROM tasks WHERE project=? AND status IN ('ready','waiting_ci','waiting_owner')",(project.name,)).fetchall():

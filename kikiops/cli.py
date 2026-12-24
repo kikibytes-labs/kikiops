@@ -89,6 +89,8 @@ def parser():
     gate.add_argument("--plan",type=Path,required=True)
     gate.add_argument("--policy",type=Path,required=True)
     sub.add_parser("status")
+    report=sub.add_parser("report",help="Explicitly show a private stored task report in the local terminal")
+    report.add_argument("task",type=int)
     sub.add_parser("pause")
     sub.add_parser("resume")
     r=sub.add_parser("retry");r.add_argument("task",type=int)
@@ -186,6 +188,10 @@ def main(argv=None):
                 s=q.snapshot()
                 print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"local_dispatches_last_24h":s["local_dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],
                                   "tasks":[{k:t[k] for k in ("id","project","role","title","severity","status")} for t in s["tasks"]]},indent=2))
+            elif a.command=="report":
+                row=q.db.execute("SELECT result FROM tasks WHERE id=?",(a.task,)).fetchone()
+                if row is None or row["result"] is None:raise ValueError("No stored report for this task")
+                print(json.dumps(json.loads(row["result"]),indent=2))
             elif a.command=="queue-validation":
                 i,new=enqueue_validation(q,cfg,a.project,a.candidate,a.base,a.approve_plan_digest,
                                          targeted=a.targeted,review_task=a.review_task,priority=a.priority)

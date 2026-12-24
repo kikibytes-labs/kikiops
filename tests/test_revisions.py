@@ -133,7 +133,7 @@ class RevisionTest(unittest.TestCase):
     def test_config_requires_explicit_optional_read(self):
         cfg=self.root/"config.json"
         raw={"state":str(self.q.state),"projects":[{"name":"sample","path":str(self.local)}]}
-        cfg.write_text(json.dumps(raw))
+        cfg.write_text(json.dumps(raw));cfg.chmod(0o600)
         self.assertFalse(load(cfg).projects["sample"].fetch_missing_revisions)
         raw["projects"][0]["fetch_missing_revisions"]=True
         cfg.write_text(json.dumps(raw))

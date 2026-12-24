@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.7.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.8.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -12,7 +12,7 @@ Requirements: Python 3.12+ on macOS/Linux, Git for committed source analysis. Th
 python3 -m kikiops demo --serve
 ```
 
-Open http://127.0.0.1:8787. The fixture processes five tasks: one awaits CI, one awaits owner approval, and three independently complete. Re-running the fixture does not duplicate completed work. Ctrl+C stops the dashboard. Demo queue is stored separately under `~/.local/state/kikiops-demo`.
+Open http://127.0.0.1:8787 in your own browser and paste the ephemeral dashboard access token printed in the interactive terminal. The fixture processes five tasks: one awaits CI, one awaits owner approval, and three independently complete. Re-running the fixture does not duplicate completed work. Lock clears the browser view; Ctrl+C stops the dashboard and invalidates its startup token. Demo queue is stored separately under `~/.local/state/kikiops-demo`.
 
 Run the tests:
 
@@ -30,7 +30,7 @@ cp examples/config.example.json ~/.config/kikiops/config.json
 chmod 600 ~/.config/kikiops/config.json
 ```
 
-Edit the config to point to an explicitly allowlisted local Git repository (any language/framework). Set `repository` to `owner/repo` only if you want GitHub read-only intake. Projects may use different base branches and roles. Keep live analysis, proposal generation and allowance acknowledgment disabled until reviewing the security notes below.
+The application requires owner-only regular config files (0600), outside KikiOps source and managed repositories. Local reviewed generic skill overrides must also be owner-only regular files. Edit the config to point to an explicitly allowlisted local Git repository (any language/framework). Set `repository` to `owner/repo` only if you want GitHub read-only intake. Projects may use different base branches and roles. Keep live analysis, proposal generation and allowance acknowledgment disabled until reviewing the security notes below.
 
 ```sh
 python3 -m kikiops add example correctness "Investigate recovery invariant" --priority P1
@@ -336,7 +336,7 @@ The file is intentionally not shipped, auto-synced, or stored in a public repo. 
 | Model snapshots and optional revision storage | Private disposable Git objects and archives; cleaned on normal exit |
 | Dashboard | Loopback, read-only, no external assets |
 
-Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md) before using any private repository. The default local dashboard is not a multi-user or remotely exposed service. Logs/results may contain private code context: never publish state, config or reports.
+Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md) before using any private repository. The local dashboard requires an ephemeral token generated at startup, stays loopback-only, and exposes only queue metadata and event kinds. Raw payloads, reports, event messages and pause reasons are not served. Inspect a stored report privately with `python3 -m kikiops report TASK_ID` (use the same private config). Do not run the dashboard in redirected or shared terminals, or expose it through tunnels. Lock clears the browser view, not the server token; stop the dashboard to revoke it. Logs/results may contain private code context: never publish state, config or reports. See [local host security](docs/local-host-security.md) before enabling live work.
 
 ## Roadmap
 

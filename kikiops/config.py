@@ -1,5 +1,7 @@
 from __future__ import annotations
 import json
+import os
+import stat
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,12 +50,31 @@ def integer(value, lo, hi, name):
         raise ValueError(f"{name} must be an integer in [{lo}, {hi}]")
     return value
 
+def read_private(path: Path,limit: int)->bytes:
+    """Bounded private regular file read; reject symlinks and special files."""
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except OSError:
+        raise ValueError("Expected an owner-only regular private file") from None
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+            raise ValueError("Expected an owner-only regular private file (0600)")
+        with os.fdopen(fd,"rb",closefd=False) as f:contents=f.read(limit+1)
+        if len(contents)>limit:raise ValueError("Private file exceeds size limit")
+        return contents
+    finally:os.close(fd)
+
 def load(path: Path) -> Config:
-    raw = json.loads(path.read_text())
+    path=path.expanduser().absolute()
+    home=Path(__file__).resolve().parent.parent
+    resolved=path.resolve()
+    if resolved==home or home in resolved.parents:
+        raise ValueError("Operator config must stay outside public source")
+    raw = json.loads(read_private(path,128_000))
     if not isinstance(raw, dict):
         raise ValueError("Configuration must be an object")
     state = Path(raw.get("state", "~/.local/state/kikiops")).expanduser().resolve()
-    home = Path(__file__).resolve().parent.parent
     if state == home or home in state.parents:
         raise ValueError("State must live outside the KikiOps source directory")
     enabled = raw.get("live_analysis", False)
@@ -71,8 +92,6 @@ def load(path: Path) -> Config:
     local_queue = raw.get("local_validation_queue_enabled",False)
     if type(local_queue) is not bool:
         raise ValueError("local_validation_queue_enabled must be a boolean")
-    if local_queue and (path.is_symlink() or not path.is_file() or path.stat().st_mode&0o077):
-        raise ValueError("Queued local execution requires private regular operator config")
     config_dir=path.expanduser().resolve().parent
     projects = {}
     for item in raw.get("projects", []):
@@ -89,6 +108,8 @@ def load(path: Path) -> Config:
             raise ValueError("Invalid base branch")
         if not roles or any(x not in ROLES for x in roles):
             raise ValueError("Invalid role")
+        if root==resolved or root in resolved.parents:
+            raise ValueError("Operator config must stay outside managed projects")
         if root == state or state in root.parents or root in state.parents:
             raise ValueError("Project and controller state must not overlap")
         issue_label = item.get("issue_label")
@@ -127,12 +148,11 @@ def load(path: Path) -> Config:
         for role, filename in custom.items():
             if role not in ROLES or not isinstance(filename,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\.md",filename):
                 raise ValueError("Generic skill must be a named Markdown file in the local skills directory")
-            target = (local_dir / filename).resolve()
-            if target.parent != local_dir or home in target.parents or any(p.path in target.parents for p in projects.values()):
+            target=local_dir/filename
+            resolved_target=target.resolve()
+            if resolved_target.parent != local_dir or home in resolved_target.parents or any(p.path in resolved_target.parents for p in projects.values()):
                 raise ValueError("Skills must stay outside source and managed projects")
-            if target.stat().st_size > 32_000:
-                raise ValueError("Skill exceeds size limit")
-            extra[role] = target.read_text(encoding="utf-8")
+            extra[role]=read_private(target,32_000).decode("utf-8")
     return Config(state, projects, integer(raw.get("max_jobs", 5), 1, 100, "max_jobs"),
                   integer(raw.get("timeout_seconds", 600), 10, 3600, "timeout_seconds"),
                   integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra, allow_usage,

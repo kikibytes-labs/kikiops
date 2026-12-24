@@ -94,3 +94,5 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | Signed releases, deployment, product behavior changes | Not supported |
 
 The explicit merge-readiness command combines cached full-plan evidence for the observed synthetic merge candidate, remote named-check policy evidence, and GitHub review history using privately configured stable repository and disjoint account IDs. It is not part of the worker loop and does not execute or publish anything. The advisory result requires independent manual review of all remaining gates; a distinct credential-isolated merge broker is not implemented.
+
+The local UI uses an interactive-process ephemeral bearer and a deliberately minimized status projection, never raw task payloads or results. Full reports remain available only from the explicit private CLI. A lock clears browser data; stopping the dashboard invalidates its token. The HTTP service is local-only, not a distributed authentication service.

@@ -22,3 +22,11 @@ The controller and workers intentionally have no publish, push, merge, CI trigge
 Report security concerns privately to the project maintainer; do not post secrets or private source in a public issue.
 
 - The explicit merge-readiness diagnostic checks allowlisted numeric GitHub account IDs, exact-head reviews, and existing exact synthetic-merge validation evidence. It cannot prove separate control of accounts, substantive review, owner authorization, or a current atomic merge decision. Keep real policy files and reports private; the output digest is not an approval credential. No merge API or automatic approval is implemented.
+
+## Local dashboard and configuration hardening
+
+The dashboard is a single-user loopback HTTP server. It generates a cryptographically random startup bearer token, printed only when invoked in an interactive terminal. The generic HTML shell is public on loopback; the private status endpoint requires the token. Requests are restricted to the bound host/origin and read-only methods. Tokens are not placed in URLs, cookies, logs, browser storage, or persistent application state; browser memory is cleared on lock or page exit. The token remains valid until server stop. The browser enforces a hash-based Content Security Policy for the static script and style.
+
+Only task IDs, title, project, role, severity, status, report-presence, counters and event kinds/timestamps are exposed. Titles and project names may still be confidential. Raw reports and payloads stay in the local database; the CLI has an explicit report command. The dashboard is not a TLS, shared-user, or compromised-host security boundary. Keep the terminal and clipboard private and never tunnel it.
+
+Configuration and local generic skill reads enforce owner-only regular files, size bounds and no final symlink. Config must remain outside managed source. This does not validate account privileges or encrypt stored data. Follow [local host security](docs/local-host-security.md) before connecting private work.

@@ -91,7 +91,7 @@ class QueueTest(unittest.TestCase):
         with self.assertRaises(ValueError):skill("../../private")
     def test_config_disallows_overlapping_state(self):
         f=self.root/"config.json"
-        f.write_text(json.dumps({"state":str(self.root/"repo"/"state"),"projects":[{"name":"test","path":str(self.root/"repo")}]}))
+        f.write_text(json.dumps({"state":str(self.root/"repo"/"state"),"projects":[{"name":"test","path":str(self.root/"repo")}]}));f.chmod(0o600)
         with self.assertRaises(ValueError):load(f)
     def test_named_builtin_playbooks(self):
         from kikiops.config import SKILL_FILES
@@ -103,9 +103,9 @@ class QueueTest(unittest.TestCase):
             self.assertGreater(len(content.split()),400)
     def test_custom_skill_requires_explicit_review(self):
         f=self.root/"config.json"; (self.root/"skills").mkdir()
-        (self.root/"skills"/"generic.md").write_text("Generic test strategy.")
+        (self.root/"skills"/"generic.md").write_text("Generic test strategy.");(self.root/"skills"/"generic.md").chmod(0o600)
         raw={"state":str(self.root/"state"),"include_generic_skills":{"reviewer":"generic.md"}}
-        f.write_text(json.dumps(raw))
+        f.write_text(json.dumps(raw));f.chmod(0o600)
         with self.assertRaises(ValueError):load(f)
         raw["generic_skills_reviewed"]=True; f.write_text(json.dumps(raw))
         self.assertIn("Generic test strategy",skill("reviewer",load(f).extra_skills))

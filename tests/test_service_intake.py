@@ -166,7 +166,7 @@ class IntakeTest(unittest.TestCase):
     def test_config_default_off_and_invalid_issue_role(self):
         path=self.root/"config.json"
         raw={"state":str(self.q.state),"projects":[{"name":"sample","path":str(self.project.path),"repository":"example/example"}]}
-        path.write_text(json.dumps(raw))
+        path.write_text(json.dumps(raw));path.chmod(0o600)
         self.assertFalse(load(path).background_enabled)
         self.assertIsNone(load(path).projects["sample"].issue_label)
         raw["background_enabled"]=True

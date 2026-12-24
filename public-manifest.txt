@@ -49,3 +49,6 @@ tests/test_remote_policy.py
 kikiops/merge_readiness.py
 tests/test_merge_readiness.py
 examples/merge-policy.example.json
+kikiops/dashboard_security.py
+tests/test_dashboard_security.py
+docs/local-host-security.md

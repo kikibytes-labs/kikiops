@@ -35,3 +35,8 @@ kikiops/service.py
 tests/test_service_intake.py
 kikiops/revisions.py
 tests/test_revisions.py
+kikiops/validation_snapshot.py
+kikiops/local_executor.py
+kikiops/local_validation.py
+tests/test_local_validation.py
+examples/validation.example.json

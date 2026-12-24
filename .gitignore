@@ -53,3 +53,8 @@ private-denylist.txt
 # Generated local service plans
 com.kikiops.controller.plist
 revision-*/
+
+# Private local validation configuration, receipts and temporary storage
+validation/
+validation-*/
+validation.local.json

@@ -9,6 +9,7 @@ Only original generic KikiOps program code, generic skills, technical documentat
 | Category | Storage / controls |
 |---|---|
 | Managed paths/repository IDs and configurations | Local config directory; owner restricted |
+| Local validation plans, receipts, raw output tails, cleanup markers, temporary snapshots | Private configuration/state directories; never publish |
 | Generated LaunchAgent plans and logs | Private state directory; contain local paths, never publish |
 | Usage/queue/events, analysis results | Private SQLite state; no dashboard tunneling |
 | Model snapshots, disposable Git revision storage, scoped source and patch proposals | Disposable snapshot or private proposal directory; no publishing into platform repo |

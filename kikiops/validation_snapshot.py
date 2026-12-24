@@ -1,0 +1,107 @@
+"""Materialize exact regular Git blobs, not an export-filtered archive."""
+from __future__ import annotations
+import hashlib
+from pathlib import Path, PurePosixPath
+import subprocess
+import tempfile
+import unicodedata
+
+from .github import SHA
+from .revisions import local_git_env, local_objects
+
+MAX_FILES=50_000
+
+
+def git_read(project, args, *, data=None, stdout=subprocess.PIPE, timeout=60):
+    result=subprocess.run(["git","-C",str(project.path),*args],input=data,stdout=stdout,
+                          stderr=subprocess.DEVNULL,env=local_git_env(),timeout=timeout,check=False)
+    if result.returncode:
+        raise ValueError("Required local Git evidence unavailable; no remote fallback")
+    return result.stdout
+
+
+def candidate_paths(project, candidate, base):
+    if not SHA.fullmatch(candidate) or (base is not None and not SHA.fullmatch(base)):
+        raise ValueError("Exact commit SHA(s) required")
+    if not local_objects(project,[candidate]+([base] if base else []),complete_history=bool(base)):
+        raise ValueError("Exact local commit(s) and complete comparison history required")
+    if base is None:
+        return False, []
+    ancestor=subprocess.run(["git","-C",str(project.path),"merge-base","--is-ancestor",base,candidate],
+                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,
+                            env=local_git_env(),check=False)
+    if ancestor.returncode not in (0,1):
+        raise ValueError("Candidate ancestry unavailable")
+    if ancestor.returncode:
+        return False, []
+    raw=git_read(project,["diff","--name-only","--no-renames","-z",base,candidate,"--"])
+    return True,[name.decode("utf-8") for name in raw.split(b"\0") if name]
+
+
+def safe_path(raw):
+    path=raw.decode("utf-8")
+    p=PurePosixPath(path)
+    if (not path or p.is_absolute() or str(p)!=path or any(x in (".","..") or x.casefold()==".git" for x in p.parts)
+            or "\\" in path or any(ord(c)<32 or ord(c)==127 for c in path)):
+        raise ValueError("Unsupported Git path in validation snapshot")
+    return p
+
+
+def materialize(project, candidate, destination, *, max_bytes):
+    """Use blob IDs and exact bytes, refusing special files/submodules/oversized input."""
+    if not SHA.fullmatch(candidate) or not local_objects(project,[candidate]):
+        raise ValueError("Exact local candidate required")
+    raw=git_read(project,["ls-tree","-rz","--full-tree",candidate])
+    entries=[]; seen=set(); prefixes={}
+    for item in raw.split(b"\0"):
+        if not item:continue
+        meta,name=item.split(b"\t",1)
+        mode,kind,oid=meta.decode("ascii").split()
+        path=safe_path(name)
+        if mode not in ("100644","100755") or kind!="blob" or not SHA.fullmatch(oid):
+            raise ValueError("Validation supports regular committed files only; symlink/submodule requires manual validation")
+        # Conservative macOS case/normalization collisions fail before execution.
+        folded=unicodedata.normalize("NFC",str(path)).casefold()
+        if folded in seen:raise ValueError("Colliding Git paths")
+        seen.add(folded)
+        for count in range(1,len(path.parts)+1):
+            original="/".join(path.parts[:count])
+            normalized=unicodedata.normalize("NFC",original).casefold()
+            if normalized in prefixes and prefixes[normalized]!=original:
+                raise ValueError("Colliding Git directory/file names")
+            prefixes[normalized]=original
+        entries.append((path,mode,oid))
+        if len(entries)>MAX_FILES:raise ValueError("Snapshot file count exceeds validation limit")
+    if not entries:raise ValueError("Empty candidate cannot be validated")
+    request="".join(oid+"\n" for _,_,oid in entries).encode("ascii")
+    info=git_read(project,["cat-file","--batch-check"],data=request).splitlines()
+    if len(info)!=len(entries):raise ValueError("Missing blob metadata")
+    sizes=[];total=0
+    for (_,_,oid),line in zip(entries,info):
+        parts=line.decode("ascii").split()
+        if len(parts)!=3 or parts[:2]!=[oid,"blob"] or not parts[2].isdigit():
+            raise ValueError("Exact blob metadata unavailable")
+        size=int(parts[2]);total+=size;sizes.append(size)
+        if total>max_bytes:raise ValueError("Snapshot exceeds configured byte limit")
+    destination.mkdir(mode=0o700)
+    # Data is bounded before materialization. Git output is private and never committed.
+    with tempfile.TemporaryFile(dir=destination.parent) as stream:
+        git_read(project,["cat-file","--batch"],data=request,stdout=stream,timeout=120)
+        stream.seek(0)
+        for (path,mode,oid),size in zip(entries,sizes):
+            if stream.readline(128)!=f"{oid} blob {size}\n".encode("ascii"):
+                raise ValueError("Blob stream differs from exact tree")
+            target=destination.joinpath(*path.parts)
+            target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            h=hashlib.sha1(f"blob {size}\0".encode("ascii"),usedforsecurity=False)
+            remaining=size
+            with target.open("xb") as f:
+                while remaining:
+                    data=stream.read(min(remaining,1024*1024))
+                    if not data:raise ValueError("Incomplete Git blob")
+                    remaining-=len(data);h.update(data);f.write(data)
+            if stream.read(1)!=b"\n" or h.hexdigest()!=oid:
+                raise ValueError("Git blob identity mismatch")
+            target.chmod(0o700 if mode=="100755" else 0o600)
+        if stream.read(1):raise ValueError("Unexpected extra blob data")
+    return len(entries), total

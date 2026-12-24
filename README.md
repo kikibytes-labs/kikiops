@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.4.1 background orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.5.0 local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -130,6 +130,65 @@ launchctl bootout "gui/$(id -u)/com.kikiops.controller"
 
 Do not run foreground and background controllers together. A clean stop or hard allowance cap is not automatically restarted. Pause from the CLI to finish the active unit before stopping; an abrupt stop may interrupt active work. After inspecting the cause and available allowance, resume manually and explicitly start a new authorized session. The dashboard and CLI report the last recorded queue state and timestamp, not proof of a live process. This plan is offline-tested; deployment on the target Mac is not yet verified.
 
+## Local validation without GitHub Actions
+
+Local validation plans and checks are **operator-owned**. KikiOps does not enable, trigger, rerun or change any GitHub Actions workflow. It does not fetch revisions, install dependencies, build/pull container images, publish status checks, modify branches or spend hosted CI minutes while validating. The separate opt-in draft publisher can trigger repository workflows if explicitly used; leave it disabled where hosted CI usage has not been approved.
+
+### Plan and preview (no execution)
+
+Create a private plan outside all source repositories:
+
+```sh
+cp examples/validation.example.json ~/.config/kikiops/validation.local.json
+chmod 600 ~/.config/kikiops/validation.local.json
+```
+
+Edit the example for the allowlisted project, actual test/lint/build commands, and existing trusted local Linux image ID. Example commands are illustrative, not a claim that they cover your project. Set `BASE_SHA` and `CANDIDATE_SHA` to the full, already-present local Git commit IDs. Preview the default full plan:
+
+```sh
+python3 -m kikiops validate-local example \
+  --plan ~/.config/kikiops/validation.local.json \
+  --candidate "$CANDIDATE_SHA" --base "$BASE_SHA"
+```
+
+Preview does not contact a container engine or start a process from repository code. Exact ancestry is checked locally; a nonancestor base is not treated as included. The default is the entire configured suite. With `--targeted`, every changed path must be covered by an explicit owner-defined exact path or directory prefix and at least one core check always runs. Unclassified paths, shared paths declared in `full_paths`, common sensitive build/config/lock files, missing ancestry and an empty change set force a full plan. This is conservative selection guidance, not a complete dependency analysis. Full validation is required when impact or coverage is uncertain.
+
+### Explicit execution on an approved local host
+
+KikiOps supports an **already installed local Docker-compatible engine with a real local Unix socket** and an owner-approved, locally present Linux container image specified by immutable `sha256:…` image ID, not a mutable tag. Dependencies, tools, `/bin/sh` and `/bin/cp` must already be available inside that image. Images declaring volumes are refused. Do not purchase services or pull/build images through KikiOps. Do not use a forwarded socket, remote daemon, shared/privileged account, image with embedded credentials, or a host with production access. Verify that the engine, image licensing, OS isolation, file sharing and resource use fit your existing environment; a container is not a complete security boundary.
+
+The runner:
+
+- Reads exact local committed regular blobs (including files that Git archive export filters would omit), checks their IDs, refuses symlinks/submodules, and enforces snapshot size/file-count limits. No managed clone modification or lazy remote fetch.
+- Uses a fresh container per check, with a read-only source mount, a bounded writable tmpfs workspace, no network, no host credentials/state mounts or Docker socket, non-root user, no Linux capabilities, no new privileges, read-only root filesystem, disabled image health checks, no image pull, and explicit CPU, memory, process and wall-time limits. The command is a private owner-defined argument list, never inferred from model output or repository instructions.
+- Runs one check at a time per state directory. It records only local evidence, preserves a bounded private output tail and stops on unconfirmed container cleanup. There is no direct-host or paid-service fallback.
+
+See [Docker run options](https://docs.docker.com/reference/cli/docker/container/run/) and [none network driver](https://docs.docker.com/engine/network/drivers/none/). This adapter has fixture/command-shape coverage; actual container execution on the intended Mac has **not** been verified. Linux containers do not produce an approved signed iOS archive or prove real-device compatibility.
+
+After verifying the isolated host, trusted image and explicit command list, set both `enabled` and `isolated_host_acknowledged` to true in the private plan. Explicitly authorize a local run:
+
+```sh
+python3 -m kikiops validate-local example \
+  --plan ~/.config/kikiops/validation.local.json \
+  --candidate "$CANDIDATE_SHA" --base "$BASE_SHA" --execute
+```
+
+### Reuse exact passing evidence
+
+Successful checks are cached only for the same project/checkout, candidate and supplied base, validation-plan digest, validator version, local engine/image identity and operator environment epoch, within the configured cache window. The immutable image pins the installed toolchain. Change `environment_epoch` when unmeasured host conditions or inputs change; do not regard the cache as hermetic or cryptographically attested. No cross-commit reuse based solely on a similar diff. A later full run reuses identical applicable passes from a targeted run, and runs only the missing checks. Failed or interrupted checks are not silently retried. Use `--retry-failed` with `--execute` only after investigating the failure. A cache hit does not start a check.
+
+Inspect current exact cached evidence without starting any checks:
+
+```sh
+python3 -m kikiops validate-local example \
+  --plan ~/.config/kikiops/validation.local.json \
+  --candidate "$CANDIDATE_SHA" --base "$BASE_SHA" --evidence-only
+```
+
+This checks local engine/image identity and receipts, but never pulls an image or starts a test container. The report distinguishes `planned`, `targeted_passed`, `full_passed`, and `incomplete`. Full means that all **configured** checks passed, not all possible release checks. It also records whether the tested candidate contains the supplied base. Neither status is a remote check or a verified current-main merge decision; `merge_authorized` and `github_checks_verified` remain false. If remote required checks exist, KikiOps must not bypass them.
+
+All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. Any subsequent execution is refused regardless of candidate or retry flag. Inspect the named container on the approved local engine, stop/remove **only that container** if it remains, verify no work is running, and manually remove the private marker before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
+
 ## Scoped patch proposals (opt-in)
 
 With existing-allowance authorization and an isolated host, enable `live_proposals: true` as well. The controller reads an exact committed local base and prompts the read-only model for structured, full-file replacements. A trusted local validator checks allowlisted existing text paths, matching original digests, patch size and clean application in a disposable directory.
@@ -192,6 +251,8 @@ The file is intentionally not shipped, auto-synced, or stored in a public repo. 
 | Private runtime config | `~/.config/kikiops/config.json` |
 | Queue and audit history | `~/.local/state/kikiops/queue.sqlite` (private directory) |
 | Optional service plan and logs | Private state directory; never committed |
+| Local validation plans | Private owner configuration directory; never committed |
+| Local validation receipts, cleanup marker and outputs | Private state `validation/` directory; never committed |
 | Demo queue | `~/.local/state/kikiops-demo/` |
 | Model snapshots and optional revision storage | Private disposable Git objects and archives; cleaned on normal exit |
 | Dashboard | Loopback, read-only, no external assets |
@@ -200,8 +261,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs and an explicit owner-gated draft publisher (offline-tested only).
-2. **Next:** validate real CLI on an isolated entitled host, real-host revision/credential validation and actual CI evidence collection; add isolated regression test execution and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned local validation/evidence reuse, and an explicit owner-gated draft publisher (offline-tested only).
+2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential validation and independent local evidence handoffs; collect actual required remote check evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

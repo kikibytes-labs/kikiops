@@ -16,6 +16,7 @@ from .runner import demo_runner, run_analysis, git, current_base, auth_check, Pa
 from .proposal import check_scope, read_scoped, load_verified
 from .store import Queue, controller_lock
 from .publisher import prepare_bundle, save_bundle, publish_from_files
+from .local_validation import private_plan_file, run_local
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -51,6 +52,16 @@ def parser():
     run.add_argument("--live",action="store_true",required=True);run.add_argument("--watch",action="store_true")
     run.add_argument("--sync",action="store_true",help="Read GitHub periodically while running")
     run.add_argument("--background",action="store_true",help="Use approved background mode; rolling 24-hour cap instead of one-shot cap")
+    local=sub.add_parser("validate-local",help="Plan or explicitly run isolated local validation; no GitHub Actions")
+    local.add_argument("project")
+    local.add_argument("--plan",type=Path,required=True)
+    local.add_argument("--candidate",required=True,help="Exact already-present candidate commit SHA")
+    local.add_argument("--base",help="Exact already-present base commit SHA")
+    mode=local.add_mutually_exclusive_group()
+    mode.add_argument("--execute",action="store_true",help="Explicitly start approved local container checks")
+    mode.add_argument("--evidence-only",action="store_true",help="Inspect current exact cached evidence; never run checks")
+    local.add_argument("--targeted",action="store_true",help="Request conservative change-aware selection; default is full plan")
+    local.add_argument("--retry-failed",action="store_true",help="Explicitly retry previous failed/blocked/interrupted receipts after inspecting cleanup")
     sub.add_parser("status")
     sub.add_parser("pause")
     sub.add_parser("resume")
@@ -83,6 +94,7 @@ def demo(args):
 def doctor(args):
     report={"python_supported":sys.version_info>=(3,12),"git_present":bool(shutil.which("git")),
             "gh_present":bool(shutil.which("gh")),"codex_present":bool(shutil.which("codex")),
+            "docker_cli_present":bool(shutil.which("docker")),"local_container_engine":"not checked",
             "chatgpt_login":"not checked","model_calls":0,"live_billing_entitlement":"not verified"}
     if report["codex_present"]:
         try:
@@ -106,6 +118,23 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
+        if a.command=="validate-local":
+            project=cfg.projects.get(a.project)
+            if not project:raise ValueError("Project not allowlisted")
+            path=a.plan.expanduser().resolve()
+            if any(path==p.path or p.path in path.parents for p in cfg.projects.values()):
+                raise ValueError("Validation plan cannot live in a managed repository")
+            plan=private_plan_file(a.plan,project,cfg.state)
+            previous=signal.signal(signal.SIGTERM,stop_signal)
+            try:
+                report=run_local(project,cfg.state,plan,a.candidate,a.base,targeted=a.targeted,
+                                 execute=a.execute,retry_failed=a.retry_failed,evidence_only=a.evidence_only)
+            except subprocess.TimeoutExpired:
+                raise ValueError("Local Git or executor inspection timed out; no validation certified") from None
+            finally:
+                signal.signal(signal.SIGTERM,previous)
+            print(json.dumps(report,indent=2))
+            return 0 if report["status"] in ("planned","full_passed","targeted_passed") else 1
         q=Queue(cfg.state)
         try:
             if a.command=="status":

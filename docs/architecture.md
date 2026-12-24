@@ -42,6 +42,16 @@ Idle loops wait at the configured polling interval, without model calls. A faile
 
 Issue intake is explicitly label-scoped and read-only. The queue records exact text fingerprints and a pinned base, not the original text. A fresh eligibility/content/base check precedes and follows investigation. Completed unchanged issues are not churned on main updates. No automatic issue creation or patch generation follows intake. A verified exact revision is required. When explicitly enabled for an allowlisted GitHub project, missing PR/issue revisions may be read into a private disposable bare repository. Local Git reads disable lazy remote fetch; remote acquisition has a timeout, no prompt, no shallow history, and revalidates exact revisions and current intake evidence. Neither the managed checkout nor any remote ref is changed. Offline fixtures validate this path; real remote permissions, reachability and host disk/bandwidth limits remain unverified.
 
+## Local-only validation engine
+
+The operator supplies a private, versioned plan with an explicit allowlisted project, locally present immutable Linux image ID, real local Unix Docker socket, command argv, conservative selectors, environment epoch/cache lifetime and CPU/memory/workspace/process/time limits. Preview and evidence inspection do not start tests. Execution requires separate acknowledgment and `--execute`; the controller never automatically runs repository scripts or invokes hosted workflows.
+
+A candidate is identified by an exact already-present commit SHA and optional exact base. Compare ancestry and use a full plan by default. Targeted selection always includes core checks; any unclassified/shared/sensitive config change or unverifiable ancestry falls back to full. Git tree metadata and exact regular blob bytes are materialized in private temporary storage with size and count caps; reject missing objects, special files, symlinks, submodules and path collisions. No dependency downloads or managed checkout writes.
+
+One local validation session per state directory, one fresh isolated container per check. Read-only source mount, bounded in-container tmpfs for writes, no network, no host/root privileges or credential mounts, no pulls, process/time limits. This requires a trusted local engine and operator-verified isolated host; container security is not independently certified. A private active-run marker must be reconciled before any further execution if cleanup cannot be confirmed.
+
+Receipts are private local observations keyed by project, candidate/base, plan, validator version, engine/image identity and environment epoch. Pass reuse is limited to unexpired exact evidence; failed/blocked/interrupted work requires explicit retry. Targeted successes do not certify full coverage. Evidence-only lookup validates current plan/identity, does not execute. No merge authorization, remote status assertion or GitHub Actions trigger is produced. Full local passing evidence is an input to an independent review, not a substitute for repository-required remote checks or final-device/store gates.
+
 ## Scoped proposal path
 
 A proposal task pins a local base commit and exact existing file paths. The model receives a read-only snapshot and returns replacement data, never a shell command. The validator reconstructs a unified diff with exact original digests, verifies clean application on disposable copies, and stores the patch by SHA-256 outside the codebase. In one SQLite transaction, the author is marked waiting for owner and a separate reviewer task is queued. Review verifies patch bytes, original content and current local base. A reviewer report is advisory, not approval; the original task remains pending owner action. Actual test execution remains disabled; an owner can prepare a private exact plan for the separate draft publisher. The controller never invokes the publisher.
@@ -63,6 +73,7 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | GitHub PR and opt-in issue transition/closure handling | Mocked responses |
 | Background continuation, intake failure isolation, quota stops and rolling cap | Deterministic tests |
 | Exact revision preparation and stale evidence rejection | Local Git fixtures and mocked remote command; no actual remote fetch |
+| Exact local validation snapshots, targeted fallback, cache and cleanup gate | Git fixtures, simulated execution and local subprocess fixtures; no actual container engine |
 | macOS service plan and non-restart settings | Offline plan tests; no real launch |
 | Generic skill path and owner-review gate | Deterministic test |
 | Codex-shaped subprocess, exact-patch generation/handoff and rolling cap | Offline integration tests |

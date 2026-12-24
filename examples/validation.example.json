@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "enabled": false,
+  "isolated_host_acknowledged": false,
+  "project": "example",
+  "docker_socket": "/var/run/docker.sock",
+  "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "environment_epoch": "reviewed-image-v1",
+  "cache_hours": 24,
+  "max_snapshot_mb": 128,
+  "resources": {
+    "cpus": 2,
+    "memory_mb": 2048,
+    "pids": 128,
+    "workspace_mb": 768
+  },
+  "full_paths": [
+    "shared/",
+    "scripts/"
+  ],
+  "checks": [
+    {
+      "name": "core-tests",
+      "argv": [
+        "/usr/local/bin/python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests"
+      ],
+      "timeout_seconds": 120,
+      "paths": []
+    },
+    {
+      "name": "parser-tests",
+      "argv": [
+        "/usr/local/bin/python3",
+        "-m",
+        "unittest",
+        "tests.test_parser"
+      ],
+      "timeout_seconds": 60,
+      "paths": [
+        "parser/",
+        "tests/test_parser.py"
+      ]
+    },
+    {
+      "name": "syntax-check",
+      "argv": [
+        "/usr/local/bin/python3",
+        "-m",
+        "compileall",
+        "-q",
+        "src"
+      ],
+      "timeout_seconds": 60,
+      "paths": [
+        "src/"
+      ]
+    }
+  ]
+}

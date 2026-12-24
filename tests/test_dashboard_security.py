@@ -163,7 +163,8 @@ class PrivateConfigTests(unittest.TestCase):
             path=root/"config.json";path.write_text(json.dumps(raw));path.chmod(0o644)
             with self.assertRaises(ValueError):load(path)
             path.chmod(0o600)
-            self.assertEqual(load(path).projects["sample"].path,repo)
+            # The loader returns canonical paths even when TMPDIR uses an alias.
+            self.assertEqual(load(path).projects["sample"].path,repo.resolve())
             link=root/"link.json";link.symlink_to(path)
             with self.assertRaises(ValueError):load(link)
             tracked=repo/"config.json";tracked.write_text(json.dumps(raw));tracked.chmod(0o600)

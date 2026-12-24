@@ -9,6 +9,9 @@ from pathlib import Path
 ROLES = ("reviewer", "correctness", "performance", "maintenance")
 PROVIDERS = ("codex", "claude")
 DEFECT_POLICIES = ("behavior_preserving", "evidence_backed_proposals")
+DEFAULT_SNAPSHOT_MB = 256
+MAX_SNAPSHOT_MB = 2048
+MAX_SNAPSHOT_FILES = 50_000
 SKILL_FILES = {
     "reviewer": "independent-pr-risk-review.md",
     "correctness": "correctness-regression-audit.md",
@@ -32,6 +35,12 @@ class Project:
     validation_plan: Path | None = None
     role_providers: dict[str,str] = field(default_factory=dict)
     defect_policy: str = "behavior_preserving"
+    max_snapshot_mb: int = DEFAULT_SNAPSHOT_MB
+    max_snapshot_files: int = MAX_SNAPSHOT_FILES
+
+    def __post_init__(self):
+        integer(self.max_snapshot_mb,1,MAX_SNAPSHOT_MB,"max_snapshot_mb")
+        integer(self.max_snapshot_files,1,MAX_SNAPSHOT_FILES,"max_snapshot_files")
 
 @dataclass(frozen=True)
 class ProviderPolicy:
@@ -186,7 +195,8 @@ def load(path: Path) -> Config:
         if (defect_policy not in DEFECT_POLICIES or
                 (defect_policy=="evidence_backed_proposals" and ("reviewer" not in roles or not set(roles)-{"reviewer"}))):
             raise ValueError("Invalid defect policy or missing separate reviewer/author role")
-        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers,defect_policy)
+        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers,defect_policy,
+                                 item.get("max_snapshot_mb",DEFAULT_SNAPSHOT_MB),item.get("max_snapshot_files",MAX_SNAPSHOT_FILES))
     for project in projects.values():
         if project.validation_plan is not None:
             plan=project.validation_plan

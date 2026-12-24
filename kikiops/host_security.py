@@ -1,4 +1,4 @@
-"""Read-only, privacy-minimized host observations; never an authorization gate."""
+"""Privacy-minimized host observations and storage checks; never grant authority."""
 from __future__ import annotations
 
 import os
@@ -7,6 +7,31 @@ import shutil
 import stat
 import subprocess
 import sys
+
+STORAGE_RESERVE_BYTES = 64*1024*1024
+
+
+class StorageUnavailable(ValueError):
+    """Host capacity is insufficient/unknown; the controller must stop dispatch."""
+
+
+def storage_preflight(path, *, required_bytes=0, allocation_units=0):
+    """Check the destination filesystem, including allocation slack and reserve.
+
+    This is an observation, not a reservation/quota. Another process can consume
+    space afterwards; callers must still fail closed on write/cleanup errors.
+    """
+    try:
+        free=shutil.disk_usage(path).free
+        filesystem=os.statvfs(path)
+        block=max(4096,filesystem.f_frsize)
+    except (OSError,ValueError,OverflowError):
+        raise StorageUnavailable("Local storage availability could not be verified") from None
+    needed=required_bytes+allocation_units*block+STORAGE_RESERVE_BYTES
+    if filesystem.f_flag&os.ST_RDONLY or not os.access(path,os.W_OK|os.X_OK):
+        raise StorageUnavailable("Local storage is not writable; inspect before retry")
+    if type(free) is not int or free<needed:
+        raise StorageUnavailable("Insufficient local storage; free space and retry explicitly")
 
 
 def private_metadata(path,kind):

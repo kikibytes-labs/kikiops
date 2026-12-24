@@ -6,7 +6,9 @@ import os
 import subprocess
 import tempfile
 import unittest
-from kikiops.config import Config, Project, ROLES
+from unittest.mock import patch
+from types import SimpleNamespace
+from kikiops.config import Config, Project, ROLES, load
 from kikiops.dependencies import review_plan, enqueue_review
 from kikiops.runner import run_analysis,snapshot,git as read_git
 from kikiops.store import Queue
@@ -93,6 +95,46 @@ class CandidateTest(unittest.TestCase):
         self.git("add",".");self.git("commit","-m","binary fixture")
         with self.assertRaisesRegex(ValueError,"Binary"):
             review_plan(self.project,self.git("rev-parse","HEAD"),self.base)
+
+    def test_project_snapshot_config_is_bounded_and_defaults_are_compatible(self):
+        path=self.root/"config.json"
+        raw={"state":str(self.q.state),"projects":[{"name":"fixture","path":str(self.repo)}]}
+        def loaded():
+            path.write_text(json.dumps(raw));path.chmod(0o600)
+            return load(path).projects["fixture"]
+        self.assertEqual((loaded().max_snapshot_mb,loaded().max_snapshot_files),(256,50_000))
+        for key,maximum in (("max_snapshot_mb",2048),("max_snapshot_files",50_000)):
+            for value in (1,maximum):
+                raw["projects"][0][key]=value
+                self.assertEqual(getattr(loaded(),key),value)
+            for value in (True,False,0,-1,maximum+1,1.5,"1",None):
+                raw["projects"][0][key]=value
+                with self.subTest(key=key,value=value),self.assertRaises(ValueError):loaded()
+            raw["projects"][0].pop(key)
+
+    def test_each_project_limit_applies_before_analysis_and_proposal_dispatch(self):
+        (self.repo/"large.txt").write_bytes(b"x"*(1024*1024))
+        self.git("add",".");self.git("commit","-m","size fixture")
+        head=self.git("rev-parse","HEAD");self.git("branch","-f","main",head)
+        for limits in ({"max_snapshot_mb":1},{"max_snapshot_files":1}):
+            project=replace(self.project,**limits)
+            cfg=replace(self.cfg,projects={"fixture":project})
+            for kind in ("manual","proposal"):
+                payload={"kind":kind,"head":head}
+                if kind=="proposal":payload["paths"]=["actual.py"]
+                task={"id":1,"project":"fixture","role":"maintenance","title":"Fixture","payload":json.dumps(payload)}
+                with self.subTest(limits=limits,kind=kind),self.assertRaisesRegex(ValueError,"Snapshot"):
+                    run_analysis(task,cfg,invoke=lambda *a:self.fail("over-limit dispatch"))
+        with snapshot(replace(self.project,max_snapshot_mb=2),head) as (_,tree):
+            self.assertEqual((tree/"large.txt").stat().st_size,1024*1024)
+
+    def test_storage_failure_leaves_no_snapshot_or_model_call(self):
+        task={"id":1,"project":"fixture","role":"reviewer","title":"Fixture",
+              "payload":json.dumps({"kind":"manual","head":self.head})}
+        with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(ValueError,"storage"):
+                run_analysis(task,self.cfg,invoke=lambda *a:self.fail("low-storage dispatch"))
+        self.assertEqual(self.git("status","--porcelain"),"")
     def test_state_outside_checkout(self):
         with self.assertRaisesRegex(ValueError,"outside source and all Git checkouts"):
             Queue(self.repo/"state")

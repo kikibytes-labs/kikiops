@@ -8,6 +8,7 @@ from .proposal import ProposalOutcome
 from .store import controller_lock
 from .github import sync, IntakeError
 from .issues import sync_issues
+from .host_security import StorageUnavailable
 
 def intake_sources(config):
     for project in config.projects.values():
@@ -107,7 +108,7 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         if report.get("status")!="superseded":
                             report=validate(report)
                         queue.finish(task["id"],report["status"],report)
-                except (Pause,IntakeError) as error:
+                except (Pause,IntakeError,StorageUnavailable) as error:
                     if isinstance(error,IntakeError) and not error.quota:
                         queue.finish(task["id"],"failed",{"summary":"Remote evidence unavailable; inspect privately."})
                         continue

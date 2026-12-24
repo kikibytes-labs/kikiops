@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import mmap
 import os
 from pathlib import Path
 from contextlib import contextmanager
@@ -16,6 +17,7 @@ from .validation_queue import reviewer_evidence
 from . import proposal
 from .validation_snapshot import materialize
 from .privacy import findings
+from .host_security import storage_preflight
 
 SCHEMA = {
     "type":"object","additionalProperties":False,
@@ -54,8 +56,6 @@ def demo_runner(task):
             "findings":[],"evidence":["Deterministic fixture; no model, network, or source edits."],
             "next_step":"Fixture processed"}
 
-ANALYSIS_SNAPSHOT_MAX_BYTES=256*1024*1024
-
 def _clear_model_input(data):
     if findings(data):raise ValueError("Potential credential pattern; model input blocked (content not logged)")
 
@@ -72,11 +72,17 @@ def snapshot(project,head):
     # silently modify committed content before a reviewer sees it.
     with tempfile.TemporaryDirectory(prefix="kikiops-snapshot-") as tmp:
         root=Path(tmp);tree=root/"source"
-        materialize(project,head,tree,max_bytes=ANALYSIS_SNAPSHOT_MAX_BYTES)
+        materialize(project,head,tree,max_bytes=project.max_snapshot_mb*1024*1024,
+                    max_files=project.max_snapshot_files)
         for path in tree.rglob("*"):
             if path.is_file():
                 if _credential_path(path):raise ValueError("Credential-shaped committed path; model snapshot blocked")
-                _clear_model_input(path.read_bytes())
+                # Preserve whole-file pattern semantics without copying a large
+                # explicitly authorized snapshot blob into a Python bytes object.
+                with path.open("rb") as stream:
+                    if path.stat().st_size:
+                        with mmap.mmap(stream.fileno(),0,access=mmap.ACCESS_READ) as data:
+                            _clear_model_input(data)
         yield root,tree
 
 LIMITS="""Inspect only this committed snapshot. Do not modify files, invoke external services, install dependencies, access secrets, publish branches, merge, deploy, or trigger CI.
@@ -89,6 +95,7 @@ def run_analysis(task,config,invoke=None):
         raise ValueError("Project or role not allowlisted")
     name=provider_for(project,task["role"])
     if not provider_authorized(config,name):raise Pause("Selected agent provider is disabled or allowance not explicitly acknowledged")
+    storage_preflight(config.state)
     if invoke is None:invoke=resolve_adapter(name)
     payload=json.loads(task["payload"])
     kind=payload.get("kind")

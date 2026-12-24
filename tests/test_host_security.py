@@ -1,14 +1,35 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from kikiops.host_security import observe, boot_encryption
+from kikiops.host_security import observe, boot_encryption, storage_preflight, STORAGE_RESERVE_BYTES, StorageUnavailable
 
 
 class HostSecurityTest(unittest.TestCase):
+    def test_storage_capacity_boundary_and_unavailable_filesystem_fail_closed(self):
+        with TemporaryDirectory() as d:
+            needed=STORAGE_RESERVE_BYTES+123+3*8192
+            filesystem=SimpleNamespace(f_frsize=8192,f_flag=0)
+            with patch("kikiops.host_security.os.statvfs",return_value=filesystem):
+                for free in (needed,needed+1):
+                    with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=free)):
+                        storage_preflight(d,required_bytes=123,allocation_units=3)
+                for free in (needed-1,-1,True,float("inf")):
+                    with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=free)):
+                        with self.assertRaises(StorageUnavailable):storage_preflight(d,required_bytes=123,allocation_units=3)
+            with patch("kikiops.host_security.os.statvfs",side_effect=OSError("private fixture")):
+                with self.assertRaises(StorageUnavailable) as error:storage_preflight(d)
+            self.assertNotIn("private fixture",str(error.exception))
+            with patch("kikiops.host_security.os.statvfs",return_value=SimpleNamespace(f_frsize=4096,f_flag=os.ST_RDONLY)), \
+                    patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=10**12)):
+                with self.assertRaises(StorageUnavailable):storage_preflight(d)
+            self.assertEqual(list(Path(d).iterdir()),[])
+
     def test_missing_does_not_create_or_certify_state(self):
         with TemporaryDirectory() as d:
             root=Path(d)/"not-created"

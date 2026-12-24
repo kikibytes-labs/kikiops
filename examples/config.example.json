@@ -22,7 +22,9 @@
       "fetch_missing_revisions": false,
       "validation_plan": null,
       "role_providers": {},
-      "defect_policy": "behavior_preserving"
+      "defect_policy": "behavior_preserving",
+      "max_snapshot_mb": 256,
+      "max_snapshot_files": 50000
     }
   ],
   "allow_existing_chatgpt_usage": false,

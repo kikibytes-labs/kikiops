@@ -11,9 +11,11 @@ from kikiops.controller import drain
 from kikiops.runner import git, run_analysis, invoke_codex, Pause
 from kikiops.store import Queue
 from kikiops import proposal
+from tests.test_providers import SANDBOX_FIXTURE
 
 FAKE = '''
 import hashlib,json,os,pathlib,sys
+'''+SANDBOX_FIXTURE+'''
 if len(sys.argv)>2 and sys.argv[1:3]==["login","status"]:
     print("Logged in using ChatGPT");sys.exit(0)
 assert "OPENAI_API_KEY" not in os.environ and "GH_TOKEN" not in os.environ

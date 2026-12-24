@@ -49,6 +49,10 @@ The old `allow_existing_chatgpt_usage` flag remains sufficient for existing Code
 
 ## Built-in adapters and evidence
 
+Both adapters require private snapshot directories and available writable snapshot/state storage before provider work. Codex additionally runs a bounded, model-free sandbox canary before login or inference: controller-owned Python must read synthetic files and be denied modification/creation inside and outside the snapshot. The helper uses `codex sandbox --permission-profile :read-only --include-managed-config` with a disposable empty Codex home, no credentials or repository commands, a 15-second deadline and bounded output. Temporary canaries are removed before the model sees the snapshot. Missing/incompatible helpers, sandbox startup failures, unexpected permissions/output or cleanup errors pause dispatch; there is no fallback, automatic retry or change to the actual model's read-only/no-approval flags. Existing durable reservations are not refunded.
+
+This requires a CLI supporting the documented [sandbox helper](https://learn.chatgpt.com/docs/developer-commands?surface=cli) and built-in [read-only permission profile](https://learn.chatgpt.com/docs/permissions). The canary tests startup and basic filesystem enforcement, not network isolation, every provider tool, managed policy equivalence, billing or resistance to sandbox escapes. A successful health check does not authorize model use. Claude retains its own restricted-tool capability/authentication checks; it does not use a Codex OS-sandbox probe and must not be described as having passed one. Validate the intended host separately; no live inference is needed for the Codex canary.
+
 | Adapter | Isolation intent | Authentication | Validation |
 |---|---|---|---|
 | Codex | Existing read-only sandbox, no approvals, committed snapshot | ChatGPT login mode only | Offline subprocess integration; actual host/entitlement unverified |

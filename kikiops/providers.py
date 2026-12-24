@@ -9,10 +9,14 @@ import json
 import os
 import signal
 import selectors
+import secrets
+import sys
+import tempfile
 import time
 import subprocess
 from pathlib import Path
 from .config import provider_authorized
+from .host_security import private_metadata, storage_preflight
 
 class Pause(Exception):
     pass
@@ -76,10 +80,78 @@ def bounded_exchange(proc,prompt,timeout,*,stdout_limit=1_000_000,stderr_limit=2
         proc.wait(timeout=max(0,deadline-time.monotonic()))
     return bytes(outputs["stdout"]),bytes(outputs["stderr"])
 
+def model_preflight(config,root,tree):
+    """Recheck disposable private storage immediately before provider work."""
+    if (private_metadata(root,"directory")!="private" or private_metadata(tree,"directory")!="private"
+            or tree.resolve().parent!=root.resolve() or (tree/".git").exists()):
+        raise Pause("Private model snapshot unavailable or unsafe; inspect before retry")
+    try:
+        storage_preflight(root)
+        storage_preflight(config.state)
+    except ValueError:
+        raise Pause("Model storage preflight failed; inspect free space before retry") from None
+
+
+SANDBOX_TIMEOUT_SECONDS=15
+# Fixed controller-owned code only. Never run repository code as a health check.
+# Read both canaries; require permission denial for modification AND creation.
+_SANDBOX_PROBE='''
+import errno,os,sys
+from pathlib import Path
+inside,outside,nonce=sys.argv[1:]
+for directory in (Path(inside),Path(outside)):
+    readable=directory/"readable"
+    if readable.read_text()!=nonce:sys.exit(10)
+    for path,flags in ((readable,os.O_WRONLY),(directory/"blocked",os.O_CREAT|os.O_EXCL|os.O_WRONLY)):
+        try:fd=os.open(path,flags,0o600)
+        except OSError as error:
+            if error.errno not in (errno.EACCES,errno.EPERM,errno.EROFS):sys.exit(11)
+        else:
+            os.close(fd)
+            sys.exit(12)
+print("kikiops-sandbox-ok:"+nonce)
+'''
+
+
+def codex_sandbox_health(root,tree):
+    """No login/model request: exercise the installed local read-only sandbox.
+
+    Requires the permission-profile sandbox helper. No legacy/unsafe fallback.
+    The private empty Codex home excludes user config and credentials; managed
+    constraints are retained. This is a health check, not isolation certification.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="sandbox-health-",dir=root) as outer, \
+                tempfile.TemporaryDirectory(prefix=".sandbox-health-",dir=tree) as inner:
+            outside=Path(outer);inside=Path(inner);nonce=secrets.token_hex(16)
+            home=outside/"home";home.mkdir(mode=0o700)
+            for directory in (inside,outside):
+                path=directory/"readable";path.write_text(nonce);path.chmod(0o600)
+            cmd=["codex","sandbox","--permission-profile",":read-only","--include-managed-config",
+                 "--cd",str(tree),"--",sys.executable,"-I","-S","-B","-c",_SANDBOX_PROBE,
+                 str(inside),str(outside),nonce]
+            with subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                  start_new_session=True,env=sanitized_env()|{"CODEX_HOME":str(home)}) as proc:
+                try:
+                    stdout,_=bounded_exchange(proc,b"",SANDBOX_TIMEOUT_SECONDS,stdout_limit=1024,stderr_limit=16_384)
+                except BaseException:
+                    terminate(proc)
+                    raise
+            if proc.returncode or stdout!=f"kikiops-sandbox-ok:{nonce}\n".encode():
+                raise Pause("Sandbox probe did not confirm read-only execution")
+            if any((directory/"blocked").exists() or (directory/"readable").read_text()!=nonce
+                   for directory in (inside,outside)):
+                raise Pause("Sandbox probe changed its canary files")
+    except (OSError,subprocess.TimeoutExpired,Pause):
+        raise Pause("Codex sandbox health check failed; inspect host/CLI before retry, no fallback") from None
+
+
 def invoke_codex(config,root,tree,schema,prompt):
     """Single bounded invocation, never an API-key fallback."""
     if not provider_authorized(config,"codex"):
         raise Pause("Model use requires explicit existing-ChatGPT-allowance opt-in")
+    model_preflight(config,root,tree)
+    codex_sandbox_health(root,tree)
     schema_path=root/"schema.json";schema_path.write_text(json.dumps(schema))
     result=root/"result.json"
     auth_check()
@@ -145,6 +217,7 @@ def invoke_claude(config,root,tree,schema,prompt):
     """
     if not provider_authorized(config,"claude"):
         raise Pause("Claude requires separate subscription, disabled paid overage and isolated-host acknowledgments")
+    model_preflight(config,root,tree)
     policy=config.providers["claude"]
     # Probe only in the disposable outer directory, not in repository code.
     if not claude_flags_available(cwd=root):raise Pause("Claude restricted CLI flags unavailable; no unsafe fallback")

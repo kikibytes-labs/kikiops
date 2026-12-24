@@ -13,7 +13,7 @@ from kikiops.config import (Config, Project, ProviderPolicy, ROLES, load,
                             provider_for, provider_authorized, live_providers_authorized)
 from kikiops.controller import drain
 from kikiops.providers import Pause, CLAUDE_FLAGS, invoke_claude, resolve_adapter, bounded_exchange, terminate
-from kikiops.runner import git, run_analysis
+from kikiops.runner import git, run_analysis, snapshot
 from kikiops.store import Queue
 
 CLAUDE_FIXTURE='''
@@ -69,9 +69,43 @@ if mode=="error-envelope":envelope["is_error"]=True
 if mode=="missing-output":envelope.pop("structured_output")
 print(json.dumps(envelope))
 '''
+SANDBOX_FIXTURE='''
+if sys.argv[1:2]==["sandbox"]:
+    import errno,os,time
+    fixture=pathlib.Path(__file__).parent
+    fixture.joinpath("sandbox-called").touch()
+    modefile=fixture/"sandbox-mode"
+    mode=modefile.read_text() if modefile.exists() else "healthy"
+    assert sys.argv[sys.argv.index("--permission-profile")+1]==":read-only"
+    assert "--include-managed-config" in sys.argv
+    assert pathlib.Path(os.environ["CODEX_HOME"]).is_dir()
+    assert not pathlib.Path(os.environ["CODEX_HOME"],"config.toml").exists()
+    if mode=="failed":sys.exit(1)
+    if mode=="wrong-output":print("unexpected");sys.exit(0)
+    if mode=="timeout":time.sleep(30)
+    if mode=="oversized":print("x"*100000);sys.exit(0)
+    command=sys.argv[sys.argv.index("--")+1:]
+    assert command[1:5]==["-I","-S","-B","-c"]
+    code=command[5];sys.argv=["probe",*command[6:]]
+    probe_roots=sys.argv[1:3]
+    # Execute the real fixed probe under synthetic denied-open behavior. This
+    # validates the protocol, not the host's OS sandbox implementation.
+    def deny_write(event,args):
+        if event=="open" and isinstance(args[0],str) and any(args[0].startswith(p+os.sep) for p in probe_roots):
+            if mode=="outside-writable" and args[0].startswith(probe_roots[1]+os.sep):return
+            if mode=="creation-allowed" and args[2]&os.O_CREAT:return
+            if mode=="no-read" or args[2]&(os.O_WRONLY|os.O_RDWR|os.O_CREAT):
+                if mode=="no-space":raise OSError(errno.ENOSPC,"synthetic full volume")
+                raise PermissionError(errno.EACCES,"synthetic denial")
+    if mode!="writable":sys.addaudithook(deny_write)
+    exec(compile(code,"<synthetic-sandbox-probe>","exec"))
+    sys.exit(0)
+'''
 CODEX_FIXTURE='''
 import json,pathlib,sys
+'''+SANDBOX_FIXTURE+'''
 if sys.argv[1:3]==["login","status"]:
+    pathlib.Path(__file__).with_name("codex-auth-called").touch()
     print("Logged in using ChatGPT");sys.exit(0)
 pathlib.Path(__file__).with_name("codex-called").touch()
 args=sys.argv
@@ -143,6 +177,44 @@ class ProviderTests(unittest.TestCase):
                 self.assertFalse((self.bin/"claude-called").exists())
                 self.assertFalse((self.bin/"codex-called").exists())
 
+    def test_codex_sandbox_health_blocks_before_auth_or_dispatch(self):
+        for mode in ("failed","wrong-output","writable","creation-allowed","outside-writable","no-read","no-space","oversized","timeout"):
+            with self.subTest(mode=mode):
+                (self.bin/"sandbox-mode").write_text(mode)
+                self.enqueue("reviewer",mode)
+                with patch("kikiops.providers.SANDBOX_TIMEOUT_SECONDS",1 if mode=="timeout" else 15):
+                    with self.assertRaises(Pause):run_analysis(self.q.claim(),self.cfg)
+                self.assertTrue((self.bin/"sandbox-called").exists())
+                self.assertFalse((self.bin/"codex-auth-called").exists())
+                self.assertFalse((self.bin/"codex-called").exists())
+                self.assertFalse((self.bin/"claude-called").exists())
+
+    def test_health_failure_pauses_and_keeps_reservation_after_restart(self):
+        (self.bin/"sandbox-mode").write_text("failed")
+        self.enqueue("reviewer","broken");self.enqueue("correctness","independent")
+        self.assertEqual(drain(self.q,self.cfg,lambda t:run_analysis(t,self.cfg),live=True),(1,"paused"))
+        self.q.close();self.q=Queue(self.cfg.state)
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(drain(self.q,self.cfg,lambda t:self.fail("unexpected retry"),live=True),(0,"paused"))
+        self.assertFalse((self.bin/"codex-called").exists())
+        self.assertFalse((self.bin/"claude-called").exists())
+
+    def test_storage_and_snapshot_health_checked_for_both_adapters(self):
+        from types import SimpleNamespace
+        for provider in ("codex","claude"):
+            with snapshot(self.project,self.head) as (root,tree):
+                for blocked in (root,self.cfg.state):
+                    def available(path):return SimpleNamespace(free=0 if path==blocked else 10**12)
+                    with patch("kikiops.host_security.shutil.disk_usage",side_effect=available):
+                        with self.assertRaises(Pause):
+                            resolve_adapter(provider)(self.cfg,root,tree,{},"Synthetic task")
+                tree.chmod(0o755)
+                with self.assertRaises(Pause):
+                    resolve_adapter(provider)(self.cfg,root,tree,{},"Synthetic task")
+            self.assertFalse((self.bin/"sandbox-called").exists())
+            self.assertFalse((self.bin/"codex-called").exists())
+            self.assertFalse((self.bin/"claude-called").exists())
+
     def test_quota_stops_without_retry_or_fallback(self):
         self.mode("quota")
         self.enqueue("correctness","quota");self.enqueue("reviewer","other")
@@ -151,6 +223,30 @@ class ProviderTests(unittest.TestCase):
         self.assertFalse((self.bin/"codex-called").exists())
         self.assertEqual(self.q.usage_count(),1)
         self.assertEqual(self.q.snapshot()["counts"],{"interrupted":1,"ready":1})
+
+    def test_low_storage_pauses_without_spending_another_dispatch(self):
+        from types import SimpleNamespace
+        self.enqueue("reviewer","low-space");self.enqueue("correctness","later")
+        with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=0)):
+            self.assertEqual(drain(self.q,self.cfg,lambda t:run_analysis(t,self.cfg),live=True),(1,"paused"))
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(self.q.snapshot()["counts"],{"interrupted":1,"ready":1})
+        self.assertFalse((self.bin/"sandbox-called").exists())
+        self.assertFalse((self.bin/"codex-called").exists())
+        self.assertFalse((self.bin/"claude-called").exists())
+
+    def test_probe_success_and_failure_remove_canaries_before_model(self):
+        from kikiops.providers import codex_sandbox_health
+        for mode in ("healthy","writable","failed"):
+            (self.bin/"sandbox-mode").write_text(mode)
+            with snapshot(self.project,self.head) as (root,tree):
+                contents={p.relative_to(tree):p.read_bytes() for p in tree.rglob("*") if p.is_file()}
+                if mode=="healthy":codex_sandbox_health(root,tree)
+                else:
+                    with self.assertRaises(Pause):codex_sandbox_health(root,tree)
+                self.assertEqual(list(root.iterdir()),[tree])
+                self.assertEqual({p.relative_to(tree):p.read_bytes() for p in tree.rglob("*") if p.is_file()},contents)
+            self.assertFalse(root.exists())
 
     def test_invalid_result_never_approves_or_falls_back(self):
         for mode,error in (("error-envelope",Pause),("missing-output",ValueError),("invalid-risk",ValueError)):

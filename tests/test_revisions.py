@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from kikiops.config import Config, Project, ROLES, load
 from kikiops.revisions import prepared_project, fetch_exact
@@ -58,6 +59,12 @@ class RevisionTest(unittest.TestCase):
     def test_no_opt_in_no_fetch(self):
         with self.assertRaises(ValueError):
             with prepared_project(replace(self.project,fetch_missing_revisions=False),self.q.state,[self.head],fetch=lambda *a:self.fail("remote fetch")):pass
+
+    def test_state_storage_preflight_blocks_remote_acquisition(self):
+        with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(ValueError,"storage"):
+                with prepared_project(self.project,self.q.state,[self.head],fetch=lambda *a:self.fail("low-space fetch")):pass
+        self.assertEqual(list(self.q.state.glob("revision-*")),[])
 
     def test_exact_missing_commits_prepared_without_managed_clone_mutation(self):
         before=git(self.local,"show-ref")

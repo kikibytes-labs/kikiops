@@ -8,8 +8,10 @@ import unicodedata
 
 from .github import SHA
 from .revisions import local_git_env, local_objects
+from .config import MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_MB, integer
+from .host_security import storage_preflight
 
-MAX_FILES=50_000
+MAX_FILES=MAX_SNAPSHOT_FILES
 
 
 def git_read(project, args, *, data=None, stdout=subprocess.PIPE, timeout=60):
@@ -47,8 +49,10 @@ def safe_path(raw):
     return p
 
 
-def materialize(project, candidate, destination, *, max_bytes):
+def materialize(project, candidate, destination, *, max_bytes, max_files=MAX_FILES):
     """Use blob IDs and exact bytes, refusing special files/submodules/oversized input."""
+    integer(max_bytes,1,MAX_SNAPSHOT_MB*1024*1024,"max_bytes")
+    integer(max_files,1,MAX_FILES,"max_files")
     if not SHA.fullmatch(candidate) or not local_objects(project,[candidate]):
         raise ValueError("Exact local candidate required")
     raw=git_read(project,["ls-tree","-rz","--full-tree",candidate])
@@ -71,7 +75,7 @@ def materialize(project, candidate, destination, *, max_bytes):
                 raise ValueError("Colliding Git directory/file names")
             prefixes[normalized]=original
         entries.append((path,mode,oid))
-        if len(entries)>MAX_FILES:raise ValueError("Snapshot file count exceeds validation limit")
+        if len(entries)>max_files:raise ValueError("Snapshot file count exceeds configured limit")
     if not entries:raise ValueError("Empty candidate cannot be validated")
     request="".join(oid+"\n" for _,_,oid in entries).encode("ascii")
     info=git_read(project,["cat-file","--batch-check"],data=request).splitlines()
@@ -83,6 +87,12 @@ def materialize(project, candidate, destination, *, max_bytes):
             raise ValueError("Exact blob metadata unavailable")
         size=int(parts[2]);total+=size;sizes.append(size)
         if total>max_bytes:raise ValueError("Snapshot exceeds configured byte limit")
+    # cat-file's temporary stream and the extracted files coexist. Count each
+    # path's bytes even for duplicate blobs, plus stream framing, directories
+    # and per-file allocation slack (including empty files).
+    framing=sum(len(f"{oid} blob {size}\n".encode("ascii"))+1 for (_,_,oid),size in zip(entries,sizes))
+    storage_preflight(destination.parent,required_bytes=2*total+framing,
+                      allocation_units=len(prefixes)+2)
     destination.mkdir(mode=0o700)
     # Data is bounded before materialization. Git output is private and never committed.
     with tempfile.TemporaryFile(dir=destination.parent) as stream:

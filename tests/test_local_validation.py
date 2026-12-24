@@ -8,6 +8,7 @@ import tempfile
 import sys
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from kikiops.config import Project, ROLES
 from kikiops.local_executor import LocalDocker
@@ -216,6 +217,50 @@ class LocalValidationTest(unittest.TestCase):
         head=self.git("rev-parse","HEAD").decode().strip()
         with self.assertRaises(ValueError):
             materialize(self.project,head,self.root/"snapshot",max_bytes=100_000)
+
+    def test_storage_preflight_accounts_for_stream_and_extracted_tree(self):
+        from kikiops import validation_snapshot as snapshots
+        from kikiops.host_security import STORAGE_RESERVE_BYTES
+        out=self.root/"snapshot"
+        original=snapshots.git_read
+        calls=[]
+        def read(project,args,**kwargs):
+            calls.append(args)
+            return original(project,args,**kwargs)
+        # Enough for all tiny file contents alone, but not allocation overhead
+        # plus the simultaneous blob stream and free-space reserve.
+        with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=STORAGE_RESERVE_BYTES+1000)),patch.object(snapshots,"git_read",side_effect=read):
+            with self.assertRaisesRegex(ValueError,"storage"):
+                materialize(self.project,self.head,out,max_bytes=100_000)
+        self.assertNotIn(["cat-file","--batch"],calls)
+        self.assertFalse(out.exists())
+        with patch("kikiops.host_security.shutil.disk_usage",side_effect=OSError("private fixture detail")):
+            with self.assertRaisesRegex(ValueError,"storage") as error:
+                materialize(self.project,self.head,out,max_bytes=100_000)
+        self.assertNotIn("private fixture detail",str(error.exception))
+        self.assertFalse(out.exists())
+
+    def test_snapshot_limits_accept_exact_boundary_and_reject_one_more(self):
+        out=self.root/"counted"
+        count,total=materialize(self.project,self.head,out,max_bytes=100_000)
+        self.assertEqual(materialize(self.project,self.head,self.root/"exact",max_bytes=total,max_files=count),(count,total))
+        for limits in ({"max_bytes":total-1,"max_files":count},{"max_bytes":total,"max_files":count-1}):
+            with self.assertRaisesRegex(ValueError,"Snapshot"):
+                materialize(self.project,self.head,self.root/"refused",**limits)
+            self.assertFalse((self.root/"refused").exists())
+
+    def test_storage_budget_counts_duplicate_blob_paths_and_both_disk_copies(self):
+        from kikiops.host_security import STORAGE_RESERVE_BYTES
+        data=b"x"*(1024*1024)
+        (self.repo/"one.bin").write_bytes(data);(self.repo/"two.bin").write_bytes(data)
+        self.git("add",".");self.commit("duplicate blob fixture")
+        head=self.git("rev-parse","HEAD").decode().strip()
+        # Three MiB fits the extracted two MiB and overhead, but cannot also
+        # hold the batch stream. Deduplicating by blob ID is wrong for disk use.
+        with patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=STORAGE_RESERVE_BYTES+3*1024*1024)):
+            with self.assertRaisesRegex(ValueError,"storage"):
+                materialize(self.project,head,self.root/"refused",max_bytes=4*1024*1024)
+        self.assertFalse((self.root/"refused").exists())
 
     def test_case_colliding_directory_names_block_snapshot(self):
         # This fixture requires a case-sensitive filesystem. On a case-insensitive

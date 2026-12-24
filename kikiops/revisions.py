@@ -11,6 +11,7 @@ import tempfile
 from .config import REPO
 from .github import SHA, IntakeError
 from .store import private_state
+from .host_security import storage_preflight
 
 
 def local_git_env():
@@ -86,6 +87,9 @@ def prepared_project(project, state, revisions, *, complete_history=False, fetch
         return
     if not project.fetch_missing_revisions or not project.repository:
         raise ValueError("Required local Git object unavailable; prepare the exact revision")
+    # Reachable history has no known byte bound. This catches an already-full
+    # state volume; it is not a hard cap on the optional remote acquisition.
+    storage_preflight(private_state(state))
     # Fresh bare repository, no checkout, no hooks, no shallow/partial fetch.
     with tempfile.TemporaryDirectory(prefix="revision-",dir=private_state(state)) as tmp:
         path=Path(tmp)/"objects.git"

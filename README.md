@@ -116,7 +116,7 @@ The public source manifest, secret-pattern checker and optional staged-file hook
 
 ## Generic skills only
 
-Original framework-independent skills ship in `kikiops/skills/`: reviewer, correctness, performance, maintenance. KikiOps does not search ChatGPT, employer repositories, home folders, or other skill installations for existing skills. Never add company-specific, proprietary, confidential or employer-derived skills, instructions, code, sample data or policies.
+Original framework-independent skills ship in `kikiops/skills/`: independent PR risk review, correctness/regression audit, measured performance bottleneck audit, and behavior-preserving code maintenance. Stable role IDs remain reviewer, correctness, performance, and maintenance. Each playbook includes scope, investigation steps, evidence requirements, stop conditions, and public references. KikiOps does not search ChatGPT, employer repositories, home folders, or other skill installations for existing skills. Never add company-specific, proprietary, confidential or employer-derived skills, instructions, code, sample data or policies.
 
 An operator may add original, generic Markdown instructions explicitly to the local configuration directory's `skills/` folder. Example:
 

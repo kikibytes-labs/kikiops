@@ -93,6 +93,14 @@ class QueueTest(unittest.TestCase):
         f=self.root/"config.json"
         f.write_text(json.dumps({"state":str(self.root/"repo"/"state"),"projects":[{"name":"test","path":str(self.root/"repo")}]}))
         with self.assertRaises(ValueError):load(f)
+    def test_named_builtin_playbooks(self):
+        from kikiops.config import SKILL_FILES
+        self.assertEqual(set(SKILL_FILES),set(ROLES))
+        for role,filename in SKILL_FILES.items():
+            content=skill(role)
+            self.assertIn("name: "+filename.removesuffix(".md"),content)
+            self.assertIn("Public reference basis",content)
+            self.assertGreater(len(content.split()),400)
     def test_custom_skill_requires_explicit_review(self):
         f=self.root/"config.json"; (self.root/"skills").mkdir()
         (self.root/"skills"/"generic.md").write_text("Generic test strategy.")

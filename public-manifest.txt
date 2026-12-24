@@ -18,10 +18,10 @@ kikiops/privacy.py
 kikiops/proposal.py
 kikiops/publisher.py
 kikiops/runner.py
-kikiops/skills/correctness.md
-kikiops/skills/maintenance.md
-kikiops/skills/performance.md
-kikiops/skills/reviewer.md
+kikiops/skills/correctness-regression-audit.md
+kikiops/skills/behavior-preserving-code-maintenance.md
+kikiops/skills/measured-performance-bottleneck-audit.md
+kikiops/skills/independent-pr-risk-review.md
 kikiops/store.py
 public-manifest.txt
 pyproject.toml

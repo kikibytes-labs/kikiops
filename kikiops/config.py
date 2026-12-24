@@ -5,6 +5,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROLES = ("reviewer", "correctness", "performance", "maintenance")
+SKILL_FILES = {
+    "reviewer": "independent-pr-risk-review.md",
+    "correctness": "correctness-regression-audit.md",
+    "performance": "measured-performance-bottleneck-audit.md",
+    "maintenance": "behavior-preserving-code-maintenance.md",
+}
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 REPO = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 
@@ -92,5 +98,5 @@ def load(path: Path) -> Config:
 def skill(role: str, extra: dict[str,str] | None = None) -> str:
     if role not in ROLES:
         raise ValueError("Unknown role")
-    built_in = (Path(__file__).parent / "skills" / f"{role}.md").read_text()
+    built_in = (Path(__file__).parent / "skills" / SKILL_FILES[role]).read_text()
     return built_in + ("\n\nOwner-reviewed generic extension:\n" + extra[role] if extra and role in extra else "")

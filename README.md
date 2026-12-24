@@ -4,6 +4,17 @@ Local-first software engineering orchestration with a durable, priority-ordered 
 
 KikiOps is a **0.14.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
+## Coordinated final integration
+
+The operator-controlled [merge train](docs/merge-train.md) reserves one final
+integration slot per configured repository/target in the private queue. Prepared
+PRs enter in priority/FIFO order; independent model work continues. The slot
+survives restarts, records exact head/base revisions and explicit outcomes, and
+requires a reviewed rebind if an external change invalidates evidence. There is
+no automatic CI trigger, merge, distributed lock or approval; the existing
+independent merge/readiness gates remain authoritative. The same protocol can be
+used by separately scheduled agents through a private reviewer-owned handoff.
+
 ## Queue continuity and recovery
 
 Unstarted PR/issue evidence that becomes current again is requeued once, without replaying completed or previously dispatched work. The controller drains independently eligible tasks even when another waits for CI or owner input. Session and rolling usage limits, an operator pause, and a genuine provider quota failure are deliberate stop conditions.

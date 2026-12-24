@@ -110,3 +110,17 @@ Owner prepares the candidate externally → immutable local plan (current target
 ## Intended contract versus defect proposals
 
 Read-only roles may report a meaningful evidenced defect under either project policy. The default scoped patch lane remains behavior-equivalent. The separate evidence-backed proposal lane is explicitly owner-queued against the current local base and exact existing files; its approval digest binds project, author role, base, scope and private expected/observed contract evidence. Dispatch revalidates policy and digest; logical reviewer handoff retains the marker and evidence, and publisher admission rejects defect proposals independently of reviewer risk. No implementation or merge follows automatically. Transactional same-base overlap admission/retry and owner withdrawal avoid competing drafts while retaining review provenance and independent queue progress.
+
+
+## Independent final integration lane
+
+The explicit merge-train commands use a private SQLite reservation keyed by
+repository/target, separate from the work/review queue and model usage counters.
+Priority/FIFO admission, atomic compare-after-read reservation, and revision-
+bound rebind/release protect cooperating local processes from competing final
+integration. Active reservations persist through CI waits and restarts, never
+expire automatically, and do not stall unrelated analysis/preflight. Observe
+fresh remote PR/base metadata with read-only calls; changed/ambiguous observations
+are not authorization. The [coordination protocol](merge-train.md) also describes
+private single-writer handoffs for external scheduled agents; it cannot enforce
+them from a local state directory. No remote writes or automatic CI are added.

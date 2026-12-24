@@ -36,7 +36,8 @@ def main(argv=None):
     env["PIP_CONFIG_FILE"]=os.devnull
     env["PIP_DISABLE_PIP_VERSION_CHECK"]="1"
     run([sys.executable,"scripts/check_public.py","--worktree"],env=env)
-    run([sys.executable,"-m","unittest","discover","-s","tests","-v"],env=env)
+    # The complete suite can take several minutes on slower macOS hosts.
+    run([sys.executable,"-m","unittest","discover","-s","tests","-v"],env=env,timeout=600)
     run([sys.executable,"-m",package,"--help"],env=env)
     with tempfile.TemporaryDirectory(prefix="public-local-verify-") as d:
         tmp=Path(d)

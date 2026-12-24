@@ -461,7 +461,9 @@ python3 scripts/verify_local.py --wheel
 
 The first command runs the public-file guard, local tests, CLI smoke and optional installed Node.js dashboard syntax check. The second also builds a wheel from **only** manifest-listed public files, installs it into a temporary directory and runs the disposable pilot from that installed wheel outside the source checkout, using already-installed pip/setuptools/wheel with `--no-index --no-deps --no-build-isolation`. If tooling is missing, it fails rather than downloading or installing tools; the regular source verification remains available. All staging and test data are temporary; no service, model login, agent invocation, GitHub Actions, production data or deployment is involved. The verifier filters inherited environment variables, but is not a sandbox; run only trusted source in a restricted account. Optional GnuPG tests report skips if GnuPG is unavailable. A passing local suite is not live-provider, real-account, target-OS or release certification. Linux verification was exercised; run the same command on the intended macOS host before relying on it. Native Windows execution is not certified.
 
-## Controlled integration pilot (no model calls)
+## Controlled integration pilot
+
+### Offline simulation (no model calls)
 
 Run from source or an installed package:
 
@@ -471,13 +473,26 @@ python3 -m kikiops pilot
 
 This creates a disposable real Git repository and queue, reproduces a synthetic defect and tests its proposed correction in an isolated snapshot, checks exact patch review handoffs and a local dependency candidate, and verifies that waiting work does not stop unrelated tasks. Both provider routes are exercised with deterministic injected responses, **not live Codex or Claude**. The pilot also verifies integration priority, durable reservations, simulated remote base drift and explicit continuation. No network, hosted CI, repository publication, package manager, or real project state is used. Temporary data is removed on exit.
 
+### Explicit host trial
+
 To prepare a separate, persistent Mac host pilot, choose a new directory outside every checkout:
 
 ```sh
-python3 -m kikiops pilot --prepare "$HOME/kikiops-host-pilot"
+python3 -m kikiops pilot --prepare "$HOME/kikiops-host-pilot" --provider codex
 python3 -m kikiops --config "$HOME/kikiops-host-pilot/pilot-config.json" provider-plan
 python3 -m kikiops --config "$HOME/kikiops-host-pilot/pilot-config.json" status
 python3 -m kikiops --config "$HOME/kikiops-host-pilot/pilot-config.json" host-check --state "$HOME/kikiops-host-pilot/state" --check-filevault
 ```
 
-The generated configuration is disabled, contains only a local synthetic repo with no remote, and queues two read-only tasks. It cannot run models as generated. Do not enable live execution until the intended provider is installed, signed in under an existing eligible subscription, paid overage and credit purchases are disabled independently, and the host isolation requirements are satisfied. See the [local host security](docs/local-host-security.md) guidance. Verify login using `doctor --check-login` and/or `doctor --check-claude-login` for the selected provider; login is not billing verification. If only one provider has an eligible existing allowance, map both roles to that provider rather than enabling or buying another. Explicitly review the private config, enable `live_analysis` and the three approval flags for each selected provider only after verification, keep proposals/background disabled, and run one bounded `run --live` with the explicit pilot config. Never add `--sync`, `--watch` or `--background` to the host pilot. Stop on quota or auth errors. Review the two stored reports; successful synthetic execution is not independent reviewer authentication or production readiness.
+The generated configuration is disabled, contains only a local synthetic repo with no remote, and queues two read-only tasks. Preparation records the provider and fixture revision privately; a prior preparation lacking that binding must be recreated in a new directory. Use `--provider claude` for a Claude-only existing subscription or `--provider mixed` (the original default) only if both are independently eligible. It cannot run models as generated. Do not invoke the live pilot until the intended provider is installed, signed in under an existing eligible subscription, paid overage and credit purchases are disabled independently, and the host isolation requirements are satisfied. See the [local host security](docs/local-host-security.md) guidance. Verify login using `doctor --check-login` and/or `doctor --check-claude-login` for the selected provider; login is not billing verification.
+
+After personally verifying those three prerequisites on the intended isolated account, explicitly run the synthetic pilot once (the on-disk configuration remains disabled):
+
+```sh
+python3 -m kikiops pilot --run-prepared "$HOME/kikiops-host-pilot" --provider codex \
+  --acknowledge-existing-subscription \
+  --acknowledge-no-paid-overage \
+  --acknowledge-isolated-host
+```
+
+This command requires the explicit provider to match the private preparation-time provider/fixture binding and generated configuration, checks the exact built-in committed fixture and two untouched queue tasks, and constructs only an in-memory live configuration for the two bounded tasks. No live project, GitHub intake, proposals, watch mode, service, deployment or remote write is enabled. It reserves a one-shot attempt before dispatch and refuses replay even after a failure or interruption; inspect the reports and account usage before deciding on any new pilot. A provider quota/auth failure stops the batch. The receipt reports dispatch reservations, valid structured reports and provider route, not actual billed calls, cost or independent reviewer identity. The offline tests inject provider responses; only execution on the intended host exercises real CLI login and transport. Review private reports with the generated **disabled** config and CLI `report` command. Successful synthetic execution is not independent reviewer authentication, entitlement proof, credential isolation certification or release readiness.

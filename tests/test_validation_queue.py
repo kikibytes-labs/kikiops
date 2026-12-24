@@ -231,7 +231,8 @@ class ValidationQueueTest(unittest.TestCase):
             {"name":"sample","path":str(self.repo),"repository":"example/example","validation_plan":"validation.local.json"}]}
         path.write_text(json.dumps(raw));path.chmod(0o600)
         cfg=load(path)
-        self.assertEqual(cfg.projects["sample"].validation_plan,self.plan_path)
+        # Named sibling plans are anchored to the resolved config directory.
+        self.assertEqual(cfg.projects["sample"].validation_plan,self.plan_path.resolve())
         self.assertTrue(cfg.local_validation_queue_enabled)
         self.assertEqual(cfg.daily_max_local_jobs,2)
         path.chmod(0o644)

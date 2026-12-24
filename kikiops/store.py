@@ -1,0 +1,138 @@
+from __future__ import annotations
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+import fcntl
+
+STATES = ("ready", "running", "waiting_ci", "waiting_owner", "complete", "failed", "interrupted", "superseded")
+SEVERITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+class Queue:
+    def __init__(self, state: Path):
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.state = state
+        self.db = sqlite3.connect(state / "queue.sqlite", timeout=15, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS tasks (
+          id INTEGER PRIMARY KEY, project TEXT NOT NULL, role TEXT NOT NULL,
+          dedupe TEXT NOT NULL, severity TEXT NOT NULL, rank INTEGER NOT NULL,
+          title TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+          result TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+          UNIQUE(project, dedupe)
+        );
+        CREATE TABLE IF NOT EXISTS events (
+          id INTEGER PRIMARY KEY, task_id INTEGER, kind TEXT NOT NULL,
+          message TEXT NOT NULL, created REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        os.chmod(state / "queue.sqlite", 0o600)
+
+    def close(self):
+        self.db.close()
+
+    @contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def event(self, kind, message, task_id=None):
+        self.db.execute("INSERT INTO events(task_id,kind,message,created) VALUES(?,?,?,?)",
+                        (task_id, kind, message, time.time()))
+
+    def enqueue(self, project, role, key, severity, title, payload):
+        if severity not in SEVERITY or not key or not title:
+            raise ValueError("Invalid task")
+        now = time.time()
+        with self.transaction():
+            cur = self.db.execute("""INSERT OR IGNORE INTO tasks(project,role,dedupe,severity,rank,title,payload,status,created,updated)
+                VALUES(?,?,?,?,?,?,?,'ready',?,?)""",
+                (project, role, key, severity, SEVERITY[severity], title, json.dumps(payload), now, now))
+            row = self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?", (project,key)).fetchone()
+            if cur.rowcount:
+                self.event("queued", title, row["id"])
+            return row["id"], bool(cur.rowcount)
+
+    def control(self, key, value=None):
+        if value is not None:
+            self.db.execute("INSERT INTO control VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (key, str(value)))
+        row = self.db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def claim(self):
+        with self.transaction():
+            if self.control("paused") == "1":
+                return None
+            row = self.db.execute("SELECT * FROM tasks WHERE status='ready' ORDER BY rank, id LIMIT 1").fetchone()
+            if row:
+                self.db.execute("UPDATE tasks SET status='running',updated=? WHERE id=?", (time.time(),row["id"]))
+                self.event("started", row["title"], row["id"])
+                return dict(row)
+        return None
+
+    def finish(self, task_id, status, result):
+        if status not in STATES or status in ("ready","running"):
+            raise ValueError("Invalid terminal or waiting state")
+        with self.transaction():
+            cur = self.db.execute("UPDATE tasks SET status=?,result=?,updated=? WHERE id=? AND status='running'",
+                                  (status,json.dumps(result),time.time(),task_id))
+            if cur.rowcount != 1:
+                raise RuntimeError("Task no longer running")
+            self.event(status, str(result.get("summary",""))[:500],task_id)
+
+    def recover(self):
+        with self.transaction():
+            rows = self.db.execute("SELECT id FROM tasks WHERE status='running'").fetchall()
+            for row in rows:
+                self.db.execute("UPDATE tasks SET status='interrupted',updated=? WHERE id=?", (time.time(),row["id"]))
+                self.event("interrupted","Previous controller exited; explicit retry required.",row["id"])
+            return len(rows)
+
+    def retry(self, task_id):
+        with self.transaction():
+            cur = self.db.execute("UPDATE tasks SET status='ready',result=NULL,updated=? WHERE id=? AND status IN ('failed','interrupted','waiting_owner','waiting_ci')",
+                                  (time.time(),task_id))
+            if cur.rowcount != 1:
+                raise ValueError("Task is not retryable")
+            self.event("requeued","Explicit operator request",task_id)
+
+    def supersede(self, project, number, keep_key):
+        # Only non-running PR review tasks belonging to the same exact PR.
+        prefix = f"pr:{number}:"
+        with self.transaction():
+            rows = self.db.execute("SELECT id,dedupe FROM tasks WHERE project=? AND role='reviewer' AND status IN ('ready','waiting_ci','waiting_owner')",
+                                   (project,)).fetchall()
+            for row in rows:
+                if row["dedupe"].startswith(prefix) and row["dedupe"] != keep_key:
+                    self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?", (time.time(),row["id"]))
+                    self.event("superseded","Newer PR evidence available",row["id"])
+
+    def snapshot(self):
+        counts = {row["status"]:row["n"] for row in self.db.execute("SELECT status,count(*) n FROM tasks GROUP BY status")}
+        return {"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),
+                "tasks":[dict(r) for r in self.db.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT 200")],
+                "events":[dict(r) for r in self.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100")]}
+
+@contextmanager
+def controller_lock(state: Path):
+    state.mkdir(parents=True,exist_ok=True,mode=0o700)
+    fd = os.open(state / "controller.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another KikiOps controller is already running") from None
+        yield
+    finally:
+        os.close(fd)

@@ -1,0 +1,16 @@
+{
+  "state": "~/.local/state/kikiops",
+  "live_analysis": false,
+  "max_jobs": 5,
+  "timeout_seconds": 600,
+  "poll_seconds": 60,
+  "projects": [
+    {
+      "name": "example",
+      "path": "~/Developer/example",
+      "repository": null,
+      "base": "main",
+      "roles": ["reviewer", "correctness", "maintenance", "performance"]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+# Security and trust
+
+This preview intentionally has no publish, push, merge, CI trigger, deploy, or secret-management action. No real model or GitHub session was required for its deterministic tests.
+
+- Treat source, PR text, model JSON and skills as untrusted data. The queue validates project/role, task identity and structured model result. GitHub read evidence is not a merge decision.
+- Running tools with a sanitized environment and Codex read-only sandbox is defense in depth, **not an independent security boundary**. A local process may read files available to its OS account. Codex authentication/configuration and sandbox implementation need compatibility verification on the actual deployment host. Use a dedicated restricted account/VM and a read-only GitHub credential. Do not use a personal account with broad repository privileges or employer access.
+- Do not load company-specific skills, employer materials or proprietary workflow templates. Use original generic content only. Review every planned public commit and the archive contents. Never copy private repository config, workspace files, actual PR text, results, credentials, or user data into public examples or tests.
+- Git archives contain committed source, including any committed sensitive data. Opt in only for source authorized for model processing. Archives are extracted with the data filter, reject symlinks, and are removed on ordinary completion; abrupt termination may leave a temporary directory. Review and clean up privately as appropriate.
+- Existing repository settings, build hooks, third-party tools or extensions can be hostile; live execution is opt-in, only on a trusted host. The runner suppresses user Codex config with the CLI flag and never auto-trusts snapshots. It does not prove that every installed extension or tool is isolated. Do not expose its localhost dashboard via a tunnel or on a shared host.
+- Store config and all generated state outside source repos. A pause stops new dispatch but not an already active task. Interrupted tasks require explicit retry. Never automatically retry usage-limit failures or launch another worker to bypass them.
+- Future publish/merge capability must be implemented by a separate broker outside the agent process. Use distinct credentials, enforce repository allowlists, branch/role identities, expected SHA, current base/merge candidate, full required checks, reviewer independence, owner-decision gates and auditable operations. Fail closed. No direct main pushes.
+- This is a preview; do not run against release-critical private code until the live integration, operating environment and security boundaries are independently validated.
+
+Report security concerns privately to the project maintainer; do not post secrets or private source in a public issue.

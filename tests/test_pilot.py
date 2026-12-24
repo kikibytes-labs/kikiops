@@ -11,6 +11,9 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(report["processed_tasks"],6)
         self.assertEqual(report["counts"],{"complete":2,"waiting_owner":3,"waiting_ci":1})
         self.assertEqual(report["live_model_calls"],0)
+        self.assertTrue(report["integration_lane_simulated"])
+        self.assertEqual(report["github_writes"],0)
+        self.assertEqual(report["hosted_ci_runs"],0)
         self.assertFalse(report["real_provider_validation"])
 
     def test_preparation_disabled_and_no_overwrite(self):

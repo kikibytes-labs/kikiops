@@ -1,6 +1,9 @@
 """Durable integration coordination; all remote observations are synthetic."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
+import json
 import unittest
 from unittest.mock import patch
 
@@ -156,5 +159,50 @@ class MergeTrainTest(unittest.TestCase):
         def unavailable(*a):raise RuntimeError("read unavailable")
         with self.assertRaises(RuntimeError):train.reserve(self.q,self.project,observer=unavailable)
         self.assertEqual(train.list_train(self.q,self.project)["entries"][0]["status"],"queued")
+
+    def test_cli_end_to_end_with_read_only_github_transport(self):
+        # Exercise CLI parsing, private config, database reopening and the real
+        # remote-observation adapter with deterministic responses at its boundary.
+        from kikiops.cli import main
+        root=Path(self.temp.name)
+        repo=root/"fixture-repo";repo.mkdir()
+        config=root/"config.json"
+        config.write_text(json.dumps({"state":str(self.state),"projects":[{
+            "name":"example","path":str(repo),"repository":"example/example","roles":["reviewer"]}]}))
+        config.chmod(0o600)
+        calls=[]
+        def remote(args):
+            calls.append(args)
+            if args[:2]==["api","--hostname"]:
+                self.assertEqual(args,["api","--hostname","github.com","repos/example/example/git/ref/heads/main"])
+                return {"object":{"sha":self.base}}
+            self.assertEqual(args[:2],["pr","view"])
+            n=int(args[2]);self.assertEqual(args[3:5],["--repo","github.com/example/example"])
+            return {"number":n,"state":self.states[n],"headRefOid":self.heads[n],"baseRefOid":self.base,
+                    "baseRefName":"main","isDraft":False,"statusCheckRollup":[],"mergeable":"MERGEABLE"}
+        def cli(*args,success=True):
+            out,err=StringIO(),StringIO()
+            with redirect_stdout(out),redirect_stderr(err):
+                code=main(["--config",str(config),"merge-train","example",*args])
+            self.assertEqual(code,0 if success else 1,err.getvalue())
+            return json.loads(out.getvalue()) if success else err.getvalue()
+        with patch("kikiops.issues.gh_json",side_effect=remote),patch("kikiops.review_evidence.gh_json",side_effect=remote):
+            self.assertEqual(cli("status")["entries"],[])
+            self.assertEqual(calls,[])
+            cli("enqueue","1","--head",HEAD,"--priority","P2","--acknowledge-preflight")
+            cli("enqueue","2","--head",NEXT,"--priority","P1","--acknowledge-preflight")
+            active=cli("reserve")["ticket"]
+            self.assertEqual(active["pr"],2)
+            before=len(calls)
+            self.assertEqual(cli("reserve")["ticket"],active)
+            self.assertEqual(len(calls),before)
+            self.base=OTHER
+            self.assertEqual(cli("inspect")["status"],"changed_requires_review")
+            self.assertIn("External merge",cli("release",str(active["id"]),"--revision",str(active["revision"]),"--outcome","merged",success=False))
+            self.states[2]="MERGED"
+            released=cli("release",str(active["id"]),"--revision",str(active["revision"]),"--outcome","merged")
+            self.assertFalse(released["merge_authorized"])
+            self.assertEqual(cli("reserve")["ticket"]["pr"],1)
+        self.assertTrue(calls)
 
 if __name__=="__main__":unittest.main()

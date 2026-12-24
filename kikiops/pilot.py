@@ -14,6 +14,7 @@ from .proposal import digest, load_verified
 from .revisions import local_git_env
 from .runner import run_analysis, snapshot
 from .store import Queue
+from . import merge_train
 
 ROLES=("correctness","maintenance","reviewer")
 MAPPING={"correctness":"claude","maintenance":"codex","reviewer":"codex"}
@@ -125,10 +126,33 @@ def _simulate(root):
                 else:
                     _require((tree/"other.py").read_text()=="# Fixture comment\nVALUE = 4\n","maintenance fixture changed unexpectedly")
         _require(_git(repo,"rev-parse","HEAD")==base and not _git(repo,"status","--porcelain") and not _git(repo,"remote"),"fixture source mutated")
+        # Exercise the integration protocol without GitHub access. Coordinates
+        # reference the real disposable Git commits; remote state is synthetic.
+        lane=Project("pilot",repo,"example/example","main",ROLES)
+        q.db.executescript(merge_train.SCHEMA)
+        current_base=base
+        def observe(_project,number):
+            return {"state":"OPEN","head":candidate if number==1 else base,
+                    "base":current_base,"reported_pr_base":current_base}
+        merge_train.enqueue(q,lane,2,base,"P2",preflight_acknowledged=True,observer=observe)
+        merge_train.enqueue(q,lane,1,candidate,"P1",preflight_acknowledged=True,observer=observe)
+        reserved=merge_train.reserve(q,lane,observer=observe)["ticket"]
+        _require(reserved["pr"]==1,"integration priority")
+        reopened=Queue(cfg.state)
+        try:
+            _require(merge_train.list_train(reopened,lane)["entries"][0]==reserved,"integration reservation persisted")
+            current_base=candidate
+            _require(merge_train.inspect_slot(reopened,lane,observer=observe)["status"]=="changed_requires_review","integration drift gate")
+            _require(merge_train.reserve(reopened,lane,observer=observe)["ticket"]==reserved,"integration slot silently replaced")
+            merge_train.release(reopened,lane,reserved["id"],reserved["revision"],"deferred")
+            _require(merge_train.reserve(reopened,lane,observer=observe)["ticket"]["pr"]==2,"integration continuation")
+        finally:reopened.close()
         return {"simulation":True,"processed_tasks":processed,"counts":view["counts"],"stop_reason":reason,
                 "checks":["waiting task did not block independent work","exact proposal and review handoffs",
                           "exact dependency candidate and deduplication","synthetic defect reproduced then resolved in snapshot",
-                          "source unchanged and no remote","both provider routes exercised without adapters"],
+                          "source unchanged and no remote","both provider routes exercised without adapters",
+                          "integration priority, durable slot, detected drift and explicit continuation"],
+                "integration_lane_simulated":True,
                 "live_model_calls":0,"github_writes":0,"hosted_ci_runs":0,"real_provider_validation":False}
     finally:q.close()
 

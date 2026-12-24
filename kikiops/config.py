@@ -24,6 +24,7 @@ class Project:
     issue_label: str | None = None
     issue_role: str = "correctness"
     issue_priority: str = "P2"
+    fetch_missing_revisions: bool = False
 
 @dataclass(frozen=True)
 class Config:
@@ -89,7 +90,10 @@ def load(path: Path) -> Config:
                 raise ValueError("Issue intake requires an explicit label and GitHub repository")
             if issue_role not in roles or issue_role=="reviewer" or issue_priority not in ("P0","P1","P2","P3"):
                 raise ValueError("Invalid issue intake role/priority")
-        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority)
+        fetch_missing = item.get("fetch_missing_revisions",False)
+        if type(fetch_missing) is not bool or (fetch_missing and not repo):
+            raise ValueError("Revision read requires explicit opt-in and allowlisted repository")
+        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing)
     extra = {}
     custom = raw.get("include_generic_skills", {})
     if custom:

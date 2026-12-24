@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.4.0 background orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.4.1 background orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -44,7 +44,7 @@ The queue deduplicates manually submitted work by project/role/committed SHA/tit
 python3 -m kikiops sync
 ```
 
-Intake fingerprints PR number, exact head/base, author, draft and merge state, and check rollup. It supersedes obsolete pending reviews. This is not verification of actual required jobs or mergeability; intake has no GitHub mutation path. Fetch required exact Git objects into the allowlisted local clone yourself before running PR analysis. Missing objects, oversized diffs or unsupported symlink snapshots cause analysis failure rather than an invented review.
+Intake fingerprints PR number, exact head/base, author, draft and merge state, and check rollup. It supersedes obsolete pending reviews. This is not verification of actual required jobs or mergeability; intake has no GitHub mutation path. Required exact Git objects may be prepared manually or through the separately opted-in read-only revision adapter below. Missing objects, incomplete PR history, oversized diffs or unsupported symlink snapshots cause analysis failure rather than an invented review.
 
 ### Opted-in issue discovery
 
@@ -60,7 +60,15 @@ By default, issues are not ingested. Configure a dedicated existing issue label 
 
 Only open issues with that exact label are eligible for read-only investigation. Restrict label assignment to trusted maintainers; applying the label does **not** authorize code changes, issue edits, feature work, external actions or publication. Review text for data sensitivity before applying it. The controller fingerprints issue text and pins the remote base, stores only metadata (not the original title/body), and rechecks the label, text and base before and after analysis. The report may still contain issue details and must remain private. Common credential patterns and oversized text block dispatch; this is not a comprehensive privacy detector.
 
-Unchanged investigated issues are not repeated merely because unrelated main commits land. Changed issue text creates new evidence; closing or removing the label supersedes pending work. An identical formerly superseded issue may need a new explicit task. Pending issues are re-pinned when the base changes. Missing local commits are never invented; fetch approved revisions separately. No labels or issues are created automatically.
+Unchanged investigated issues are not repeated merely because unrelated main commits land. Changed issue text creates new evidence; closing or removing the label supersedes pending work. An identical formerly superseded issue may need a new explicit task. Pending issues are re-pinned when the base changes. Missing local commits are never invented; prepare exact revisions separately or explicitly enable the read-only adapter below. No labels or issues are created automatically.
+
+### Optional missing-revision preparation
+
+By default the controller uses already-present exact Git objects and does not fetch. If the dedicated host is approved for read-only repository access, the operator may set `fetch_missing_revisions: true` on a particular project with a GitHub repository configured. The adapter is used only for opted-in PR/issue analysis when exact local revisions or complete PR history are missing. It fetches the exact requested SHA(s) from the allowlisted GitHub HTTPS repository into a disposable private bare Git directory. No branch, worktree or Git configuration of the managed checkout is updated; there is no remote mutation. The process uses the existing GitHub CLI login as a Git credential helper, with interactive prompting disabled. Never configure broad or write-capable credentials for the worker.
+
+No shallow or partial history is requested; PR analysis needs the actual merge base. The adapter rechecks freshness after preparation and before invoking the model. It never automatically falls back to a different commit or retries a failed acquisition. Remote reads time out, but a full reachable history can be large and there is no hard byte/disk cap. Evaluate repository size and host storage before enabling; keep it off for unsuitable repositories and prepare revisions manually. Normal completion deletes the disposable private repository; a crash may leave it behind. No private source is added to the public platform repository.
+
+This capability has been tested against local Git fixtures and mocked command execution, not live GitHub authentication or a real private target. See the [Git fetch documentation](https://git-scm.com/docs/git-fetch) and [GitHub CLI credential helper documentation](https://cli.github.com/manual/gh_auth_setup-git).
 
 ## Explicitly opt in to live analysis
 
@@ -185,15 +193,15 @@ The file is intentionally not shipped, auto-synced, or stored in a public repo. 
 | Queue and audit history | `~/.local/state/kikiops/queue.sqlite` (private directory) |
 | Optional service plan and logs | Private state directory; never committed |
 | Demo queue | `~/.local/state/kikiops-demo/` |
-| Model snapshots | Temporary Git archives, cleaned on normal exit |
+| Model snapshots and optional revision storage | Private disposable Git objects and archives; cleaned on normal exit |
 | Dashboard | Loopback, read-only, no external assets |
 
 Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md) before using any private repository. The default local dashboard is not a multi-user or remotely exposed service. Logs/results may contain private code context: never publish state, config or reports.
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs and an explicit owner-gated draft publisher (offline-tested only).
-2. **Next:** validate real CLI on an isolated entitled host, reliable read-only revision preparation and CI evidence collection; add isolated regression test execution and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs and an explicit owner-gated draft publisher (offline-tested only).
+2. **Next:** validate real CLI on an isolated entitled host, real-host revision/credential validation and actual CI evidence collection; add isolated regression test execution and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

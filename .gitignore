@@ -52,3 +52,4 @@ private-denylist.txt
 
 # Generated local service plans
 com.kikiops.controller.plist
+revision-*/

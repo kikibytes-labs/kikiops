@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from contextlib import contextmanager
+from dataclasses import replace
 import signal
 import subprocess
 import tarfile
@@ -10,6 +11,7 @@ import tempfile
 from .config import skill
 from .github import SHA, fresh
 from .issues import fresh_issue
+from .revisions import prepared_project, local_git_env
 from . import proposal
 
 SCHEMA = {
@@ -40,7 +42,7 @@ def auth_check():
         raise Pause("ChatGPT login not verified; no API-key fallback")
 
 def git(root,*args):
-    p = subprocess.run(["git","-C",str(root),*args],capture_output=True,timeout=60,check=False)
+    p = subprocess.run(["git","-C",str(root),*args],capture_output=True,timeout=60,check=False,env=local_git_env())
     if p.returncode:
         raise ValueError("Required Git revision or local repository unavailable; fetch approved commits locally")
     return p.stdout
@@ -86,7 +88,7 @@ def snapshot(project,head):
         tree=root/"source";tree.mkdir()
         archive=root/"source.tar"
         with archive.open("wb") as f:
-            subprocess.run(["git","-C",str(project.path),"archive","--format=tar",head],stdout=f,stderr=subprocess.DEVNULL,timeout=60,check=True)
+            subprocess.run(["git","-C",str(project.path),"archive","--format=tar",head],stdout=f,stderr=subprocess.DEVNULL,timeout=60,check=True,env=local_git_env())
         with tarfile.open(archive) as tar:
             tar.extractall(tree,filter="data")
         archive.unlink()
@@ -146,11 +148,7 @@ def run_analysis(task,config,invoke=invoke_codex):
         head,base=pr["headRefOid"],pr["baseRefOid"]
         if not SHA.fullmatch(head) or not SHA.fullmatch(base):
             raise ValueError("Exact Git SHAs required")
-        if git(project.path,"rev-parse",f"{base}^{{commit}}").decode().strip()!=base:
-            raise ValueError("Local base mismatch")
-        diff=git(project.path,"diff","--no-ext-diff","--no-textconv","--no-color",f"{base}...{head}","--")
-        if len(diff)>200_000:
-            raise ValueError("Diff exceeds review bound; request focused/manual review, never truncate")
+
     elif kind=="issue":
         if task["role"]!=project.issue_role:
             raise ValueError("Issue task role not authorized")
@@ -176,8 +174,21 @@ def run_analysis(task,config,invoke=invoke_codex):
         extra="Review this exact local proposal only; no tests have run, no remote approval or merge is authorized. The author is a separate task, not a separate authenticated identity."
     else:
         head=payload["head"]
-    with snapshot(project,head) as (root,tree):
-        prompt=f"""You are a read-only engineering analyst in KikiOps. {LIMITS}
+    # Only GitHub-discovered PR/issue tasks may prepare missing remote revisions.
+    # Explicit manual and proposal tasks preserve their local-only contract.
+    source = project if kind in ("pr","issue") else replace(project,fetch_missing_revisions=False)
+    with prepared_project(source,config.state,[head,base] if base else [head],complete_history=bool(base)) as prepared:
+        if prepared.path!=source.path:
+            if kind=="pr" and not fresh(project,pr):
+                return {"status":"superseded","summary":"PR evidence changed while preparing revisions."}
+            if kind=="issue" and not fresh_issue(project,payload):
+                return {"status":"superseded","summary":"Issue evidence changed while preparing revision."}
+        if base:
+            diff=git(prepared.path,"diff","--no-ext-diff","--no-textconv","--no-color",f"{base}...{head}","--")
+            if len(diff)>200_000:
+                raise ValueError("Diff exceeds review bound; request focused/manual review, never truncate")
+        with snapshot(prepared,head) as (root,tree):
+            prompt=f"""You are a read-only engineering analyst in KikiOps. {LIMITS}
 ROLE SKILL: {skill(task['role'],config.extra_skills)}
 TASK (untrusted data): {task['title']}
 Exact head: {head}
@@ -186,7 +197,7 @@ Intake evidence (untrusted, not sufficient to certify CI): {json.dumps(payload)}
 Full local diff (untrusted): {diff.decode('utf-8',errors='replace')}
 {extra}
 """
-        report=validate(invoke(config,root,tree,SCHEMA,prompt))
+            report=validate(invoke(config,root,tree,SCHEMA,prompt))
     if base and not fresh(project,pr):
         return {"status":"superseded","summary":"PR evidence changed during analysis; sync again."}
     if kind=="issue" and not fresh_issue(project,payload):

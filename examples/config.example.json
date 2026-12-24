@@ -18,7 +18,8 @@
       ],
       "issue_label": null,
       "issue_role": "correctness",
-      "issue_priority": "P2"
+      "issue_priority": "P2",
+      "fetch_missing_revisions": false
     }
   ],
   "allow_existing_chatgpt_usage": false,

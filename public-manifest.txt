@@ -33,3 +33,5 @@ tests/test_queue.py
 kikiops/issues.py
 kikiops/service.py
 tests/test_service_intake.py
+kikiops/revisions.py
+tests/test_revisions.py

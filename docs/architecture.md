@@ -32,7 +32,7 @@ Manual task / GitHub PR or opted-in issue intake
 - Global pause holds all new dispatch. Task-level blocking does not hold unrelated work.
 - Session unit cap is explicit and persistent; operator resume is required after the cap. Idle watch sleeps without asking the model. The cap is a conservative initial budget decision, not a way to evade platform limits.
 
-GitHub status rollup is only intake evidence, not proof of full CI. The controller rechecks fingerprints around PR analysis, but does not certify merge candidates. It deliberately does not automatically fetch, rebase, create branches, execute CI, or write to GitHub. New PR states create independent task keys; completed old reports remain for audit.
+GitHub status rollup is only intake evidence, not proof of full CI. The controller rechecks fingerprints around PR analysis, but does not certify merge candidates. By default it does not fetch; optional exact-revision preparation uses private disposable Git object storage, and never rebases, creates remote branches, executes CI, or writes to GitHub. New PR states create independent task keys; completed old reports remain for audit.
 
 ## Continuous background dispatch
 
@@ -40,7 +40,7 @@ The one-shot session unit cap still applies to foreground mode. Explicit backgro
 
 Idle loops wait at the configured polling interval, without model calls. A failed GitHub source is excluded for the rest of that session (other repositories/sources and queued work stay eligible). One global quota failure halts all dispatch. If every configured intake source is blocked, ready work drains and the controller exits. Source health transitions and the last recorded controller state/timestamp are stored privately; the timestamp is not proof of live process health.
 
-Issue intake is explicitly label-scoped and read-only. The queue records exact text fingerprints and a pinned base, not the original text. A fresh eligibility/content/base check precedes and follows investigation. Completed unchanged issues are not churned on main updates. No automatic issue creation or patch generation follows intake. A local exact revision is required, and is prepared separately.
+Issue intake is explicitly label-scoped and read-only. The queue records exact text fingerprints and a pinned base, not the original text. A fresh eligibility/content/base check precedes and follows investigation. Completed unchanged issues are not churned on main updates. No automatic issue creation or patch generation follows intake. A verified exact revision is required. When explicitly enabled for an allowlisted GitHub project, missing PR/issue revisions may be read into a private disposable bare repository. Local Git reads disable lazy remote fetch; remote acquisition has a timeout, no prompt, no shallow history, and revalidates exact revisions and current intake evidence. Neither the managed checkout nor any remote ref is changed. Offline fixtures validate this path; real remote permissions, reachability and host disk/bandwidth limits remain unverified.
 
 ## Scoped proposal path
 
@@ -62,6 +62,7 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | Dedupe, priority, exclusive dispatch lock, recovery, quota and job caps | Deterministic tests |
 | GitHub PR and opt-in issue transition/closure handling | Mocked responses |
 | Background continuation, intake failure isolation, quota stops and rolling cap | Deterministic tests |
+| Exact revision preparation and stale evidence rejection | Local Git fixtures and mocked remote command; no actual remote fetch |
 | macOS service plan and non-restart settings | Offline plan tests; no real launch |
 | Generic skill path and owner-review gate | Deterministic test |
 | Codex-shaped subprocess, exact-patch generation/handoff and rolling cap | Offline integration tests |

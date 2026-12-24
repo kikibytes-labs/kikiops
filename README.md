@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.11.1 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.12.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Queue continuity and recovery
 
@@ -23,6 +23,22 @@ python3 -m kikiops --config /path/to/private/config.json dependency-plan PROJECT
 ```
 
 This read-only local command inventories recognized manifests, lockfiles and checksum/requirements files from exact committed Git trees. With a base, it lists files changed between the two snapshots, including deleted manifests and locks, and counts other changed paths. It supports common Node, Python, Dart, JVM, Go, Rust, Ruby, PHP, Swift, .NET and Deno conventions. Detection is heuristic, not a complete dependency graph; generated, renamed or nonstandard manifests require manual review. It never runs a package manager, resolves packages, queries advisories, downloads revisions, changes the worktree, dispatches an agent or certifies risk. Review actual versions, upstream evidence, usage, peer/SDK constraints and test coverage before any dependency PR. Package upgrades and lockfile mutation remain outside automated proposal scope.
+
+### Owner-prepared dependency candidate review
+
+When you already have a dependency update committed locally (prepared separately by an authorized owner or worker), bind its **exact full head SHA** and **current local target SHA** before queueing an independent reviewer-role task:
+
+```sh
+python3 -m kikiops --config /path/to/private/config.json dependency-review-plan PROJECT HEAD_SHA --base BASE_SHA
+python3 -m kikiops --config /path/to/private/config.json queue-dependency-review PROJECT HEAD_SHA --base BASE_SHA --approve-digest PLAN_SHA256
+```
+
+The plan contains the digest and size of the entire bounded diff, recognized changed dependency paths and the count of other changed paths. Queueing requires the exact plan digest and deduplicates repeated approvals. Dispatch later revalidates the local target, candidate ancestry and exact diff before calling a configured, explicitly enabled agent; a changed local target invalidates the task. A binary, oversized or non-UTF-8 diff requires manual review. Review includes other source changes, not only the manifests. Neither command runs a package manager, validates upstream releases, starts CI, invokes a live agent, writes a branch or authorizes a merge. The existing live usage opt-ins and reservation limits govern any later separate dispatch. Local target evidence is not remote base freshness or independent authenticated reviewer identity. Do not interpret a report as approval. Generic patch/publication scopes now exclude the recognized dependency/build manifests, including alternative ecosystems and development requirements. Package resolution and authoring remain an operator/authorized worker activity outside this preview.
+
+### Exact model source boundary
+
+Analysis and proposal snapshots now use the same hash-verified regular Git blob materializer as local validation, not Git archive export filters. This retains otherwise omitted files and literal committed bytes, rejects submodules, symlinks and colliding paths, and fails closed above 50,000 files or 256 MiB of committed content. High-confidence credential patterns in the snapshot or outbound prompt/diff and credential-shaped committed filenames are rejected without logging their contents. This is conservative screening, not a complete secret detector or DLP system. Use only source explicitly authorized for model processing and an isolated account. Large/sensitive projects require a manual scoped review, never silent truncation.
+
 
 ## Start locally (no AI calls)
 
@@ -364,7 +380,7 @@ The file is intentionally not shipped, auto-synced, or stored in a public repo. 
 | Local validation and merge policy plans | Private owner configuration directory; never committed |
 | Local validation receipts, cleanup marker and outputs | Private state `validation/` directory; never committed |
 | Demo queue | `~/.local/state/kikiops-demo/` |
-| Model snapshots and optional revision storage | Private disposable Git objects and archives; cleaned on normal exit |
+| Model snapshots and optional revision storage | Private disposable Git objects and verified regular-blob snapshots; cleaned on normal exit |
 | Dashboard | Loopback, read-only, no external assets |
 
 Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md) before using any private repository. The local dashboard requires an ephemeral token generated at startup, stays loopback-only, and exposes only queue metadata and event kinds. Raw payloads, reports, event messages and pause reasons are not served. Inspect a stored report privately with `python3 -m kikiops report TASK_ID` (use the same private config). Do not run the dashboard in redirected or shared terminals, or expose it through tunnels. Lock clears the browser view, not the server token; stop the dashboard to revoke it. Logs/results may contain private code context: never publish state, config or reports. See [local host security](docs/local-host-security.md) before enabling live work.

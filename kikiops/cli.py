@@ -38,6 +38,11 @@ def parser():
     sub.add_parser("provider-plan",help="Inspect configured project/role agent mappings without calling any agent")
     dep=sub.add_parser("dependency-plan",help="Read-only exact local dependency scope inventory; no upgrade or model calls")
     dep.add_argument("project");dep.add_argument("head");dep.add_argument("--base")
+    dr=sub.add_parser("dependency-review-plan",help="Bind an existing local dependency candidate to full diff and local base; no agent calls")
+    dr.add_argument("project");dr.add_argument("head");dr.add_argument("--base",required=True)
+    dq=sub.add_parser("queue-dependency-review",help="Queue exact owner-approved local dependency review; no model calls")
+    dq.add_argument("project");dq.add_argument("head");dq.add_argument("--base",required=True)
+    dq.add_argument("--approve-digest",required=True);dq.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
     host=sub.add_parser("host-check",help="Read only local security metadata, no credentials or remote requests")
     host.add_argument("--state",type=Path,default=Path("~/.local/state/kikiops"),help="Explicit intended state directory; does not load config contents")
     host.add_argument("--check-filevault",action="store_true",help="Read macOS boot FileVault status only")
@@ -168,11 +173,11 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
-        if a.command=="dependency-plan":
-            from .dependencies import inventory
+        if a.command in ("dependency-plan","dependency-review-plan"):
+            from .dependencies import inventory,review_plan
             project=cfg.projects.get(a.project)
             if not project:raise ValueError("Project not allowlisted")
-            try:report=inventory(project,a.head,a.base)
+            try:report=inventory(project,a.head,a.base) if a.command=="dependency-plan" else review_plan(project,a.head,a.base)[0]
             except subprocess.TimeoutExpired:raise ValueError("Local dependency inventory timed out; no scope certified") from None
             print(json.dumps(report,indent=2));return 0
         if a.command=="provider-plan":
@@ -225,6 +230,13 @@ def main(argv=None):
                 row=q.db.execute("SELECT result FROM tasks WHERE id=?",(a.task,)).fetchone()
                 if row is None or row["result"] is None:raise ValueError("No stored report for this task")
                 print(json.dumps(json.loads(row["result"]),indent=2))
+            elif a.command=="queue-dependency-review":
+                from .dependencies import enqueue_review
+                project=cfg.projects.get(a.project)
+                if not project:raise ValueError("Project not allowlisted")
+                try:i,new=enqueue_review(q,project,a.head,a.base,a.approve_digest,a.priority)
+                except subprocess.TimeoutExpired:raise ValueError("Dependency evidence timed out; no approval queued") from None
+                print(f"Local dependency review {i}: {'queued' if new else 'already recorded'}; no model calls")
             elif a.command=="queue-validation":
                 i,new=enqueue_validation(q,cfg,a.project,a.candidate,a.base,a.approve_plan_digest,
                                          targeted=a.targeted,review_task=a.review_task,priority=a.priority)

@@ -102,3 +102,7 @@ The provider adapter contract accepts the existing private disposable snapshot, 
 ## Continuity evidence and crash boundary
 
 Offline integration tests exercise multi-role work arriving during dispatch, CI/owner waits, rediscovered unstarted evidence, malformed intake lists, real separate-process lock exclusion, forced controller termination, durable usage reservation and explicit recovery. They assert no replay and continuation after cleanup acknowledgment. A crash cannot prove that a detached provider CLI or container stopped; the queue retains its reservation and refuses new dispatch until the owner verifies cleanup. Atomic pause/finish and persistent stop reasons reduce ambiguous state. This is not real-provider uptime, distributed locking, or cross-platform certification.
+
+## Local dependency candidate lane
+
+Owner prepares the candidate externally → immutable local plan (current target, ancestor head, full diff hash, manifest inventory) → exact-digest authorized reviewer-role task → dispatch revalidates the plan and base, materializes hash-verified regular blobs and screens source/prompt for credential patterns → read-only recommendation. No dependency resolution, remote freshness, CI success, independent identity or publishing authority is implied. Binary or oversized evidence fails closed. Duplicate approvals reuse the same queue identity. The separate model transport remains provider-independent.

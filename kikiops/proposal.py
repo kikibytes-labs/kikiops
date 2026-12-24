@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 import tempfile
 from .github import SHA
+from .dependency_paths import classify as dependency_path
 
 MAX_FILE = 32_000
 MAX_PATCH = 80_000
@@ -32,6 +34,7 @@ def check_path(name):
     if any(not p or p in (".","..") or p.startswith(".") or p.lower() in DENIED for p in parts):
         raise ValueError("Protected or noncanonical patch path")
     leaf=parts[-1].lower()
+    if dependency_path(name) is not None:raise ValueError("Dependency/build manifest requires dedicated review")
     if leaf in DENIED_NAMES or leaf.endswith((".lock",".pem",".key",".p12",".jks",".keystore",".exe",".dll",".so",".sh",".yml",".yaml")) or any(t in leaf for t in ("secret","credential","password","token")):
         raise ValueError("Sensitive, executable or build/configuration file excluded")
     return name
@@ -111,17 +114,36 @@ def check_applicable(originals,patch):
         if p.returncode:
             raise ValueError("Generated patch did not apply cleanly to exact originals")
 
+def _private_artifact_dir(path):
+    info=path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+        raise ValueError("Proposal directory must be owner-only and not a symlink")
+
+def _private_patch(path):
+    try:_private_artifact_dir(path.parent)
+    except OSError:raise ValueError("Proposal directory absent or unsafe") from None
+    try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except OSError:raise ValueError("Proposal file absent or unsafe") from None
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1
+                or info.st_mode&0o077 or not 0<info.st_size<=MAX_PATCH):
+            raise ValueError("Proposal file must be bounded and owner-only")
+        with os.fdopen(fd,"rb",closefd=False) as f:data=f.read(MAX_PATCH+1)
+        if len(data)>MAX_PATCH:raise ValueError("Proposal artifact too large")
+        return data
+    finally:os.close(fd)
+
 def persist(state,task,head,paths,patch,originals):
     artifact_dir=state/"proposals"
     artifact_dir.mkdir(mode=0o700,exist_ok=True)
-    if artifact_dir.is_symlink():
-        raise ValueError("Proposal directory cannot be a symlink")
+    _private_artifact_dir(artifact_dir)
     sha=digest(patch)
     path=artifact_dir/(sha+".patch")
     try:
         fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     except FileExistsError:
-        if path.is_symlink() or not path.is_file() or path.read_bytes()!=patch:raise ValueError("Existing proposal artifact changed")
+        if _private_patch(path)!=patch:raise ValueError("Existing proposal artifact changed")
     else:
         with os.fdopen(fd,"wb") as handle:
             handle.write(patch);handle.flush();os.fsync(handle.fileno())
@@ -135,9 +157,7 @@ def load_verified(state,manifest,project):
     if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha):
         raise ValueError("Invalid patch digest")
     path=state/"proposals"/(sha+".patch")
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_PATCH:
-        raise ValueError("Proposal file absent or unsafe")
-    patch=path.read_bytes()
+    patch=_private_patch(path)
     if not patch or digest(patch)!=sha:
         raise ValueError("Proposal artifact digest mismatch")
     return patch

@@ -293,6 +293,10 @@ class Queue:
                 "events":[dict(r) for r in self.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100")]}
 
 def private_state(state: Path):
+    resolved=state.expanduser().resolve()
+    source=Path(__file__).resolve().parent.parent
+    if resolved==source or source in resolved.parents or any((p/".git").exists() or (p/".git").is_symlink() for p in (resolved,*resolved.parents)):
+        raise ValueError("Controller state must be outside source and all Git checkouts")
     state.mkdir(parents=True,exist_ok=True,mode=0o700)
     if state.is_symlink() or not state.is_dir() or state.stat().st_uid!=os.getuid() or state.stat().st_mode&0o077:
         raise ValueError("Controller state directory must be private (0700)")

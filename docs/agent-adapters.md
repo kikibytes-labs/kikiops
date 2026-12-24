@@ -62,6 +62,20 @@ Claude Code must support the documented restricted-mode flags; KikiOps intention
 
 Public provider documentation: [Claude Code CLI options](https://code.claude.com/docs/en/cli-reference), [programmatic and structured output](https://code.claude.com/docs/en/headless), [subscription versus API credit billing](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans).
 
+Provider calls, authentication probes, capability checks and the Codex sandbox
+canary share bounded transport and process-group cleanup. An exited leader with
+remaining children is rejected, even when its output looks successful. Cleanup
+allows three seconds for TERM, then sends KILL to the original group and waits
+up to three more seconds for it to disappear. Unknown or failed cleanup pauses
+dispatch; the durable usage reservation stays spent. No unbounded subprocess
+context-manager wait follows a cleanup failure.
+
+This verifies the original process group, not descendants that deliberately
+create another session, external services, containers or processes left after
+an abrupt controller kill. Those still require isolated-host validation and
+explicit recovery inspection. Synthetic child-heartbeat and queue-restart
+tests exercise cleanup without a model, credential or network request.
+
 ## Extending to another agent
 
 Add a reviewed adapter implementing the `(config, root, tree, schema, prompt) -> dict` contract in the provider module and register its stable name in the provider catalog and adapter registry. The orchestration, queue, role guidance, patch validation and release decisions do not require rewriting. An adapter must:

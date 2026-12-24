@@ -5,17 +5,22 @@ import json
 import os
 from pathlib import Path
 import sys
+import shutil
+import subprocess
 from .config import Config, Project, ROLES, load
 from .controller import drain
 from .dashboard import serve
 from .github import sync
-from .runner import demo_runner, run_analysis, git
+from .runner import demo_runner, run_analysis, git, current_base, auth_check, Pause
+from .proposal import check_scope, read_scoped, load_verified
 from .store import Queue, controller_lock
 
 def parser():
     p=argparse.ArgumentParser(prog="kikiops")
     p.add_argument("--config",default="~/.config/kikiops/config.json")
     sub=p.add_subparsers(dest="command",required=True)
+    doctor=sub.add_parser("doctor",help="Check local tools without a model call")
+    doctor.add_argument("--check-login",action="store_true",help="Explicitly check Codex login status (no model invocation)")
     d=sub.add_parser("demo",help="Exercise isolated simulated queue, no AI or GitHub calls")
     d.add_argument("--state",default="~/.local/state/kikiops-demo")
     d.add_argument("--serve",action="store_true")
@@ -23,6 +28,12 @@ def parser():
     a=sub.add_parser("add",help="Queue a read-only analysis of current committed HEAD")
     a.add_argument("project");a.add_argument("role",choices=ROLES);a.add_argument("title")
     a.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
+    ptask=sub.add_parser("propose",help="Queue a scoped patch proposal against the local base")
+    ptask.add_argument("project");ptask.add_argument("role",choices=[r for r in ROLES if r!="reviewer"])
+    ptask.add_argument("title");ptask.add_argument("--file",action="append",required=True)
+    ptask.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
+    show=sub.add_parser("patch",help="Print exact verified local patch; no apply or publication")
+    show.add_argument("task",type=int)
     sub.add_parser("sync",help="Ingest current GitHub PR evidence without mutations")
     run=sub.add_parser("run",help="Run queued live analysis only when explicitly enabled")
     run.add_argument("--live",action="store_true",required=True);run.add_argument("--watch",action="store_true")
@@ -56,17 +67,34 @@ def demo(args):
     if args.serve:serve(state,args.port)
     return 0
 
+def doctor(args):
+    report={"python_supported":sys.version_info>=(3,12),"git_present":bool(shutil.which("git")),
+            "gh_present":bool(shutil.which("gh")),"codex_present":bool(shutil.which("codex")),
+            "chatgpt_login":"not checked","model_calls":0,"live_billing_entitlement":"not verified"}
+    if report["codex_present"]:
+        try:
+            p=subprocess.run(["codex","exec","--help"],capture_output=True,text=True,timeout=15,check=False)
+            report["codex_required_flags"]=p.returncode==0 and all(flag in p.stdout for flag in ("--output-schema","--output-last-message","--ignore-user-config","--sandbox","--ephemeral"))
+        except (OSError,subprocess.TimeoutExpired):
+            report["codex_required_flags"]=False
+    if args.check_login:
+        try:auth_check();report["chatgpt_login"]="verified login mode only"
+        except Pause:report["chatgpt_login"]="not verified; do not run live"
+    print(json.dumps(report,indent=2))
+    return 0
+
 def main(argv=None):
     os.umask(0o077)
     a=parser().parse_args(argv)
     try:
         if a.command=="demo":return demo(a)
+        if a.command=="doctor":return doctor(a)
         cfg=load(Path(a.config).expanduser())
         q=Queue(cfg.state)
         try:
             if a.command=="status":
                 s=q.snapshot()
-                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],
+                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],
                                   "tasks":[{k:t[k] for k in ("id","project","role","title","severity","status")} for t in s["tasks"]]},indent=2))
             elif a.command=="add":
                 project=cfg.projects.get(a.project)
@@ -76,13 +104,32 @@ def main(argv=None):
                 key="manual:"+hashlib.sha256(json.dumps([a.role,head,a.title]).encode()).hexdigest()
                 i,new=q.enqueue(a.project,a.role,key,a.priority,a.title,{"kind":"manual","head":head})
                 print(f"Task {i}: {'queued' if new else 'already recorded'}")
+            elif a.command=="propose":
+                project=cfg.projects.get(a.project)
+                if not project or a.role not in project.roles or "reviewer" not in project.roles:
+                    raise ValueError("Project must allow implementation and reviewer roles")
+                if not cfg.live_proposals:
+                    raise ValueError("Enable live_proposals explicitly before queueing patch work")
+                paths=check_scope(a.file);head=current_base(project)
+                read_scoped(project,head,paths,git)
+                key="proposal:"+hashlib.sha256(json.dumps([a.role,head,a.title,paths]).encode()).hexdigest()
+                i,new=q.enqueue(a.project,a.role,key,a.priority,a.title,{"kind":"proposal","head":head,"paths":paths})
+                print(f"Task {i}: {'queued' if new else 'already recorded'}")
+            elif a.command=="patch":
+                row=q.db.execute("SELECT project,result FROM tasks WHERE id=?",(a.task,)).fetchone()
+                if not row or not row["result"]:
+                    raise ValueError("No recorded proposal")
+                report=json.loads(row["result"]);manifest=report.get("proposal")
+                if not manifest or manifest["author_task"]!=a.task or row["project"] not in cfg.projects:
+                    raise ValueError("Task has no allowlisted proposal")
+                sys.stdout.write(load_verified(cfg.state,manifest,row["project"]).decode())
             elif a.command=="sync":
                 with controller_lock(cfg.state):
                     print(f"New review tasks: {sum(sync(q,p) for p in cfg.projects.values())}")
             elif a.command=="run":
-                if not cfg.live_analysis:
-                    raise ValueError("Set live_analysis=true only after reviewing security and allowance requirements")
-                n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync)
+                if not cfg.live_analysis or not cfg.allow_existing_chatgpt_usage:
+                    raise ValueError("Explicit live_analysis and allow_existing_chatgpt_usage opt-in required")
+                n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True)
                 print(f"Dispatched {n} task(s); {why}")
             elif a.command=="pause":
                 q.control("pause_reason","Operator requested pause after active task");q.control("paused","1")

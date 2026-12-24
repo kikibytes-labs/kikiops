@@ -10,7 +10,15 @@
       "path": "~/Developer/example",
       "repository": null,
       "base": "main",
-      "roles": ["reviewer", "correctness", "maintenance", "performance"]
+      "roles": [
+        "reviewer",
+        "correctness",
+        "maintenance",
+        "performance"
+      ]
     }
-  ]
+  ],
+  "allow_existing_chatgpt_usage": false,
+  "daily_max_jobs": 5,
+  "live_proposals": false
 }

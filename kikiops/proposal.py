@@ -1,0 +1,141 @@
+"""Patch-only proposal boundary. Never writes to a managed repository."""
+from __future__ import annotations
+from dataclasses import dataclass
+import difflib
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from .github import SHA
+
+MAX_FILE = 32_000
+MAX_PATCH = 80_000
+MAX_FILES = 5
+PATH = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,239}$")
+DENIED = {"node_modules","vendor","dist","build","infra","terraform","deploy","deployment","ci","secrets","credentials"}
+DENIED_NAMES = {"dockerfile","makefile","package.json","package-lock.json","pnpm-lock.yaml","yarn.lock","pubspec.yaml","pubspec.lock","pyproject.toml","requirements.txt","gemfile","gemfile.lock","cargo.toml","cargo.lock","pom.xml","build.gradle","gradle.properties","agents.md","security.md"}
+
+@dataclass(frozen=True)
+class ProposalOutcome:
+    report: dict
+    manifest: dict
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def check_path(name):
+    if not isinstance(name,str) or not PATH.fullmatch(name):
+        raise ValueError("Patch path must be a simple repository-relative file")
+    parts = name.split("/")
+    if any(not p or p in (".","..") or p.startswith(".") or p.lower() in DENIED for p in parts):
+        raise ValueError("Protected or noncanonical patch path")
+    leaf=parts[-1].lower()
+    if leaf in DENIED_NAMES or leaf.endswith((".lock",".pem",".key",".p12",".jks",".keystore",".exe",".dll",".so",".sh",".yml",".yaml")) or any(t in leaf for t in ("secret","credential","password","token")):
+        raise ValueError("Sensitive, executable or build/configuration file excluded")
+    return name
+
+def check_scope(paths):
+    if not isinstance(paths,(list,tuple)) or not 1<=len(paths)<=MAX_FILES:
+        raise ValueError("Specify one to five explicit files")
+    clean=[check_path(p) for p in paths]
+    if len(set(clean))!=len(clean):
+        raise ValueError("Duplicate scope path")
+    return sorted(clean)
+
+def checked_text(data):
+    if len(data)>MAX_FILE or not data or not data.endswith(b"\n") or b"\x00" in data or b"\r" in data:
+        raise ValueError("Only bounded, LF-terminated UTF-8 text files are supported")
+    return data.decode("utf-8")
+
+def read_scoped(project,head,paths,git):
+    if not isinstance(head,str) or not SHA.fullmatch(head):
+        raise ValueError("Exact committed revision required")
+    if git(project.path,"rev-parse",f"{head}^{{commit}}").decode().strip()!=head:
+        raise ValueError("Local revision mismatch")
+    result={}
+    for p in check_scope(paths):
+        row=git(project.path,"ls-tree","-z",head,"--",p)
+        if not row.startswith(b"100644 blob ") or row.count(b"\0")!=1 or row.split(b"\t",1)[1]!=p.encode()+b"\0":
+            raise ValueError("Scope must target an existing non-executable regular Git blob")
+        blob=git(project.path,"cat-file","blob",f"{head}:{p}")
+        result[p]=checked_text(blob)
+    return result
+
+def patch_schema():
+    return {"type":"object","additionalProperties":False,"required":["summary","changes","evidence"],
+            "properties":{"summary":{"type":"string"},"evidence":{"type":"array","items":{"type":"string"}},
+                          "changes":{"type":"array","items":{"type":"object","additionalProperties":False,
+                            "required":["path","original_sha256","replacement"],
+                            "properties":{"path":{"type":"string"},"original_sha256":{"type":"string"},"replacement":{"type":"string"}}}}}}
+
+def build_patch(originals,response):
+    if not isinstance(response,dict) or set(response)!={"summary","changes","evidence"}:
+        raise ValueError("Malformed patch proposal")
+    if not isinstance(response["summary"],str) or not response["summary"].strip() or not isinstance(response["evidence"],list) or any(not isinstance(e,str) for e in response["evidence"]):
+        raise ValueError("Malformed patch report")
+    changes=response["changes"]
+    if not isinstance(changes,list) or len(changes)>len(originals):
+        raise ValueError("Patch exceeds approved scope")
+    parts=[];touched=set()
+    for change in changes:
+        if not isinstance(change,dict) or set(change)!={"path","original_sha256","replacement"}:
+            raise ValueError("Malformed file change")
+        p=check_path(change["path"])
+        if p not in originals or p in touched:
+            raise ValueError("Unapproved or duplicate patch path")
+        touched.add(p)
+        old=originals[p]
+        if change["original_sha256"]!=digest(old.encode()) or not isinstance(change["replacement"],str):
+            raise ValueError("Original content digest mismatch")
+        new=checked_text(change["replacement"].encode())
+        if new==old:
+            continue
+        parts.extend(difflib.unified_diff(old.splitlines(keepends=True),new.splitlines(keepends=True),fromfile="a/"+p,tofile="b/"+p))
+    patch="".join(parts).encode()
+    if len(patch)>MAX_PATCH:
+        raise ValueError("Patch too large")
+    return patch
+
+def check_applicable(originals,patch):
+    """Use an isolated temporary directory. No tests or proposed code are executed."""
+    with tempfile.TemporaryDirectory(prefix="kikiops-apply-") as tmp:
+        root=Path(tmp)
+        for name,content in originals.items():
+            p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(content)
+        env={"PATH":os.environ.get("PATH","/usr/bin:/bin"),"HOME":tmp,"GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null"}
+        p=subprocess.run(["git","-C",tmp,"apply","--check","-"],input=patch,env=env,capture_output=True,timeout=15,check=False)
+        if p.returncode:
+            raise ValueError("Generated patch did not apply cleanly to exact originals")
+
+def persist(state,task,head,paths,patch,originals):
+    artifact_dir=state/"proposals"
+    artifact_dir.mkdir(mode=0o700,exist_ok=True)
+    if artifact_dir.is_symlink():
+        raise ValueError("Proposal directory cannot be a symlink")
+    sha=digest(patch)
+    path=artifact_dir/(sha+".patch")
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file() or path.read_bytes()!=patch:raise ValueError("Existing proposal artifact changed")
+    else:
+        with os.fdopen(fd,"wb") as handle:
+            handle.write(patch);handle.flush();os.fsync(handle.fileno())
+    return {"digest":sha,"head":head,"paths":check_scope(paths),"project":task["project"],
+            "author_task":task["id"],"originals":{p:digest(content.encode()) for p,content in originals.items()}}
+
+def load_verified(state,manifest,project):
+    if not isinstance(manifest,dict) or set(manifest)!={"digest","head","paths","project","author_task","originals"} or manifest["project"]!=project:
+        raise ValueError("Invalid proposal identity")
+    sha=manifest["digest"]
+    if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha):
+        raise ValueError("Invalid patch digest")
+    path=state/"proposals"/(sha+".patch")
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_PATCH:
+        raise ValueError("Proposal file absent or unsafe")
+    patch=path.read_bytes()
+    if not patch or digest(patch)!=sha:
+        raise ValueError("Proposal artifact digest mismatch")
+    return patch

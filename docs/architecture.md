@@ -33,6 +33,12 @@ Manual task / GitHub read-only intake
 
 GitHub status rollup is only intake evidence, not proof of full CI. The controller rechecks fingerprints around PR analysis, but does not certify merge candidates. It deliberately does not automatically fetch, rebase, create branches, execute CI, or write to GitHub. New PR states create independent task keys; completed old reports remain for audit.
 
+## Scoped proposal path
+
+A proposal task pins a local base commit and exact existing file paths. The model receives a read-only snapshot and returns replacement data, never a shell command. The validator reconstructs a unified diff with exact original digests, verifies clean application on disposable copies, and stores the patch by SHA-256 outside the codebase. In one SQLite transaction, the author is marked waiting for owner and a separate reviewer task is queued. Review verifies patch bytes, original content and current local base. A reviewer report is advisory, not approval; the original task remains pending owner action. Actual test execution, remote PR creation and publication are not enabled.
+
+The controller reserves a live dispatch in the usage table atomically with task claim. A rolling 24-hour budget survives restarts, plus the existing invocation cap. This is a dispatch counter, not a monetary or token meter.
+
 ## Extensibility
 
 All managed projects use one allowlisted per-project mapping with independent task dedupe. Local manual tasks need only a Git checkout; GitHub intake is an optional adapter. The analysis runner interface accepts an immutable task record and returns a structured JSON report. Future integrations can be added behind the same interface without requiring a specific language, build framework, codebase or Git hosting provider.
@@ -47,6 +53,7 @@ A future worker should produce only a constrained patch proposal in an isolated 
 | Dedupe, priority, exclusive dispatch lock, recovery, quota and job caps | Deterministic tests |
 | GitHub transition/closure handling | Mocked responses |
 | Generic skill path and owner-review gate | Deterministic test |
-| Live Codex login, authorization, full integration | Not verified |
+| Codex-shaped subprocess, exact-patch generation/handoff and rolling cap | Offline integration tests |
+| Real Codex login, plan entitlement and live inference | Not verified |
 | Real GitHub permissions and exact CI / merge candidate validation | Not verified; no writes |
 | Signed releases, deployment, product behavior changes | Not supported |

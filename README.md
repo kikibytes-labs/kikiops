@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.1.0 read-only orchestration prototype**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.2.0 patch-proposal orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -30,7 +30,7 @@ cp examples/config.example.json ~/.config/kikiops/config.json
 chmod 600 ~/.config/kikiops/config.json
 ```
 
-Edit the config to point to an explicitly allowlisted local Git repository (any language/framework). Set `repository` to `owner/repo` only if you want GitHub read-only intake. Projects may use different base branches and roles. Keep `live_analysis: false` until reviewing the security notes below.
+Edit the config to point to an explicitly allowlisted local Git repository (any language/framework). Set `repository` to `owner/repo` only if you want GitHub read-only intake. Projects may use different base branches and roles. Keep live analysis, proposal generation and allowance acknowledgment disabled until reviewing the security notes below.
 
 ```sh
 python3 -m kikiops add example correctness "Investigate recovery invariant" --priority P1
@@ -50,7 +50,14 @@ Intake fingerprints PR number, exact head/base, author, draft and merge state, a
 
 Use a dedicated OS account or isolated machine with **no privileged repository credentials, signing assets, employer information, or production secrets**. Install a compatible Codex CLI there and sign in with an eligible ChatGPT account. Confirm unattended use is permitted by the account's plan and existing usage allowance. KikiOps checks the login mode, filters inherited environment variables and uses read-only sandbox/no approvals. It does not request API keys, purchase credits, or switch to another authentication mode. It cannot prove plan entitlement or enforce model-side token budgets. It does not execute live model calls by default.
 
-After reviewing the threat model, set `live_analysis: true`. This is a local opt-in, not a guarantee of credential isolation.
+Check local capabilities without a model invocation:
+
+```sh
+python3 -m kikiops doctor
+python3 -m kikiops doctor --check-login
+```
+
+After reviewing the threat model **and independently confirming that unattended CLI execution is covered by your existing allowance without extra charges**, set `live_analysis: true` and `allow_existing_chatgpt_usage: true`. Login mode is not proof of subscription entitlement, remaining balance or zero-cost execution. If that cannot be confirmed, keep live execution disabled. This is a local opt-in, not a guarantee of credential isolation.
 
 ```sh
 python3 -m kikiops run --live
@@ -58,7 +65,7 @@ python3 -m kikiops run --live
 python3 -m kikiops run --live --watch --sync
 ```
 
-The controller dispatches sequentially, continuing after independent completion/failure/owner/CI waits. Watch mode sleeps while idle; optional GitHub intake polls at a configured interval. A global pause or configured cap stops the session. A quota/authentication/timeout failure pauses the controller without retry. There is no model call solely to ask whether work exists.
+The controller dispatches sequentially, continuing after independent completion/failure/owner/CI waits. Watch mode sleeps while idle; optional GitHub intake polls at a configured interval. A global pause or configured cap stops the session. The rolling 24-hour dispatch cap is persisted in SQLite and does not reset on process restart or explicit resume. It counts reserved dispatches conservatively, not actual tokens. A quota/authentication/timeout failure pauses the controller without retry. There is no model call solely to ask whether work exists.
 
 ```sh
 python3 -m kikiops pause      # stop new dispatch after the active unit
@@ -69,6 +76,19 @@ python3 -m kikiops run --live
 ```
 
 If a machine loses power, a recovered running task is marked interrupted; it will not be blindly replayed. Watch mode needs the host awake and connected. It is not automatically installed as a background service.
+
+## Scoped patch proposals (opt-in)
+
+With existing-allowance authorization and an isolated host, enable `live_proposals: true` as well. The controller reads an exact committed local base and prompts the read-only model for structured, full-file replacements. A trusted local validator checks allowlisted existing text paths, matching original digests, patch size and clean application in a disposable directory.
+
+```sh
+python3 -m kikiops propose example maintenance "Simplify equivalent helper" --file src/helper.py
+python3 -m kikiops run --live
+python3 -m kikiops status
+python3 -m kikiops patch 1
+```
+
+The controller persists an exact SHA-256-addressed patch outside the project, marks author work waiting for the owner, and atomically adds a separate reviewer task. It checks stale local base and tampering at review time. This is logical reviewer separation, **not separate authentication or independent merge authority**. No proposed code is executed, no tests are claimed, and no branch, PR or remote write occurs. The patch command displays the verified patch; it does not apply it. File path exclusions are conservative, not a secret detector or complete security policy.
 
 ## Generic skills only
 
@@ -102,8 +122,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** persistent queue, priority/pause/recovery, duplicate suppression, generic skills, local dashboard, demo, opt-in analysis and GitHub read-only PR intake.
-2. **Next:** verified runtime/auth test on an isolated host, reliable local revision preparation, continuous event intake, bounded discovery and scoped patch-only worker with local tests.
+1. **Current:** durable queue, read-only intake, generic skills, local dashboard, explicit allowance controls, bounded patch proposals and automatic local reviewer handoffs.
+2. **Next:** validate real CLI on an isolated entitled host, reliable revision preparation, event intake and bounded discovery; add isolated regression test execution and an owner-gated draft publisher.
 3. **Later:** independently authenticated write broker for draft PRs, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

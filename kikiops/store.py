@@ -29,6 +29,8 @@ class Queue:
           id INTEGER PRIMARY KEY, task_id INTEGER, kind TEXT NOT NULL,
           message TEXT NOT NULL, created REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, started REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS usage_started ON usage(started);
         CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
         os.chmod(state / "queue.sqlite", 0o600)
@@ -70,13 +72,24 @@ class Queue:
         row = self.db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
-    def claim(self):
+    def usage_count(self, now=None):
+        now = time.time() if now is None else now
+        return self.db.execute("SELECT count(*) FROM usage WHERE started > ?", (now-86400,)).fetchone()[0]
+
+    def claim(self, daily_limit=None):
         with self.transaction():
             if self.control("paused") == "1":
                 return None
             row = self.db.execute("SELECT * FROM tasks WHERE status='ready' ORDER BY rank, id LIMIT 1").fetchone()
+            if row and daily_limit is not None and self.usage_count() >= daily_limit:
+                self.control("pause_reason", "Rolling 24-hour dispatch cap reached")
+                self.control("paused", "1")
+                self.event("paused", "Rolling 24-hour dispatch cap reached")
+                return None
             if row:
                 self.db.execute("UPDATE tasks SET status='running',updated=? WHERE id=?", (time.time(),row["id"]))
+                if daily_limit is not None:
+                    self.db.execute("INSERT INTO usage(task_id,started) VALUES(?,?)", (row["id"],time.time()))
                 self.event("started", row["title"], row["id"])
                 return dict(row)
         return None
@@ -90,6 +103,27 @@ class Queue:
             if cur.rowcount != 1:
                 raise RuntimeError("Task no longer running")
             self.event(status, str(result.get("summary",""))[:500],task_id)
+
+    def finish_proposal(self, task_id, report, manifest):
+        """Atomically record a proposal and queue its separate reviewer task."""
+        with self.transaction():
+            row = self.db.execute("SELECT * FROM tasks WHERE id=? AND status='running'", (task_id,)).fetchone()
+            if not row or row["role"] == "reviewer":
+                raise ValueError("Only running implementation tasks can hand off proposals")
+            now = time.time()
+            result = {**report, "proposal": manifest}
+            self.db.execute("UPDATE tasks SET status='waiting_owner',result=?,updated=? WHERE id=?",
+                            (json.dumps(result),now,task_id))
+            key = "proposal-review:" + str(task_id) + ":" + manifest["digest"]
+            payload = {"kind":"proposal_review", "proposal":manifest, "author_task":task_id}
+            cur = self.db.execute("""INSERT OR IGNORE INTO tasks
+                (project,role,dedupe,severity,rank,title,payload,status,created,updated)
+                VALUES(?, 'reviewer', ?, ?, ?, ?, ?, 'ready', ?, ?)""",
+                (row["project"],key,row["severity"],row["rank"],
+                 f"Review proposal from task #{task_id}",json.dumps(payload),now,now))
+            self.event("waiting_owner", "Patch prepared; no source or remote mutation",task_id)
+            if cur.rowcount:
+                self.event("queued","Independent review of exact patch queued",cur.lastrowid)
 
     def recover(self):
         with self.transaction():
@@ -120,7 +154,7 @@ class Queue:
 
     def snapshot(self):
         counts = {row["status"]:row["n"] for row in self.db.execute("SELECT status,count(*) n FROM tasks GROUP BY status")}
-        return {"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),
+        return {"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),"dispatches_last_24h":self.usage_count(),
                 "tasks":[dict(r) for r in self.db.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT 200")],
                 "events":[dict(r) for r in self.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100")]}
 

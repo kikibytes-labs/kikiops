@@ -3,10 +3,11 @@ import json
 import time
 import subprocess
 from .runner import Pause, validate
+from .proposal import ProposalOutcome
 from .store import controller_lock
 from .github import sync
 
-def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep):
+def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False):
     """Dispatch every eligible task until explicit budget, pause, or queue empty."""
     processed=0
     next_sync=0.0
@@ -25,8 +26,10 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep)
                     queue.control("paused","1")
                     queue.event("paused","Intake failed; no automatic retry")
                     return processed,"intake blocked"
-            task=queue.claim()
+            task=queue.claim(config.daily_max_jobs if live else None)
             if task is None:
+                if queue.control("paused")=="1":
+                    return processed,"paused"
                 if watch:
                     sleep(config.poll_seconds)
                     continue
@@ -36,9 +39,12 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep)
                 if task["project"] not in config.projects or task["role"] not in config.projects[task["project"]].roles:
                     raise ValueError("Task no longer allowlisted")
                 report=runner(task)
-                if report.get("status")!="superseded":
-                    report=validate(report)
-                queue.finish(task["id"],report["status"],report)
+                if isinstance(report,ProposalOutcome):
+                    queue.finish_proposal(task["id"],validate(report.report),report.manifest)
+                else:
+                    if report.get("status")!="superseded":
+                        report=validate(report)
+                    queue.finish(task["id"],report["status"],report)
             except Pause as e:
                 queue.finish(task["id"],"interrupted",{"summary":str(e)})
                 queue.control("pause_reason",str(e))

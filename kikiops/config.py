@@ -25,6 +25,9 @@ class Config:
     poll_seconds: int
     live_analysis: bool
     extra_skills: dict[str, str] = field(default_factory=dict)
+    allow_existing_chatgpt_usage: bool = False
+    daily_max_jobs: int = 5
+    live_proposals: bool = False
 
 def integer(value, lo, hi, name):
     if type(value) is not int or not lo <= value <= hi:
@@ -42,6 +45,12 @@ def load(path: Path) -> Config:
     enabled = raw.get("live_analysis", False)
     if type(enabled) is not bool:
         raise ValueError("live_analysis must be a boolean")
+    allow_usage = raw.get("allow_existing_chatgpt_usage", False)
+    live_proposals = raw.get("live_proposals", False)
+    if type(allow_usage) is not bool or type(live_proposals) is not bool:
+        raise ValueError("Live usage and proposal options must be booleans")
+    if live_proposals and not enabled:
+        raise ValueError("Live proposals also require live analysis")
     projects = {}
     for item in raw.get("projects", []):
         name = item["name"]
@@ -77,7 +86,8 @@ def load(path: Path) -> Config:
             extra[role] = target.read_text(encoding="utf-8")
     return Config(state, projects, integer(raw.get("max_jobs", 5), 1, 100, "max_jobs"),
                   integer(raw.get("timeout_seconds", 600), 10, 3600, "timeout_seconds"),
-                  integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra)
+                  integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra, allow_usage,
+                  integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals)
 
 def skill(role: str, extra: dict[str,str] | None = None) -> str:
     if role not in ROLES:

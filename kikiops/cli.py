@@ -37,6 +37,8 @@ def parser():
     doctor.add_argument("--check-claude-login",action="store_true",help="Explicitly check Claude subscription login mode (no model invocation)")
     sub.add_parser("provider-plan",help="Inspect configured project/role agent mappings without calling any agent")
     sub.add_parser("project-policy-plan",help="Inspect project maintenance and defect proposal policy without model calls")
+    screen=sub.add_parser("screen-snapshot",help="Redacted exact-source credential inventory; no model, fetch or approval")
+    screen.add_argument("project");screen.add_argument("head")
     dep=sub.add_parser("dependency-plan",help="Read-only exact local dependency scope inventory; no upgrade or model calls")
     dep.add_argument("project");dep.add_argument("head");dep.add_argument("--base")
     dr=sub.add_parser("dependency-review-plan",help="Bind an existing local dependency candidate to full diff and local base; no agent calls")
@@ -222,6 +224,12 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
+        if a.command=="screen-snapshot":
+            from .runner import screen_snapshot
+            project=cfg.projects.get(a.project)
+            if not project:raise ValueError("Project not allowlisted")
+            report=screen_snapshot(project,a.head)
+            print(json.dumps(report,indent=2));return 0 if report["status"]=="clear" else 1
         if a.command in ("dependency-plan","dependency-review-plan"):
             from .dependencies import inventory,review_plan
             project=cfg.projects.get(a.project)

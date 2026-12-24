@@ -50,6 +50,15 @@ def safe_path(raw):
 
 
 def materialize(project, candidate, destination, *, max_bytes, max_files=MAX_FILES):
+    try:
+        return _materialize(project,candidate,destination,max_bytes=max_bytes,max_files=max_files)
+    except OSError:
+        # A Git pathname may itself contain a credential. Never surface it in
+        # filesystem diagnostics, including failures before content screening.
+        raise ValueError("Snapshot filesystem operation failed; source remains blocked (path not logged)") from None
+
+
+def _materialize(project, candidate, destination, *, max_bytes, max_files):
     """Use blob IDs and exact bytes, refusing special files/submodules/oversized input."""
     integer(max_bytes,1,MAX_SNAPSHOT_MB*1024*1024,"max_bytes")
     integer(max_files,1,MAX_FILES,"max_files")

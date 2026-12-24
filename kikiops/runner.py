@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import hashlib
 import mmap
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from .revisions import prepared_project, local_git_env
 from .validation_queue import reviewer_evidence
 from . import proposal
 from .validation_snapshot import materialize
-from .privacy import findings
+from .privacy import findings, match_locations, scanner_digest, require_snapshot_review
 from .host_security import storage_preflight
 
 SCHEMA = {
@@ -59,6 +60,16 @@ def demo_runner(task):
 def _clear_model_input(data):
     if findings(data):raise ValueError("Potential credential pattern; model input blocked (content not logged)")
 
+def _clear_model_values(value):
+    # JSON quoting can hide an assignment from a byte regex. Check the original
+    # values as well as the final assembled prompt; reviews do not apply here.
+    pending=[value]
+    while pending:
+        current=pending.pop()
+        if isinstance(current,str):_clear_model_input(current.encode())
+        elif isinstance(current,dict):pending.extend(current);pending.extend(current.values())
+        elif isinstance(current,(list,tuple)):pending.extend(current)
+
 def _credential_path(path):
     name=path.name.casefold()
     if name==".env" or (name.startswith(".env.") and name not in (".env.example",".env.sample",".env.template")):
@@ -66,23 +77,52 @@ def _credential_path(path):
     return name.endswith((".pem",".key",".p12",".pfx",".jks",".keystore"))
 
 @contextmanager
-def snapshot(project,head):
+def _snapshot_directory():
+    try:
+        with tempfile.TemporaryDirectory(prefix="kikiops-snapshot-") as tmp:yield tmp
+    except OSError:
+        raise ValueError("Snapshot filesystem operation failed; source remains blocked (path not logged)") from None
+
+@contextmanager
+def _materialized_snapshot(project,head):
     # Use the same exact regular-blob materializer as local validation. Git
     # archive attributes (export-ignore/export-subst) must not hide callers or
     # silently modify committed content before a reviewer sees it.
-    with tempfile.TemporaryDirectory(prefix="kikiops-snapshot-") as tmp:
+    with _snapshot_directory() as tmp:
         root=Path(tmp);tree=root/"source"
-        materialize(project,head,tree,max_bytes=project.max_snapshot_mb*1024*1024,
-                    max_files=project.max_snapshot_files)
-        for path in tree.rglob("*"):
+        count,size=materialize(project,head,tree,max_bytes=project.max_snapshot_mb*1024*1024,
+                               max_files=project.max_snapshot_files)
+        rows=[]
+        for path in sorted(tree.rglob("*")):
             if path.is_file():
-                if _credential_path(path):raise ValueError("Credential-shaped committed path; model snapshot blocked")
+                relative=path.relative_to(tree).as_posix()
+                sensitive_name=_credential_path(path) or bool(findings(relative.encode()))
+                if sensitive_name:relative="[redacted credential-shaped path]"
+                if sensitive_name:
+                    rows.append({"path":relative,"rule":"credential-path"})
+                if len(rows)>1000:raise ValueError("Credential finding limit exceeded; source remains blocked")
                 # Preserve whole-file pattern semantics without copying a large
                 # explicitly authorized snapshot blob into a Python bytes object.
                 with path.open("rb") as stream:
                     if path.stat().st_size:
                         with mmap.mmap(stream.fileno(),0,access=mmap.ACCESS_READ) as data:
-                            _clear_model_input(data)
+                            matches=match_locations(data,limit=1000-len(rows))
+                            if matches:
+                                digest=hashlib.sha256(data).hexdigest()
+                                rows.extend({"path":relative,"blob_sha256":digest,**row} for row in matches)
+        report={"schema":1,"project":project.name,"repository":project.repository,"head":head,
+                "scanner_digest":scanner_digest(),"files":count,"bytes":size,"findings":rows,
+                "status":"blocked" if rows else "clear","model_calls":0}
+        yield root,tree,report
+
+def screen_snapshot(project,head):
+    """Inventory exact local committed source; no provider, fetch or review bypass."""
+    with _materialized_snapshot(project,head) as (_,__,report):return report
+
+@contextmanager
+def snapshot(project,head):
+    with _materialized_snapshot(project,head) as (root,tree,report):
+        require_snapshot_review(project,report)
         yield root,tree
 
 LIMITS="""Inspect only this committed snapshot. Do not modify files, invoke external services, install dependencies, access secrets, publish branches, merge, deploy, or trigger CI.
@@ -98,6 +138,7 @@ def run_analysis(task,config,invoke=None):
     storage_preflight(config.state)
     if invoke is None:invoke=resolve_adapter(name)
     payload=json.loads(task["payload"])
+    _clear_model_values(payload)
     kind=payload.get("kind")
     if kind in ("proposal","defect_proposal"):
         return run_proposal(task,config,project,payload,invoke)
@@ -222,6 +263,7 @@ def run_proposal(task,config,project,payload,invoke):
     if head!=current_base(project):
         return {"status":"superseded","summary":"Local base changed; queue a new scoped task."}
     originals=proposal.read_scoped(project,head,payload["paths"],git)
+    _clear_model_values(originals)
     scope={p:{"original_sha256":proposal.digest(t.encode()),"text":t} for p,t in originals.items()}
     with snapshot(project,head) as (root,tree):
         if defect is not None:

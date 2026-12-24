@@ -37,6 +37,7 @@ class Project:
     defect_policy: str = "behavior_preserving"
     max_snapshot_mb: int = DEFAULT_SNAPSHOT_MB
     max_snapshot_files: int = MAX_SNAPSHOT_FILES
+    credential_review: Path | None = None
 
     def __post_init__(self):
         integer(self.max_snapshot_mb,1,MAX_SNAPSHOT_MB,"max_snapshot_mb")
@@ -195,14 +196,21 @@ def load(path: Path) -> Config:
         if (defect_policy not in DEFECT_POLICIES or
                 (defect_policy=="evidence_backed_proposals" and ("reviewer" not in roles or not set(roles)-{"reviewer"}))):
             raise ValueError("Invalid defect policy or missing separate reviewer/author role")
+        review_name=item.get("credential_review")
+        review_path=None
+        if review_name is not None:
+            if (not isinstance(review_name,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\.json",review_name)
+                    or review_name==path.name):
+                raise ValueError("Credential review must be a named private sibling JSON file")
+            review_path=config_dir/review_name
         projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers,defect_policy,
-                                 item.get("max_snapshot_mb",DEFAULT_SNAPSHOT_MB),item.get("max_snapshot_files",MAX_SNAPSHOT_FILES))
+                                 item.get("max_snapshot_mb",DEFAULT_SNAPSHOT_MB),item.get("max_snapshot_files",MAX_SNAPSHOT_FILES),review_path)
     for project in projects.values():
-        if project.validation_plan is not None:
-            plan=project.validation_plan
+        for plan in (project.validation_plan,project.credential_review):
+            if plan is None:continue
             roots=[home,state,*(p.path for p in projects.values())]
             if plan.is_symlink() or any(root==plan.resolve() or root in plan.resolve().parents for root in roots):
-                raise ValueError("Validation plan must remain outside source, state and all managed repositories")
+                raise ValueError("Private review/validation plan must remain outside source, state and all managed repositories")
     if local_queue and not any(p.validation_plan for p in projects.values()):
         raise ValueError("Queued local validation needs at least one private project plan")
     extra = {}

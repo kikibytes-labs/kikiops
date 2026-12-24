@@ -44,3 +44,12 @@ Unexpected controller exits with reserved work require explicit recovery acknowl
 Reviewing an owner-prepared dependency candidate does not authorize package resolution, publication, a remote merge, or validation. Scope classification is heuristic; generic patch rules exclude recognized dependency/build files, and owner approval binds the full local diff digest. Proposal artifacts must use an owner-only directory and bounded regular single-link files. State directories are rejected inside source and Git checkouts.
 
 The optional project defect lane requires an explicit per-project policy and owner-evidenced, current-base, path- and role-bound task. The evidence is private, bounded and untrusted as instructions; a reproduction claim is not proof. Defect patches remain local-only/manual review and cannot enter the automated draft publication path even on a LOW recommendation. The default proposal lane remains behavior-equivalent. Unresolved same-base overlapping scopes are rejected; owner withdrawal preserves evidence without remote changes. Policy/queue files are trusted owner-controlled local state, not a defense against privileged same-account tampering.
+
+
+Merge-train entries and observations are private operational metadata, not
+approval credentials. A local reservation coordinates only cooperating
+processes using the same private SQLite state. It cannot fence an external
+reviewer, direct owner push or different host. The commands do not synchronize,
+trigger checks, publish approvals or merge. Rebind/release require the current
+ticket revision and explicit operator action; no stale timer or rollup makes
+an integration safe. See [merge-train protocol](docs/merge-train.md).

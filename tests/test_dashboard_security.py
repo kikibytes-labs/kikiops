@@ -119,6 +119,39 @@ class MinimizedViewTest(unittest.TestCase):
             self.assertEqual(set(view["events"][0]),{"id","task_id","kind","created"})
             self.assertNotIn("synthetic private",json.dumps(view))
 
+    def test_integration_view_is_optional_bounded_and_minimized(self):
+        from tempfile import TemporaryDirectory
+        from kikiops.store import Queue
+        from kikiops.dashboard import dashboard_status
+        from kikiops.config import Project, ROLES
+        from kikiops import merge_train as train
+        with TemporaryDirectory() as d:
+            root=Path(d)/"state";q=Queue(root)
+            try:
+                self.assertEqual(dashboard_status(root)["integration_train"],{"entries":[],"truncated":False})
+                self.assertIsNone(q.db.execute("SELECT 1 FROM sqlite_master WHERE name='merge_train'").fetchone())
+                q.db.executescript(train.SCHEMA)
+                p=Project("sample",Path("/fixture/repo"),"example/example","main",ROLES)
+                head,base="b"*40,"c"*40
+                def observe(*_):return {"state":"OPEN","head":head,"base":base,"reported_pr_base":base}
+                for n,priority in ((1,"P2"),(2,"P1"),(3,"P3")):
+                    train.enqueue(q,p,n,head,priority,preflight_acknowledged=True,observer=observe)
+                ticket=train.reserve(q,p,observer=observe)["ticket"]
+                abandoned=train.list_train(q,p)["entries"][-1]
+                train.release(q,p,abandoned["id"],abandoned["revision"],"withdrawn")
+                view=dashboard_status(root)["integration_train"]
+                self.assertEqual([(t["pr"],t["status"]) for t in view["entries"]],[(2,"reserved"),(1,"queued")])
+                self.assertEqual(set(view["entries"][0]),{"id","repository","target","pr","severity","status","updated"})
+                self.assertEqual(view["entries"][0]["id"],ticket["id"])
+                self.assertNotIn(head,json.dumps(view));self.assertNotIn(base,json.dumps(view))
+                # The dashboard may bound the view but must not imply it is complete.
+                q.db.executemany("""INSERT INTO merge_train(repository,target,pr,head,base,severity,rank,status,created,updated)
+                    VALUES('example/example','main',?,?,?,'P3',3,'queued',1,1)""",[(n,head,base) for n in range(4,205)])
+                bounded=dashboard_status(root)["integration_train"]
+                self.assertTrue(bounded["truncated"]);self.assertEqual(len(bounded["entries"]),200)
+                self.assertEqual(bounded["entries"][0]["id"],ticket["id"])
+            finally:q.close()
+
 
 class PrivateConfigTests(unittest.TestCase):
     def test_config_mode_symlink_and_managed_repo_exclusion(self):

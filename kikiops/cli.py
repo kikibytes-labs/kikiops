@@ -113,6 +113,23 @@ def parser():
     gate.add_argument("project");gate.add_argument("pr",type=int)
     gate.add_argument("--plan",type=Path,required=True)
     gate.add_argument("--policy",type=Path,required=True)
+    train=sub.add_parser("merge-train",help="Coordinate one final integration reservation per repository/target; no remote writes")
+    train.add_argument("project")
+    actions=train.add_subparsers(dest="train_action",required=True)
+    actions.add_parser("status",help="Read private local queue without GitHub calls")
+    actions.add_parser("inspect",help="Explicitly observe the active reservation and current remote metadata")
+    join=actions.add_parser("enqueue",help="Queue an existing open PR prepared for final validation")
+    join.add_argument("pr",type=int);join.add_argument("--head",required=True)
+    join.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
+    join.add_argument("--acknowledge-preflight",action="store_true",required=True)
+    actions.add_parser("reserve",help="Reserve next eligible ticket by priority then FIFO")
+    rebind=actions.add_parser("rebind",help="Pin a refreshed head/base under the existing reservation")
+    rebind.add_argument("ticket",type=int);rebind.add_argument("--revision",type=int,required=True)
+    rebind.add_argument("--head",required=True);rebind.add_argument("--base",required=True)
+    rebind.add_argument("--acknowledge-invalidated-evidence",action="store_true",required=True)
+    release=actions.add_parser("release",help="Record explicit disposition and free reservation; never merge")
+    release.add_argument("ticket",type=int);release.add_argument("--revision",type=int,required=True)
+    release.add_argument("--outcome",choices=["merged","deferred","withdrawn","failed","preempted"],required=True)
     sub.add_parser("status")
     report=sub.add_parser("report",help="Explicitly show a private stored task report in the local terminal")
     report.add_argument("task",type=int)
@@ -132,6 +149,9 @@ def demo(args):
     try:
         if q.db.execute("SELECT count(*) FROM tasks WHERE project!='sample' OR json_extract(payload,'$.kind')!='demo'").fetchone()[0]:
             raise ValueError("Demo requires dedicated fixture-only state")
+        if (q.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_train'").fetchone()
+                and q.db.execute("SELECT 1 FROM merge_train LIMIT 1").fetchone()):
+            raise ValueError("Demo requires dedicated fixture-only state; integration history is present")
         for role,key,priority,title,status in [
             ("reviewer","one","P0","Review critical regression evidence","waiting_ci"),
             ("correctness","two","P1","Inspect failing lifecycle invariant","complete"),
@@ -240,7 +260,23 @@ def main(argv=None):
                          report["named_status_check_evidence"] in ("observed_named_checks_passed","no_requirements_observed")) else 1
         q=Queue(cfg.state)
         try:
-            if a.command=="status":
+            if a.command=="merge-train":
+                from . import merge_train
+                project=cfg.projects.get(a.project)
+                if not project:raise ValueError("Project not allowlisted")
+                merge_train.lane(project)
+                q.db.executescript(merge_train.SCHEMA)
+                action=a.train_action
+                if action=="status":report=merge_train.list_train(q,project)
+                elif action=="inspect":report=merge_train.inspect_slot(q,project)
+                elif action=="enqueue":report=merge_train.enqueue(q,project,a.pr,a.head,a.priority,
+                    preflight_acknowledged=a.acknowledge_preflight)
+                elif action=="reserve":report=merge_train.reserve(q,project)
+                elif action=="rebind":report=merge_train.rebind(q,project,a.ticket,a.revision,a.head,a.base,
+                    acknowledge_invalidated=a.acknowledge_invalidated_evidence)
+                elif action=="release":report=merge_train.release(q,project,a.ticket,a.revision,a.outcome)
+                print(json.dumps(report,indent=2));return 0
+            elif a.command=="status":
                 s=q.snapshot()
                 print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"local_dispatches_last_24h":s["local_dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],"controller_stop_reason":s["controller_stop_reason"],"recovery_pending":s["recovery_pending"],
                                   "tasks":[{k:t[k] for k in ("id","project","role","title","severity","status")} for t in s["tasks"]]},indent=2))

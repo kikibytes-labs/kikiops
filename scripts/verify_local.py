@@ -69,6 +69,10 @@ def main(argv=None):
             run([sys.executable,"-m","pip","install","--no-index","--no-deps","--target",str(target),str(files[0])],
                 cwd=tmp,env=env)
             run([sys.executable,"-m",package,"--help"],cwd=tmp,env=env|{"PYTHONPATH":str(target)})
+            # A help invocation does not exercise packaged role instructions,
+            # proposal/reviewer handoffs or durable task execution. Run the
+            # disposable simulation from outside source using the installed wheel.
+            run([sys.executable,"-m",package,"pilot"],cwd=tmp,env=env|{"PYTHONPATH":str(target)})
     print("Local verification passed. No hosted CI, live agent or package-index request was started by this verifier.")
     return 0
 

@@ -43,3 +43,15 @@ Severity of a finding and risk of a proposed change are different. A severe defe
 - [GitHub: protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) — actual repository policy matters; stricter local policy can apply.
 
 These are public learning references. The instructions above are an original generic playbook, not a reproduction of a company-specific skill.
+
+
+### Cost-aware final integration
+
+Use the operator's private integration reservation protocol if configured. Review
+independent candidates in parallel, but serialize final base-sensitive
+validation and merge disposition per repository/target. A new P0/P1 candidate
+may justify explicit reviewer preemption, not automatic seizure. Verify the
+exact head/base, applicable actual checks and independent authority even when a
+slot is reserved. A reported green older candidate or disjoint diff alone is
+not proof of equivalent validation. Never trigger a redundant CI run or mutate
+a branch merely to claim a slot.

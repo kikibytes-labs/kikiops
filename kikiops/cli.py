@@ -121,11 +121,15 @@ def parser():
     gate.add_argument("project");gate.add_argument("pr",type=int)
     gate.add_argument("--plan",type=Path,required=True)
     gate.add_argument("--policy",type=Path,required=True)
+    gate.add_argument("--ticket",type=int,required=True)
+    gate.add_argument("--revision",type=int,required=True)
     train=sub.add_parser("merge-train",help="Coordinate one final integration reservation per repository/target; no remote writes")
     train.add_argument("project")
     actions=train.add_subparsers(dest="train_action",required=True)
     actions.add_parser("status",help="Read private local queue without GitHub calls")
     actions.add_parser("inspect",help="Explicitly observe the active reservation and current remote metadata")
+    history=actions.add_parser("evidence",help="Read the last 20 historical assessments; never current merge permission")
+    history.add_argument("ticket",type=int)
     join=actions.add_parser("enqueue",help="Queue an existing open PR prepared for final validation")
     join.add_argument("pr",type=int);join.add_argument("--head",required=True)
     join.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
@@ -259,7 +263,15 @@ def main(argv=None):
                     if any(policy_path==p.path or p.path in policy_path.parents for p in cfg.projects.values()):
                         raise ValueError("Private policy cannot live in a managed repository")
                     policy=private_plan_file(a.policy,project,cfg.state)
-                    report=assess_merge_readiness(project,cfg.state,plan,policy,a.pr)
+                    from . import merge_train
+                    q=Queue(cfg.state)
+                    try:
+                        q.db.executescript(merge_train.SCHEMA)
+                        active=merge_train.ticket(q,project,a.ticket)
+                        if active["pr"]!=a.pr:raise ValueError("Integration ticket belongs to another PR")
+                        report=merge_train.assess_reserved(q,project,a.ticket,a.revision,
+                            lambda p,n:assess_merge_readiness(p,cfg.state,plan,policy,n))
+                    finally:q.close()
                     print(json.dumps(report,indent=2))
                     return 0 if report["status"]=="manual_review_required" else 1
                 if a.command=="review-evidence":
@@ -292,6 +304,7 @@ def main(argv=None):
                 action=a.train_action
                 if action=="status":report=merge_train.list_train(q,project)
                 elif action=="inspect":report=merge_train.inspect_slot(q,project)
+                elif action=="evidence":report=merge_train.evidence_history(q,project,a.ticket)
                 elif action=="enqueue":report=merge_train.enqueue(q,project,a.pr,a.head,a.priority,
                     preflight_acknowledged=a.acknowledge_preflight)
                 elif action=="reserve":report=merge_train.reserve(q,project)

@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.6.0 queued local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.6.1 queued local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -230,6 +230,24 @@ It reports the observed PR state, draft/mergeability/review metadata, check-roll
 
 See [GitHub's required status check guidance](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) for why reported rollups and previous passes must not be treated as verification of the actual required checks.
 
+### Explicit read-only remote check-policy inspection
+
+The independent reviewer may also inspect actual named check requirements without triggering, rerunning, or changing a hosted workflow:
+
+```sh
+python3 -m kikiops remote-check-evidence example 12
+```
+
+This is an explicitly requested, bounded read-only operation, not a background poll. It reads fresh PR/target metadata, active effective branch rules, and (where the branch reports protection) classic required-status-check settings. Incomplete policy permissions, ambiguous source bindings, unavailable data or unfamiliar/additional validation rules remain unverified; a denied or missing classic protection endpoint is not proof that checks are optional. It never asks for expanded permissions. An unprotected-reported branch with no observed effective named requirements is reported as `no_requirements_observed`, not an invented authorization.
+
+For the default merge-candidate diagnostic, the PR must expose a potential merge commit and the remote commit must have the exact observed base and head as parents. If that candidate is unavailable, do not silently substitute a head. The explicit `--candidate head` option inspects head status only and cannot certify a merge candidate.
+
+For observed requirements, the adapter reads exact-SHA check runs and commit statuses (bounded to 100 of each, never silently truncates). It matches required contexts and pinned GitHub App identities; a commit status cannot prove its pinned app identity from this API. When a named check and status both apply, both must be passing. Missing, pending, failed, cancelled, skipped, neutral or ambiguous results do not count as passing without independent applicability evidence. A changed PR, target, policy or check observation invalidates a positive handoff. Incomplete policy is reported promptly without repeating a denied request.
+
+The output distinguishes `observed_named_checks_passed`, `non_passing_or_unverified`, `no_requirements_observed` and uncertainty. Exit zero reflects only observed named-check evidence on the inspected exact test-merge parents, not general permission to merge. The adapter does not establish full workflow/job/path applicability, review approvals, author identity, actual final merge method, rollout compatibility, owner decisions or release evidence. It does not inspect secrets or modify repository permissions/settings. **It always reports merge authorization false.** Head diagnostics and unavailable/incomplete evidence return nonzero.
+
+Public API reference: [effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch), [classic required status checks](https://docs.github.com/en/rest/branches/branch-protection#get-status-checks-protection), [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), [combined commit status](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference). The adapter is tested with mocked read responses only; actual private-repository permissions and policy coverage must be independently validated.
+
 ## Scoped patch proposals (opt-in)
 
 With existing-allowance authorization and an isolated host, enable `live_proposals: true` as well. The controller reads an exact committed local base and prompts the read-only model for structured, full-file replacements. A trusted local validator checks allowlisted existing text paths, matching original digests, patch size and clean application in a disposable directory.
@@ -302,8 +320,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse and exact-PR reviewer handoffs, and an explicit owner-gated draft publisher (offline-tested only).
-2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential validation and independently verified remote-required-check policy; collect actual required remote check evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse exact-PR reviewer handoffs, explicit remote named-check policy inspection, and an explicit owner-gated draft publisher (offline-tested only).
+2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential and remote policy validation; independently verify actual workflow/job/path and owner authorization evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

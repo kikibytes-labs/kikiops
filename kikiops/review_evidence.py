@@ -13,7 +13,7 @@ from .github import SHA, gh_json
 from .issues import remote_base
 from .local_validation import run_local, validate_plan, digest
 
-FIELDS="number,state,headRefOid,baseRefName,baseRefOid,isDraft,mergeable,reviewDecision,mergeStateStatus,statusCheckRollup"
+FIELDS="number,state,headRefOid,baseRefName,baseRefOid,isDraft,mergeable,reviewDecision,mergeStateStatus,statusCheckRollup,potentialMergeCommit"
 
 
 def check_status(check):
@@ -48,7 +48,10 @@ def read_pr(project, number):
     # Normalize ordering only. Preserve absence separately from an observed empty list.
     normalized=sorted(checks,key=lambda c:json.dumps(c,sort_keys=True)) if checks is not None else None
     for check in normalized or []:check_status(check)
-    return {**{k:raw.get(k) for k in FIELDS.split(",") if k!="statusCheckRollup"},"statusCheckRollup":normalized}
+    merge=raw.get("potentialMergeCommit")
+    candidate={"oid":merge.get("oid")} if isinstance(merge,dict) else None
+    return {**{k:raw.get(k) for k in FIELDS.split(",") if k not in ("statusCheckRollup","potentialMergeCommit")},
+            "statusCheckRollup":normalized,"potentialMergeCommit":candidate}
 
 
 def assess(project, state, plan, number, *, reader=read_pr, base_reader=remote_base,

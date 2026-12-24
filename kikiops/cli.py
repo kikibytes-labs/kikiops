@@ -19,6 +19,7 @@ from .publisher import prepare_bundle, save_bundle, publish_from_files
 from .local_validation import private_plan_file, run_local
 from .review_evidence import assess
 from .validation_queue import enqueue_validation, execute_queued
+from .remote_policy import inspect as inspect_remote_policy
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -78,6 +79,10 @@ def parser():
     qlocal.add_argument("--review-task",type=int,help="Optionally link one existing exact PR review for wake on full evidence")
     qrun=sub.add_parser("run-validation-queue",help="Execute only previously approved local tasks; no model or GitHub intake")
     qrun.add_argument("--execute",required=True,action="store_true")
+    policy=sub.add_parser("remote-check-evidence",help="Read actual named branch check requirements and exact candidate statuses; no hosted execution")
+    policy.add_argument("project")
+    policy.add_argument("pr",type=int)
+    policy.add_argument("--candidate",choices=["merge","head"],default="merge",help="Default requires reported test merge commit and exact parents; head is diagnosis only")
     sub.add_parser("status")
     sub.add_parser("pause")
     sub.add_parser("resume")
@@ -155,6 +160,13 @@ def main(argv=None):
                 signal.signal(signal.SIGTERM,previous)
             print(json.dumps(report,indent=2))
             return 0 if report["status"] in ("planned","full_passed","targeted_passed") else 1
+        if a.command=="remote-check-evidence":
+            project=cfg.projects.get(a.project)
+            if not project:raise ValueError("Project not allowlisted")
+            report=inspect_remote_policy(project,a.pr,candidate_kind=a.candidate)
+            print(json.dumps(report,indent=2))
+            return 0 if (report["status"]=="review_only" and report["test_merge_parents_verified"] and
+                         report["named_status_check_evidence"] in ("observed_named_checks_passed","no_requirements_observed")) else 1
         q=Queue(cfg.state)
         try:
             if a.command=="status":

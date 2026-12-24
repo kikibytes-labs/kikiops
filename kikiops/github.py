@@ -17,6 +17,7 @@ class IntakeError(RuntimeError):
 def gh_json(args):
     try:
         env={k:os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL") if k in os.environ}
+        env["GH_PROMPT_DISABLED"]="1"
         p = subprocess.run(["gh",*args],capture_output=True,text=True,timeout=60,check=False,env=env)
     except (OSError, subprocess.TimeoutExpired):
         raise IntakeError("GitHub CLI missing or request timed out") from None

@@ -44,3 +44,5 @@ kikiops/review_evidence.py
 tests/test_review_evidence.py
 kikiops/validation_queue.py
 tests/test_validation_queue.py
+kikiops/remote_policy.py
+tests/test_remote_policy.py

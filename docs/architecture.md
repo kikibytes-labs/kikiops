@@ -56,6 +56,10 @@ One local validation session per state directory, one fresh isolated container p
 
 Receipts are private local observations keyed by project, candidate/base, plan, validator version, engine/image identity and environment epoch. Pass reuse is limited to unexpired exact evidence; failed/blocked/interrupted work requires explicit retry. Targeted successes do not certify full coverage. Evidence-only lookup validates current plan/identity, does not execute. No merge authorization, remote status assertion or GitHub Actions trigger is produced. Full local passing evidence is an input to an independent review, not a substitute for repository-required remote checks or final-device/store gates. The read-only PR evidence handoff observes the exact PR and actual remote target before and after evidence-only lookup, rejecting any intervening head/base/reported status change. It distinguishes unavailable/incomplete local results and ambiguous remote rollups, never claims required remote checks verified, and has no merge mutation capability.
 
+## Remote named-check evidence (explicit reads only)
+
+The read-only policy inspector combines active effective branch rules with available classic status-check settings, scopes observations to exact PR/base and verified test-merge parents (or explicitly diagnostic head only), and reads the exact candidate's latest check runs and commit statuses. Required context/integration identity and same-name check/status ambiguity are assessed conservatively. Missing policy access, truncation, additional/unfamiliar validation rules or changed observations prevent a positive result. A denied classic endpoint is not evidence of an unprotected branch. No checks are triggered or published; no permission or configuration changes occur. Actual workflow/job/path applicability and all other merge/owner gates remain separate and unverified. The command is not part of routine intake polling.
+
 ## Scoped proposal path
 
 A proposal task pins a local base commit and exact existing file paths. The model receives a read-only snapshot and returns replacement data, never a shell command. The validator reconstructs a unified diff with exact original digests, verifies clean application on disposable copies, and stores the patch by SHA-256 outside the codebase. In one SQLite transaction, the author is marked waiting for owner and a separate reviewer task is queued. Review verifies patch bytes, original content and current local base. A reviewer report is advisory, not approval; the original task remains pending owner action. Actual test execution remains disabled; an owner can prepare a private exact plan for the separate draft publisher. The controller never invokes the publisher.
@@ -78,6 +82,7 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | Background continuation, intake failure isolation, quota stops and rolling cap | Deterministic tests |
 | Exact revision preparation and stale evidence rejection | Local Git fixtures and mocked remote command; no actual remote fetch |
 | Queued local execution, separate reservations, once-only linked review wake and private evidence handoff | Real temporary Git, mocked container/model, SQLite recovery |
+| Remote named-check rule evidence, app matching and candidate freshness | Mocked API response fixtures; no live workflow triggers or merges |
 | PR local evidence handoff, freshness and rollup classification | Mocked reads and cached-evidence fixtures; no remote mutations |
 | Exact local validation snapshots, targeted fallback, cache and cleanup gate | Git fixtures, simulated execution and local subprocess fixtures; no actual container engine |
 | macOS service plan and non-restart settings | Offline plan tests; no real launch |

@@ -149,6 +149,9 @@ def demo(args):
     try:
         if q.db.execute("SELECT count(*) FROM tasks WHERE project!='sample' OR json_extract(payload,'$.kind')!='demo'").fetchone()[0]:
             raise ValueError("Demo requires dedicated fixture-only state")
+        if (q.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_train'").fetchone()
+                and q.db.execute("SELECT 1 FROM merge_train LIMIT 1").fetchone()):
+            raise ValueError("Demo requires dedicated fixture-only state; integration history is present")
         for role,key,priority,title,status in [
             ("reviewer","one","P0","Review critical regression evidence","waiting_ci"),
             ("correctness","two","P1","Inspect failing lifecycle invariant","complete"),

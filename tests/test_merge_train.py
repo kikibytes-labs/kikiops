@@ -205,4 +205,21 @@ class MergeTrainTest(unittest.TestCase):
             self.assertEqual(cli("reserve")["ticket"]["pr"],1)
         self.assertTrue(calls)
 
+    def test_demo_refuses_integration_only_state_before_any_fixture_task(self):
+        from kikiops.cli import main
+        state=Path(self.temp.name)/"kikiops-demo"
+        demo=Queue(state)
+        self.addCleanup(demo.close)
+        demo.db.executescript(train.SCHEMA)
+        ticket=train.enqueue(demo,self.project,1,HEAD,"P1",preflight_acknowledged=True,
+                             observer=self.observation)["ticket"]
+        for release in (False,True):
+            if release:train.release(demo,self.project,ticket["id"],ticket["revision"],"withdrawn")
+            before=demo.snapshot()
+            out,err=StringIO(),StringIO()
+            with redirect_stdout(out),redirect_stderr(err):
+                self.assertEqual(main(["demo","--state",str(state)]),1)
+            self.assertIn("fixture-only state",err.getvalue())
+            self.assertEqual(demo.snapshot(),before)
+
 if __name__=="__main__":unittest.main()

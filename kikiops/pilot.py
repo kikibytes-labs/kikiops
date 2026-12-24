@@ -1,12 +1,15 @@
-"""Disposable engineering integration pilot; never starts a real agent."""
+"""Disposable integration simulation and explicit one-shot synthetic host pilot."""
 from __future__ import annotations
+from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
-from .config import Config, Project, ProviderPolicy, load
+from .config import Config, Project, ProviderPolicy, load, read_private, provider_for
 from .controller import drain
 from .defects import approval
 from .dependencies import review_plan, enqueue_review
@@ -14,6 +17,7 @@ from .proposal import digest, load_verified
 from .revisions import local_git_env
 from .runner import run_analysis, snapshot
 from .store import Queue
+from .providers import resolve_adapter
 from . import merge_train
 
 ROLES=("correctness","maintenance","reviewer")
@@ -22,6 +26,44 @@ FIXTURES={"calc.py":"def value():\n    return 1\n",
           "other.py":"# Old comment\nVALUE = 4\n",
           "package.json":'{"private":true,"devDependencies":{"fixture-only":"1.0.0"}}\n',
           "package-lock.json":'{"lockfileVersion":3,"packages":{"":{"devDependencies":{"fixture-only":"1.0.0"}}}}\n'}
+HOST_ROLES=("correctness","reviewer")
+HOST_CHOICES=("mixed","codex","claude")
+HOST_TITLE="Read-only synthetic fixture analysis"
+
+def _host_config(root,provider):
+    if provider not in HOST_CHOICES:raise ValueError("Choose mixed, codex or claude")
+    mapping={role:MAPPING[role] if provider=="mixed" else provider for role in HOST_ROLES}
+    return {"state":str(root/"state"),"projects":[{"name":"pilot","path":str(root/"fixture-repo"),
+        "roles":list(HOST_ROLES),"role_providers":mapping}],
+        "max_jobs":2,"daily_max_jobs":2,"timeout_seconds":120,"live_analysis":False,
+        "live_proposals":False,"background_enabled":False,
+        "providers":{name:{"allow_existing_subscription":False,"paid_overage_disabled":False,
+            "isolated_host_acknowledged":False} for name in sorted(set(mapping.values()))}}
+
+def _private_directory(path):
+    try:info=path.lstat()
+    except OSError:raise ValueError("Prepared private pilot directory unavailable") from None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077
+            or path.resolve()!=path):
+        raise ValueError("Pilot directory must be owner-only and non-symlink")
+
+def _fixture_head(repo):
+    head=_git(repo,"rev-parse","refs/heads/main^{commit}")
+    if _git(repo,"rev-parse","HEAD")!=head or _git(repo,"remote"):
+        raise ValueError("Prepared pilot must remain at its local synthetic base with no remote")
+    expected=[]
+    for path,content in sorted(FIXTURES.items()):
+        b=content.encode();sha=hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest()
+        expected.append(f"100644 blob {sha}\t{path}")
+    if _git(repo,"ls-tree","-r","--full-tree",head).splitlines()!=expected:
+        raise ValueError("Prepared pilot committed content differs from the synthetic fixture")
+    return head
+
+def _matches_task(task,head):
+    role=task["role"]
+    return (role in HOST_ROLES and task["project"]=="pilot" and task["dedupe"]=="pilot-"+role
+            and task["severity"]=="P2" and task["title"]==HOST_TITLE
+            and json.loads(task["payload"])=={"kind":"manual","head":head})
 
 def _require(condition, message):
     if not condition:raise RuntimeError("Pilot failed: "+message)
@@ -156,26 +198,100 @@ def _simulate(root):
                 "live_model_calls":0,"github_writes":0,"hosted_ci_runs":0,"real_provider_validation":False}
     finally:q.close()
 
-def run(destination=None):
+def run(destination=None,*,provider="mixed"):
     if destination is None:
+        if provider!="mixed":raise ValueError("Provider selection applies only to a prepared host pilot")
         with tempfile.TemporaryDirectory(prefix="kikiops-pilot-") as tmp:
             return _simulate(Path(tmp))
+    if provider not in HOST_CHOICES:raise ValueError("Unknown pilot provider")
     root=_new_root(destination)
     repo,base,_=_fixture(root)
     config=root/"pilot-config.json"
-    raw={"state":str(root/"state"),"projects":[{"name":"pilot","path":str(repo),
-        "roles":["correctness","reviewer"],"role_providers":{"correctness":"claude","reviewer":"codex"}}],
-        "max_jobs":2,"daily_max_jobs":2,"timeout_seconds":120,"live_analysis":False,
-        "live_proposals":False,"background_enabled":False,
-        "providers":{name:{"allow_existing_subscription":False,"paid_overage_disabled":False,
-            "isolated_host_acknowledged":False} for name in ("codex","claude")}}
+    raw=_host_config(root,provider)
     with os.fdopen(os.open(config,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as f:json.dump(raw,f,indent=2)
     cfg=load(config)
     q=Queue(cfg.state)
     try:
-        for role in ("correctness","reviewer"):
-            q.enqueue("pilot",role,"pilot-"+role,"P2","Read-only synthetic fixture analysis",{"kind":"manual","head":base})
+        for role in HOST_ROLES:
+            q.enqueue("pilot",role,"pilot-"+role,"P2",HOST_TITLE,{"kind":"manual","head":base})
     finally:q.close()
-    return {"prepared":True,"config":str(config),"state":str(cfg.state),"head":base,
+    return {"prepared":True,"config":str(config),"state":str(cfg.state),"head":base,"provider":provider,
             "ready_tasks":2,"live_enabled":False,"live_model_calls":0,"github_writes":0,"hosted_ci_runs":0,
             "next_step":"Verify existing subscription allowance, disabled paid overage and isolated host before explicit live opt-in."}
+
+
+def run_prepared(destination,*,existing_subscription=False,no_paid_overage=False,isolated_host=False,
+                 adapter_resolver=None):
+    """One bounded, explicit CLI pilot against only built-in synthetic source.
+
+    The disabled on-disk config is never activated. An attempt reserves the
+    one-shot marker before dispatch; uncertain or failed results never replay.
+    """
+    if not all(v is True for v in (existing_subscription,no_paid_overage,isolated_host)):
+        raise ValueError("Explicit subscription, disabled paid overage and isolated host acknowledgments required")
+    if os.getuid()==0 or os.getgid()==0:
+        raise ValueError("Pilot requires an unprivileged dedicated account")
+    root=Path(destination).expanduser().absolute()
+    source=Path(__file__).resolve().parent.parent
+    if root==source or source in root.parents or any((p/".git").exists() or (p/".git").is_symlink() for p in (root,*root.parents)):
+        raise ValueError("Pilot directory must be outside source and Git checkouts")
+    for path in (root,root/"fixture-repo",root/"state"):_private_directory(path)
+    repo=root/"fixture-repo"
+    if not (repo/".git").is_dir() or (repo/".git").is_symlink():
+        raise ValueError("Prepared synthetic Git repository required")
+    path=root/"pilot-config.json"
+    raw=json.loads(read_private(path,128_000))
+    choices=[p for p in HOST_CHOICES if json.dumps(raw,sort_keys=True)==json.dumps(_host_config(root,p),sort_keys=True)]
+    if len(choices)!=1:raise ValueError("Prepared pilot config differs from the disabled generated fixture")
+    # Use only the independently constructed fixture binding. Do not re-read
+    # the config after comparison and allow a changed file to redirect state.
+    mapping=_host_config(root,choices[0])["projects"][0]["role_providers"]
+    cfg=Config(root/"state",{"pilot":Project("pilot",repo,None,"main",HOST_ROLES,role_providers=mapping)},
+               2,120,60,False,daily_max_jobs=2,providers={name:ProviderPolicy() for name in set(mapping.values())})
+    head=_fixture_head(repo)
+    # Refuse a lost or substituted DB rather than creating new fixture tasks.
+    if not (cfg.state/"queue.sqlite").is_file():raise ValueError("Prepared pilot queue unavailable")
+    authorized=replace(cfg,live_analysis=True,providers={name:ProviderPolicy(True,True,True) for name in cfg.providers})
+    resolver=adapter_resolver or resolve_adapter
+    q=Queue(cfg.state)
+    try:
+        with q.transaction():
+            if q.control("host_pilot_attempted") is not None:
+                raise ValueError("Prepared pilot already attempted; inspect reports, do not retry it")
+            rows=q.db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+            if (len(rows)!=2 or {r["role"] for r in rows}!=set(HOST_ROLES)
+                    or any(r["status"]!="ready" or r["result"] is not None or not _matches_task(r,head) for r in rows)
+                    or q.db.execute("SELECT 1 FROM usage LIMIT 1").fetchone()
+                    or q.db.execute("SELECT 1 FROM local_usage LIMIT 1").fetchone()
+                    or q.control("paused")=="1" or q.control("recovery_pending")=="1"
+                    or q.control("controller_state") is not None
+                    or q.db.execute("SELECT 1 FROM sqlite_master WHERE name='merge_train'").fetchone()):
+                raise ValueError("Pilot queue differs from two untouched synthetic ready tasks")
+            ids={r["id"]:r["role"] for r in rows}
+            q.control("host_pilot_attempted","1")
+            q.event("host_pilot_attempted","One-shot synthetic host pilot authorized; no replay")
+        attempted=set()
+        def guarded(task):
+            # Even a concurrent local enqueue cannot invoke a model for a task
+            # beyond the exact two initially inspected; no arbitrary project.
+            if ids.get(task["id"])!=task["role"] or task["id"] in attempted or not _matches_task(task,head):
+                raise ValueError("Non-fixture task refused by pilot")
+            attempted.add(task["id"])
+            adapter=resolver(provider_for(authorized.projects["pilot"],task["role"]))
+            def checked(config,outer,tree,schema,prompt):
+                found={p.relative_to(tree).as_posix():p for p in tree.rglob("*") if p.is_file() or p.is_symlink()}
+                if (set(found)!=set(FIXTURES) or any(p.is_symlink() or p.read_bytes()!=FIXTURES[name].encode()
+                                                      for name,p in found.items())):
+                    raise ValueError("Model snapshot differs from synthetic fixture; invocation refused")
+                return adapter(config,outer,tree,schema,prompt)
+            return run_analysis(task,authorized,invoke=checked)
+        count,reason=drain(q,authorized,guarded,live=True)
+        rows=q.db.execute("SELECT id,status,result FROM tasks ORDER BY id").fetchall()
+        reports=sum(r["id"] in ids and r["status"] in ("complete","waiting_ci","waiting_owner") and r["result"] is not None for r in rows)
+        return {"pilot_attempted":True,"provider":choices[0],"processed_tasks":count,"dispatch_reservations":q.usage_count(),
+                "structured_reports":reports,"stop_reason":reason,"status":"reports_received" if reports==2 else "incomplete",
+                "provider_mode":"configured_cli" if adapter_resolver is None else "injected_fixture",
+                "disk_config_live_enabled":False,"github_writes":0,"hosted_ci_runs":0,
+                "billing_entitlement_verified":False,"independent_review_verified":False,
+                "next_step":"Inspect private reports; no automatic retry or production cutover."}
+    finally:q.close()

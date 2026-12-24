@@ -47,8 +47,14 @@ def parser():
     host=sub.add_parser("host-check",help="Read only local security metadata, no credentials or remote requests")
     host.add_argument("--state",type=Path,default=Path("~/.local/state/kikiops"),help="Explicit intended state directory; does not load config contents")
     host.add_argument("--check-filevault",action="store_true",help="Read macOS boot FileVault status only")
-    pilot=sub.add_parser("pilot",help="Exercise disposable Git workflow without models or remote services")
-    pilot.add_argument("--prepare",type=Path,help="Create new disabled local host pilot in a private directory")
+    pilot=sub.add_parser("pilot",help="Simulate offline, prepare disabled fixture, or explicitly run one bounded host pilot")
+    pilot_mode=pilot.add_mutually_exclusive_group()
+    pilot_mode.add_argument("--prepare",type=Path,help="Create new disabled local host pilot in a private directory")
+    pilot_mode.add_argument("--run-prepared",type=Path,help="Explicitly dispatch only two prepared synthetic tasks once")
+    pilot.add_argument("--provider",choices=["mixed","codex","claude"],help="Provider routing for --prepare (default mixed)")
+    pilot.add_argument("--acknowledge-existing-subscription",action="store_true")
+    pilot.add_argument("--acknowledge-no-paid-overage",action="store_true")
+    pilot.add_argument("--acknowledge-isolated-host",action="store_true")
     d=sub.add_parser("demo",help="Exercise isolated simulated queue, no AI or GitHub calls")
     d.add_argument("--state",default="~/.local/state/kikiops-demo")
     d.add_argument("--serve",action="store_true")
@@ -193,8 +199,17 @@ def main(argv=None):
     a=parser().parse_args(argv)
     try:
         if a.command=="pilot":
-            from .pilot import run
-            print(json.dumps(run(a.prepare),indent=2));return 0
+            from .pilot import run, run_prepared
+            flags=(a.acknowledge_existing_subscription,a.acknowledge_no_paid_overage,a.acknowledge_isolated_host)
+            if a.run_prepared is not None:
+                if a.provider is not None:raise ValueError("Provider routing is pinned at pilot preparation")
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:report=run_prepared(a.run_prepared,existing_subscription=flags[0],no_paid_overage=flags[1],isolated_host=flags[2])
+                finally:signal.signal(signal.SIGTERM,previous)
+                print(json.dumps(report,indent=2));return 0 if report["status"]=="reports_received" else 1
+            if any(flags) or (a.provider is not None and a.prepare is None):
+                raise ValueError("Acknowledgments only apply to --run-prepared; provider selection only to --prepare")
+            print(json.dumps(run(a.prepare,provider=a.provider or "mixed"),indent=2));return 0
         if a.command=="demo":return demo(a)
         if a.command=="doctor":return doctor(a)
         if a.command=="host-check":

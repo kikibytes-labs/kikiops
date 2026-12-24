@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.5.1 local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.6.0 queued local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -189,6 +189,32 @@ This checks local engine/image identity and receipts, but never pulls an image o
 
 All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. Any subsequent execution is refused regardless of candidate or retry flag. Inspect the named container on the approved local engine, stop/remove **only that container** if it remains, verify no work is running, and manually remove the private marker before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
 
+### Queue owner-approved local validation work
+
+By default local execution remains operator-only, directly via `validate-local --execute`. To integrate explicitly approved work with the controller, set a project's `validation_plan` to the name of a private JSON plan beside the private controller config (for example, `validation.local.json`). Do not place plans in any managed checkout. The global `local_validation_queue_enabled` is false by default; set it true only on the verified isolated host. Set `daily_max_local_jobs` to a small rolling 24-hour reservation budget (default 2). Both the plan and controller configuration must be operator-controlled and private; if the plan or repository/checkout binding changes, queued approvals fail closed. Stop/pause a running controller before changing configuration; config is read when a session starts.
+
+Preview the exact candidate with the named plan using `validate-local` (without execution). Review the planned checks, candidate/base and `plan_digest`. Explicitly approve the exact job:
+
+```sh
+python3 -m kikiops queue-validation example \
+  --candidate "$CANDIDATE_SHA" --base "$BASE_SHA" \
+  --approve-plan-digest "$REVIEWED_PLAN_DIGEST"
+```
+
+This pins candidate, base, project/repository/checkout, selection mode and plan digest in the durable private queue. It does not start tests, acquire remote source or call a model. An identical approved job is deduplicated. Jobs are never manufactured from PR text, model output, a repository's build configuration or an issue label. A project may specify a plan for **evidence-only** review lookup while queued execution stays disabled.
+
+To process approved local jobs without any model calls or GitHub intake:
+
+```sh
+python3 -m kikiops run-validation-queue --execute
+```
+
+An explicitly enabled ordinary `run --live` or background controller also dispatches such jobs sequentially alongside independent review/analysis tasks. Local jobs reserve separate durable local dispatch units, not model usage. If the local budget is exhausted, other eligible analysis tasks continue; the local queue remains pending. The existing global operator pause/model-quota stop still stops a mixed controller. The local budget counts queued dispatch reservations (including cache hits and failed prerequisites), not actual CPU or tokens. Direct operator `validate-local --execute` is separate from queue reservations. No additional service, schedule or second concurrent controller is created. Unconfirmed container cleanup remains a hard execution blocker. An explicitly retried incomplete job may retry previous failed checks only after inspecting the cause/cleanup; it never silently retries a failed check.
+
+An operator may add `--review-task TASK_ID` to link an existing exact PR review. A ready/running review can see the local evidence when dispatched. If the exact linked review is waiting for CI, a full configured local pass on a head containing the supplied base may wake that task **once** for independent reconsideration. The previous review is archived in the private database. A targeted pass, missing evidence, superseded review, high-risk review or waiting-owner decision never wakes such a task. The reviewer still checks fresh PR evidence and the actual required remote checks; a wake is not automatic approval, a merge or a waiver of CI. No extra model calls are manufactured simply to poll for local evidence.
+
+When the PR reviewer is configured with a private plan, it looks up matching existing full-plan receipts at dispatch without executing any test. Only bounded check names/statuses, receipt digests/timestamps and exact candidate/base/plan identity enter the reviewer prompt; never the private output tail, plan argv or plan file path. Missing/stale/unavailable evidence is distinguished from a pass. No test script is run merely because a model asks for it. The dashboard and status command show model and local dispatch reservations separately.
+
 ### Independent PR evidence handoff
 
 When a project has explicitly allowlisted GitHub read access, the independent reviewer can inspect existing full local evidence against a fresh PR without executing another check:
@@ -276,7 +302,7 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned local validation/evidence reuse and exact-PR evidence handoffs, and an explicit owner-gated draft publisher (offline-tested only).
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse and exact-PR reviewer handoffs, and an explicit owner-gated draft publisher (offline-tested only).
 2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential validation and independently verified remote-required-check policy; collect actual required remote check evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 

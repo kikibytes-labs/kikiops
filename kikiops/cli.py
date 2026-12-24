@@ -18,6 +18,7 @@ from .store import Queue, controller_lock
 from .publisher import prepare_bundle, save_bundle, publish_from_files
 from .local_validation import private_plan_file, run_local
 from .review_evidence import assess
+from .validation_queue import enqueue_validation, execute_queued
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -67,6 +68,16 @@ def parser():
     handoff.add_argument("project")
     handoff.add_argument("pr",type=int)
     handoff.add_argument("--plan",type=Path,required=True)
+    qlocal=sub.add_parser("queue-validation",help="Owner-approve one exact local validation candidate and plan")
+    qlocal.add_argument("project")
+    qlocal.add_argument("--candidate",required=True)
+    qlocal.add_argument("--base")
+    qlocal.add_argument("--approve-plan-digest",required=True,help="Exact digest from private plan preview")
+    qlocal.add_argument("--targeted",action="store_true")
+    qlocal.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P1")
+    qlocal.add_argument("--review-task",type=int,help="Optionally link one existing exact PR review for wake on full evidence")
+    qrun=sub.add_parser("run-validation-queue",help="Execute only previously approved local tasks; no model or GitHub intake")
+    qrun.add_argument("--execute",required=True,action="store_true")
     sub.add_parser("status")
     sub.add_parser("pause")
     sub.add_parser("resume")
@@ -148,8 +159,19 @@ def main(argv=None):
         try:
             if a.command=="status":
                 s=q.snapshot()
-                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],
+                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"local_dispatches_last_24h":s["local_dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],
                                   "tasks":[{k:t[k] for k in ("id","project","role","title","severity","status")} for t in s["tasks"]]},indent=2))
+            elif a.command=="queue-validation":
+                i,new=enqueue_validation(q,cfg,a.project,a.candidate,a.base,a.approve_plan_digest,
+                                         targeted=a.targeted,review_task=a.review_task,priority=a.priority)
+                print(f"Local validation task {i}: {'queued' if new else 'already recorded'}; no tests started")
+            elif a.command=="run-validation-queue":
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    n,why=drain(q,cfg,None,local_runner=lambda t:execute_queued(t,cfg),local_only=True)
+                finally:
+                    signal.signal(signal.SIGTERM,previous)
+                print(f"Dispatched {n} local task(s); {why}; no model calls")
             elif a.command=="add":
                 project=cfg.projects.get(a.project)
                 if not project or a.role not in project.roles:
@@ -202,7 +224,8 @@ def main(argv=None):
                     raise ValueError("Explicit live_analysis and allow_existing_chatgpt_usage opt-in required")
                 previous=signal.signal(signal.SIGTERM,stop_signal)
                 try:
-                    n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True,background=a.background)
+                    n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True,background=a.background,
+                                local_runner=(lambda t:execute_queued(t,cfg)) if cfg.local_validation_queue_enabled else None)
                 finally:
                     signal.signal(signal.SIGTERM,previous)
                 print(f"Dispatched {n} task(s); {why}")

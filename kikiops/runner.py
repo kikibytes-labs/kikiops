@@ -12,6 +12,7 @@ from .config import skill
 from .github import SHA, fresh
 from .issues import fresh_issue
 from .revisions import prepared_project, local_git_env
+from .validation_queue import reviewer_evidence
 from . import proposal
 
 SCHEMA = {
@@ -148,6 +149,11 @@ def run_analysis(task,config,invoke=invoke_codex):
         head,base=pr["headRefOid"],pr["baseRefOid"]
         if not SHA.fullmatch(head) or not SHA.fullmatch(base):
             raise ValueError("Exact Git SHAs required")
+        if project.validation_plan is not None:
+            local_evidence=reviewer_evidence(config,project,head,base)
+            extra=("Existing local evidence only; no check was started for this review. "
+                   "It does not verify required GitHub checks, actual merge candidate, current remote target, "
+                   "behavioral equivalence or merge authority. " + json.dumps(local_evidence))
 
     elif kind=="issue":
         if task["role"]!=project.issue_role:

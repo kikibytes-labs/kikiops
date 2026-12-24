@@ -19,11 +19,14 @@
       "issue_label": null,
       "issue_role": "correctness",
       "issue_priority": "P2",
-      "fetch_missing_revisions": false
+      "fetch_missing_revisions": false,
+      "validation_plan": null
     }
   ],
   "allow_existing_chatgpt_usage": false,
   "daily_max_jobs": 5,
   "live_proposals": false,
-  "background_enabled": false
+  "background_enabled": false,
+  "local_validation_queue_enabled": false,
+  "daily_max_local_jobs": 2
 }

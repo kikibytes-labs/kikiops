@@ -1,5 +1,6 @@
 from __future__ import annotations
 import time
+import json
 import subprocess
 from .runner import Pause, validate
 from .proposal import ProposalOutcome
@@ -37,10 +38,14 @@ def ingest(queue,config,blocked=None):
             queue.control(control_key,"blocked")
     return count,blocked
 
-def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False):
+def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False,
+          local_runner=None,local_only=False):
     """Dispatch independent ready tasks; background mode uses the durable rolling allowance."""
     if background and (not live or not watch or not config.background_enabled or not config.live_analysis or not config.allow_existing_chatgpt_usage):
         raise ValueError("Background dispatch requires explicit live and allowance opt-in")
+    if local_only and (watch or intake or live or background or not config.local_validation_queue_enabled or local_runner is None):
+        raise ValueError("Local-only drain requires explicit local queue opt-in and no model/intake/watch")
+    local_limit=config.daily_max_local_jobs if config.local_validation_queue_enabled and local_runner is not None else None
     processed=0;next_sync=0.0;blocked=set()
     with controller_lock(queue.state):
         queue.recover()
@@ -63,13 +68,17 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         queue.event("paused",str(error))
                         return processed,"intake quota blocked"
                     next_sync=time.monotonic()+config.poll_seconds
-                task=queue.claim(config.daily_max_jobs if live else None)
+                task=queue.claim(config.daily_max_jobs if live else None,local_limit=local_limit,model_allowed=not local_only)
                 if task is None:
                     if queue.control("paused")=="1":
                         return processed,"paused"
                     sources={(p.name,kind) for p,kind,_ in intake_sources(config)} if intake else set()
+                    if local_only:
+                        return processed,"local queue capped" if queue.local_ready_count() else "local queue exhausted"
                     if sources and sources<=blocked:
                         return processed,"all intake sources blocked"
+                    if queue.local_ready_count() and not sources:
+                        return processed,"local validation pending approval or capacity"
                     if watch:
                         queue.heartbeat("idle")
                         sleep(config.poll_seconds)
@@ -77,9 +86,16 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     return processed,"queue exhausted"
                 processed+=1
                 queue.heartbeat("dispatching")
+                is_local=False
                 try:
+                    payload=json.loads(task["payload"])
+                    is_local=isinstance(payload,dict) and payload.get("kind")=="local_validation"
                     if task["project"] not in config.projects or task["role"] not in config.projects[task["project"]].roles:
                         raise ValueError("Task no longer allowlisted")
+                    if is_local:
+                        if local_limit is None:raise ValueError("Local validation not enabled")
+                        queue.finish_local_validation(task["id"],local_runner(task))
+                        continue
                     report=runner(task)
                     if isinstance(report,ProposalOutcome):
                         queue.finish_proposal(task["id"],validate(report.report),report.manifest)
@@ -96,6 +112,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     queue.control("pause_reason",reason);queue.control("paused","1")
                     return processed,"paused"
                 except subprocess.TimeoutExpired:
+                    if is_local:
+                        queue.finish(task["id"],"waiting_owner",{"summary":"Local validation inspection timed out; inspect privately, no automatic retry"})
+                        continue
                     queue.finish(task["id"],"interrupted",{"summary":"Execution timed out; explicit retry required."})
                     queue.control("pause_reason","Execution timed out");queue.control("paused","1")
                     return processed,"paused"
@@ -105,6 +124,8 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                 except Exception as error:
                     # Never log raw command output, private issue text or model text from exceptions.
                     queue.finish(task["id"],"failed",{"summary":f"Task failed validation/execution ({type(error).__name__}); inspect local configuration and evidence."})
+            if local_only:
+                return processed,"local session job cap reached"
             queue.control("pause_reason","Configured session job cap reached")
             queue.control("paused","1")
             queue.event("paused","Session job cap reached")

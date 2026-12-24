@@ -40,6 +40,12 @@ class Queue:
         );
         CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, started REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS usage_started ON usage(started);
+        CREATE TABLE IF NOT EXISTS local_usage (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, started REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS local_usage_started ON local_usage(started);
+        CREATE TABLE IF NOT EXISTS local_review_handoffs (
+          review_task_id INTEGER PRIMARY KEY, validation_task_id INTEGER NOT NULL,
+          prior_result TEXT NOT NULL, created REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
         os.chmod(state / "queue.sqlite", 0o600)
@@ -85,11 +91,22 @@ class Queue:
         now = time.time() if now is None else now
         return self.db.execute("SELECT count(*) FROM usage WHERE started > ?", (now-86400,)).fetchone()[0]
 
-    def claim(self, daily_limit=None):
+    def local_usage_count(self, now=None):
+        now = time.time() if now is None else now
+        return self.db.execute("SELECT count(*) FROM local_usage WHERE started > ?",(now-86400,)).fetchone()[0]
+
+    def local_ready_count(self):
+        return self.db.execute("SELECT count(*) FROM tasks WHERE status='ready' AND json_extract(payload,'$.kind')='local_validation'").fetchone()[0]
+
+    def claim(self, daily_limit=None, *, local_limit=None, model_allowed=True):
         with self.transaction():
             if self.control("paused") == "1":
                 return None
-            row = self.db.execute("SELECT * FROM tasks WHERE status='ready' ORDER BY rank, id LIMIT 1").fetchone()
+            local_allowed=local_limit is not None and self.local_usage_count()<local_limit
+            row = self.db.execute("""SELECT * FROM tasks WHERE status='ready' AND
+                    ((COALESCE(json_extract(payload,'$.kind'),'')='local_validation' AND ?)
+                     OR (COALESCE(json_extract(payload,'$.kind'),'')!='local_validation' AND ?))
+                    ORDER BY rank,id LIMIT 1""",(local_allowed,model_allowed)).fetchone()
             if row and daily_limit is not None and self.usage_count() >= daily_limit:
                 self.control("pause_reason", "Rolling 24-hour dispatch cap reached")
                 self.control("paused", "1")
@@ -97,7 +114,10 @@ class Queue:
                 return None
             if row:
                 self.db.execute("UPDATE tasks SET status='running',updated=? WHERE id=?", (time.time(),row["id"]))
-                if daily_limit is not None:
+                payload=json.loads(row["payload"])
+                if isinstance(payload,dict) and payload.get("kind")=="local_validation":
+                    self.db.execute("INSERT INTO local_usage(task_id,started) VALUES(?,?)",(row["id"],time.time()))
+                elif daily_limit is not None:
                     self.db.execute("INSERT INTO usage(task_id,started) VALUES(?,?)", (row["id"],time.time()))
                 self.event("started", row["title"], row["id"])
                 return dict(row)
@@ -134,6 +154,47 @@ class Queue:
             if cur.rowcount:
                 self.event("queued","Independent review of exact patch queued",cur.lastrowid)
 
+    def finish_local_validation(self,task_id,report):
+        """Record local outcome and optionally wake exactly one linked waiting review."""
+        with self.transaction():
+            row=self.db.execute("SELECT * FROM tasks WHERE id=? AND status='running'",(task_id,)).fetchone()
+            if not row or row["role"]!="reviewer":
+                raise ValueError("Local validation task no longer running")
+            payload=json.loads(row["payload"])
+            if (payload.get("kind")!="local_validation" or report.get("project")!=row["project"]
+                    or report.get("candidate")!=payload.get("candidate") or report.get("base")!=payload.get("base")
+                    or report.get("plan_digest")!=payload.get("plan_digest")
+                    or report.get("status") not in ("full_passed","targeted_passed","incomplete")
+                    or report.get("evidence_only") is not False or report.get("merge_authorized") is not False or report.get("github_checks_verified") is not False):
+                raise ValueError("Local validation result does not match queued approval")
+            passed=report["status"] in ("full_passed","targeted_passed")
+            status="complete" if passed else "waiting_owner"
+            summary={"full_passed":"Configured full local suite passed; not merge or CI authorization",
+                     "targeted_passed":"Selected local checks passed; full coverage not established",
+                     "incomplete":"Local validation incomplete; inspect private receipts"}[report["status"]]
+            self.db.execute("UPDATE tasks SET status=?,result=?,updated=? WHERE id=?",
+                            (status,json.dumps({"summary":summary,"local_validation":report}),time.time(),task_id))
+            self.event(status,summary,task_id)
+            link=payload.get("review_task")
+            if (not link or report["status"]!="full_passed" or report.get("mode")!="full"
+                    or report.get("includes_supplied_base") is not True or payload.get("base") is None):
+                return
+            target=self.db.execute("SELECT * FROM tasks WHERE id=? AND project=? AND role='reviewer' AND status='waiting_ci'",
+                                   (link,row["project"])).fetchone()
+            if not target or not target["result"]:return
+            previous=json.loads(target["result"]);pr=json.loads(target["payload"])
+            evidence=pr.get("evidence",{})
+            if (pr.get("kind")!="pr" or evidence.get("headRefOid")!=payload["candidate"]
+                    or evidence.get("baseRefOid")!=payload["base"] or previous.get("risk")=="HIGH"):
+                return
+            # Preserve the previous private review verbatim and wake once per PR evidence task.
+            handoff=self.db.execute("INSERT OR IGNORE INTO local_review_handoffs VALUES(?,?,?,?)",
+                                    (link,task_id,target["result"],time.time()))
+            if handoff.rowcount:
+                self.db.execute("UPDATE tasks SET status='ready',result=NULL,updated=? WHERE id=? AND status='waiting_ci'",
+                                (time.time(),link))
+                self.event("requeued","Explicitly linked full local evidence available; independent review once, no merge permission",link)
+
     def recover(self):
         with self.transaction():
             rows = self.db.execute("SELECT id FROM tasks WHERE status='running'").fetchall()
@@ -144,7 +205,10 @@ class Queue:
 
     def retry(self, task_id):
         with self.transaction():
-            cur = self.db.execute("UPDATE tasks SET status='ready',result=NULL,updated=? WHERE id=? AND status IN ('failed','interrupted','waiting_owner','waiting_ci')",
+            cur = self.db.execute("""UPDATE tasks SET status='ready',result=NULL,updated=?,
+                                  payload=CASE WHEN json_extract(payload,'$.kind')='local_validation'
+                                  THEN json_set(payload,'$.retry_failed',json('true')) ELSE payload END
+                                  WHERE id=? AND status IN ('failed','interrupted','waiting_owner','waiting_ci')""",
                                   (time.time(),task_id))
             if cur.rowcount != 1:
                 raise ValueError("Task is not retryable")
@@ -180,7 +244,7 @@ class Queue:
 
     def snapshot(self):
         counts = {row["status"]:row["n"] for row in self.db.execute("SELECT status,count(*) n FROM tasks GROUP BY status")}
-        return {**self.snapshot_marker(),"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),"dispatches_last_24h":self.usage_count(),
+        return {**self.snapshot_marker(),"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),"dispatches_last_24h":self.usage_count(),"local_dispatches_last_24h":self.local_usage_count(),
                 "tasks":[dict(r) for r in self.db.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT 200")],
                 "events":[dict(r) for r in self.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100")]}
 

@@ -44,7 +44,11 @@ Issue intake is explicitly label-scoped and read-only. The queue records exact t
 
 ## Local-only validation engine
 
-The operator supplies a private, versioned plan with an explicit allowlisted project, locally present immutable Linux image ID, real local Unix Docker socket, command argv, conservative selectors, environment epoch/cache lifetime and CPU/memory/workspace/process/time limits. Preview and evidence inspection do not start tests. Execution requires separate acknowledgment and `--execute`; the controller never automatically runs repository scripts or invokes hosted workflows.
+The operator supplies a private, versioned plan with an explicit allowlisted project, locally present immutable Linux image ID, real local Unix Docker socket, command argv, conservative selectors, environment epoch/cache lifetime and CPU/memory/workspace/process/time limits. Preview and evidence inspection do not start tests. Execution requires separate acknowledgment: direct operator `--execute` or an explicitly approved exact local queue job. A model or PR text cannot queue validation, and no hosted workflow is invoked.
+
+Queued validation requires a private per-project plan name, explicit global opt-in and digest/candidate approval. The queue pins project/repository/checkout/target, candidate/base, selection mode and plan digest, and rechecks them at dispatch. A local-only controller never starts model work or reads GitHub; a mixed controller uses the same exclusive queue lock and processes owner-approved jobs sequentially alongside analyses. Separate transactional rolling local dispatch reservations do not spend model units. Exhausted local capacity skips local jobs but does not block independent model work. Global pause/quota stops still apply. There is no automatic retry, arbitrary model-command execution or automatic PR test-job creation.
+
+Exact full local evidence may wake one explicitly linked existing PR task in waiting-CI state. The previous review result is archived transactionally; no wake for targeted/incomplete/superseded/high-risk/owner-decision work. A ready reviewer checks the present exact full-plan receipt without starting a test; only bounded metadata is included in model input. The reviewer still must verify fresh PR/base and actual required checks. This is local advisory evidence, not a guarantee of behavior preservation or merge permission.
 
 A candidate is identified by an exact already-present commit SHA and optional exact base. Compare ancestry and use a full plan by default. Targeted selection always includes core checks; any unclassified/shared/sensitive config change or unverifiable ancestry falls back to full. Git tree metadata and exact regular blob bytes are materialized in private temporary storage with size and count caps; reject missing objects, special files, symlinks, submodules and path collisions. No dependency downloads or managed checkout writes.
 
@@ -73,6 +77,7 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | GitHub PR and opt-in issue transition/closure handling | Mocked responses |
 | Background continuation, intake failure isolation, quota stops and rolling cap | Deterministic tests |
 | Exact revision preparation and stale evidence rejection | Local Git fixtures and mocked remote command; no actual remote fetch |
+| Queued local execution, separate reservations, once-only linked review wake and private evidence handoff | Real temporary Git, mocked container/model, SQLite recovery |
 | PR local evidence handoff, freshness and rollup classification | Mocked reads and cached-evidence fixtures; no remote mutations |
 | Exact local validation snapshots, targeted fallback, cache and cleanup gate | Git fixtures, simulated execution and local subprocess fixtures; no actual container engine |
 | macOS service plan and non-restart settings | Offline plan tests; no real launch |

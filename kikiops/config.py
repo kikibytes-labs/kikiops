@@ -25,6 +25,7 @@ class Project:
     issue_role: str = "correctness"
     issue_priority: str = "P2"
     fetch_missing_revisions: bool = False
+    validation_plan: Path | None = None
 
 @dataclass(frozen=True)
 class Config:
@@ -39,6 +40,8 @@ class Config:
     daily_max_jobs: int = 5
     live_proposals: bool = False
     background_enabled: bool = False
+    local_validation_queue_enabled: bool = False
+    daily_max_local_jobs: int = 2
 
 def integer(value, lo, hi, name):
     if type(value) is not int or not lo <= value <= hi:
@@ -65,6 +68,12 @@ def load(path: Path) -> Config:
     background_enabled = raw.get("background_enabled", False)
     if type(background_enabled) is not bool or (background_enabled and not (enabled and allow_usage)):
         raise ValueError("Background service requires explicit live analysis and existing allowance opt-in")
+    local_queue = raw.get("local_validation_queue_enabled",False)
+    if type(local_queue) is not bool:
+        raise ValueError("local_validation_queue_enabled must be a boolean")
+    if local_queue and (path.is_symlink() or not path.is_file() or path.stat().st_mode&0o077):
+        raise ValueError("Queued local execution requires private regular operator config")
+    config_dir=path.expanduser().resolve().parent
     projects = {}
     for item in raw.get("projects", []):
         name = item["name"]
@@ -93,7 +102,22 @@ def load(path: Path) -> Config:
         fetch_missing = item.get("fetch_missing_revisions",False)
         if type(fetch_missing) is not bool or (fetch_missing and not repo):
             raise ValueError("Revision read requires explicit opt-in and allowlisted repository")
-        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing)
+        plan_name=item.get("validation_plan")
+        plan_path=None
+        if plan_name is not None:
+            if (not isinstance(plan_name,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\.json",plan_name)
+                    or plan_name==path.name or "reviewer" not in roles):
+                raise ValueError("Validation plan must be a named private sibling JSON file for a reviewer project")
+            plan_path=config_dir/plan_name
+        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path)
+    for project in projects.values():
+        if project.validation_plan is not None:
+            plan=project.validation_plan
+            roots=[home,state,*(p.path for p in projects.values())]
+            if plan.is_symlink() or any(root==plan.resolve() or root in plan.resolve().parents for root in roots):
+                raise ValueError("Validation plan must remain outside source, state and all managed repositories")
+    if local_queue and not any(p.validation_plan for p in projects.values()):
+        raise ValueError("Queued local validation needs at least one private project plan")
     extra = {}
     custom = raw.get("include_generic_skills", {})
     if custom:
@@ -112,7 +136,8 @@ def load(path: Path) -> Config:
     return Config(state, projects, integer(raw.get("max_jobs", 5), 1, 100, "max_jobs"),
                   integer(raw.get("timeout_seconds", 600), 10, 3600, "timeout_seconds"),
                   integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra, allow_usage,
-                  integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals, background_enabled)
+                  integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals, background_enabled,
+                  local_queue,integer(raw.get("daily_max_local_jobs",2),1,20,"daily_max_local_jobs"))
 
 def skill(role: str, extra: dict[str,str] | None = None) -> str:
     if role not in ROLES:

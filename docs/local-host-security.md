@@ -12,3 +12,5 @@ Do not connect KikiOps to real private work until the operator verifies this gat
 - Recheck public manifest/denylist, GitHub secret-scanning alerts and available push protection independently. Do not change settings on someone else's repository. Use no paid service or GitHub Actions minutes just for setup.
 
 Record each result as verified, failed or unknown in private state. Stop at failures/unknown sensitive boundaries instead of extending permissions or repeatedly retrying. The public project does not create accounts, manage credentials, encrypt the device, change GitHub security settings, or certify your host.
+
+Run `python3 -m kikiops host-check --check-filevault` on the intended host (pass the actual state/config paths if not defaults). It deliberately reads no configuration or database content and does not test GitHub access, sandbox escape resistance, or encryption of a non-boot state volume. The report is advisory even when every observable permission check passes.

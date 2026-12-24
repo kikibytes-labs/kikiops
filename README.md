@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.8.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.9.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -19,6 +19,14 @@ Run the tests:
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+## Check the intended local host (no model or GitHub calls)
+
+```sh
+python3 -m kikiops host-check --check-filevault
+```
+
+If you use a nondefault private config or state directory, pass `--config` before the command and `--state` after it. The command reads only file metadata, tool availability and (with explicit opt-in on macOS) boot FileVault status. It does not read config contents, open the database, inspect credential values, access a remote service, or enable live work. A FileVault-on report does not establish that the actual state volume or backups are encrypted. Missing state, unknown encryption, role credential separation, execution isolation and CI remain explicit manual gates; consult [local host security](docs/local-host-security.md). Exit zero means report produced without an observed unsafe permission, not host certification.
 
 ## Add a real repository
 

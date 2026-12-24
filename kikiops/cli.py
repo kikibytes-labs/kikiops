@@ -21,6 +21,7 @@ from .review_evidence import assess
 from .validation_queue import enqueue_validation, execute_queued
 from .remote_policy import inspect as inspect_remote_policy
 from .merge_readiness import assess as assess_merge_readiness
+from .host_security import observe as observe_host
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -31,6 +32,9 @@ def parser():
     sub=p.add_subparsers(dest="command",required=True)
     doctor=sub.add_parser("doctor",help="Check local tools without a model call")
     doctor.add_argument("--check-login",action="store_true",help="Explicitly check Codex login status (no model invocation)")
+    host=sub.add_parser("host-check",help="Read only local security metadata, no credentials or remote requests")
+    host.add_argument("--state",type=Path,default=Path("~/.local/state/kikiops"),help="Explicit intended state directory; does not load config contents")
+    host.add_argument("--check-filevault",action="store_true",help="Read macOS boot FileVault status only")
     d=sub.add_parser("demo",help="Exercise isolated simulated queue, no AI or GitHub calls")
     d.add_argument("--state",default="~/.local/state/kikiops-demo")
     d.add_argument("--serve",action="store_true")
@@ -142,6 +146,12 @@ def main(argv=None):
     try:
         if a.command=="demo":return demo(a)
         if a.command=="doctor":return doctor(a)
+        if a.command=="host-check":
+            report=observe_host(a.state,check_filevault=a.check_filevault,config=a.config,
+                                tools=("git","gh","codex","docker"),database="queue.sqlite",
+                                sidecars=("queue.sqlite-wal","queue.sqlite-shm","queue.sqlite-journal"),
+                                source_root=Path(__file__).resolve().parent.parent)
+            print(json.dumps(report,indent=2));return 0 if report["storage_permissions"]!="unsafe_private_storage" and not report["operator_config"].startswith("unsafe") else 1
         if a.command=="publish-draft":
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0

@@ -61,3 +61,10 @@ validation.local.json
 
 # Private merge-readiness policy
 merge-policy.json
+
+# Never publish personal encrypted backups or key material
+*.gpg
+*.pgp
+*.age
+backups/
+.kspbackup-*

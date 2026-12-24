@@ -30,3 +30,5 @@ The dashboard is a single-user loopback HTTP server. It generates a cryptographi
 Only task IDs, title, project, role, severity, status, report-presence, counters and event kinds/timestamps are exposed. Titles and project names may still be confidential. Raw reports and payloads stay in the local database; the CLI has an explicit report command. The dashboard is not a TLS, shared-user, or compromised-host security boundary. Keep the terminal and clipboard private and never tunnel it.
 
 Configuration and local generic skill reads enforce owner-only regular files, size bounds and no final symlink. Config must remain outside managed source. This does not validate account privileges or encrypt stored data. Follow [local host security](docs/local-host-security.md) before connecting private work.
+
+The explicit host-check diagnostic reports local metadata, tool presence and optional macOS boot FileVault status without reading database/config contents or credentials. It does not verify the actual encrypted state volume, role account separation, remote permissions, model entitlement, sandbox effectiveness, or backup recovery. Treat these as separate manual gates.

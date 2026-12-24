@@ -52,3 +52,5 @@ examples/merge-policy.example.json
 kikiops/dashboard_security.py
 tests/test_dashboard_security.py
 docs/local-host-security.md
+kikiops/host_security.py
+tests/test_host_security.py

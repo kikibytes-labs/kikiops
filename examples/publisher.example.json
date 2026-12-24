@@ -1,0 +1,5 @@
+{
+  "enabled": false,
+  "state": "~/.local/state/kikiops-publisher",
+  "allowed_repositories": {}
+}

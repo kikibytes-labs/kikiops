@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.2.0 patch-proposal orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.3.0 draft-publication orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -44,7 +44,7 @@ The queue deduplicates manually submitted work by project/role/committed SHA/tit
 python3 -m kikiops sync
 ```
 
-Intake fingerprints PR number, exact head/base, author, draft and merge state, and check rollup. It supersedes obsolete pending reviews. This is not verification of actual required jobs or mergeability; there are no GitHub mutation paths. Fetch required exact Git objects into the allowlisted local clone yourself before running PR analysis. Missing objects, oversized diffs or unsupported symlink snapshots cause analysis failure rather than an invented review.
+Intake fingerprints PR number, exact head/base, author, draft and merge state, and check rollup. It supersedes obsolete pending reviews. This is not verification of actual required jobs or mergeability; intake has no GitHub mutation path. Fetch required exact Git objects into the allowlisted local clone yourself before running PR analysis. Missing objects, oversized diffs or unsupported symlink snapshots cause analysis failure rather than an invented review.
 
 ## Explicitly opt in to live analysis
 
@@ -90,6 +90,30 @@ python3 -m kikiops patch 1
 
 The controller persists an exact SHA-256-addressed patch outside the project, marks author work waiting for the owner, and atomically adds a separate reviewer task. It checks stale local base and tampering at review time. This is logical reviewer separation, **not separate authentication or independent merge authority**. No proposed code is executed, no tests are claimed, and no branch, PR or remote write occurs. The patch command displays the verified patch; it does not apply it. File path exclusions are conservative, not a secret detector or complete security policy.
 
+## Owner-gated draft publisher (disabled by default)
+
+Only for explicitly approved, private repositories. A separate reviewer task must complete with a LOW risk recommendation, and the author remains waiting for owner. The plan is generated locally, expires within 24 hours, and contains an exact patch. It is private source material.
+
+```sh
+python3 -m kikiops draft-plan 1
+```
+
+Inspect the patch and complete review; check the applicable Actions workflows and confirm that creating a branch and draft fits your existing allowance. **Do not enable live publishing when this is unknown.** Use a separate restricted OS account with a repository-scoped GitHub CLI credential. Create its private config from `examples/publisher.example.json`, explicitly allowlist the exact private repository name and stable numeric ID, and set `enabled: true` only after validating the environment. The operator transfers the exact private bundle locally; never upload it to the public project. Use `chmod 600` on the config and bundle, and `0700` on publisher state.
+
+The command below is an owner-only step, not an agent workflow. It can create a branch/draft and therefore trigger applicable CI; do not run it without confirming those costs are covered.
+
+```sh
+python3 -m kikiops publish-draft /private/path/bundle.json \
+  --publisher-config /private/path/publisher.json \
+  --approve-digest EXACT_PLAN_SHA256 --acknowledge-ci-cost
+```
+
+A draft is not merge permission. This adapter has offline simulation coverage only; no external writes or CI were performed during tests.
+
+## Public-source protection
+
+The public source manifest, secret-pattern checker and optional staged-file hook add defense in depth. Read [docs/publication-safety.md](docs/publication-safety.md). Run `python3 scripts/check_public.py --worktree` before public/API publication. To enable the local Git hook: `git config core.hooksPath .githooks`. No company-specific skills or personal data should ever appear in the public repository.
+
 ## Generic skills only
 
 Original framework-independent skills ship in `kikiops/skills/`: reviewer, correctness, performance, maintenance. KikiOps does not search ChatGPT, employer repositories, home folders, or other skill installations for existing skills. Never add company-specific, proprietary, confidential or employer-derived skills, instructions, code, sample data or policies.
@@ -122,8 +146,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only intake, generic skills, local dashboard, explicit allowance controls, bounded patch proposals and automatic local reviewer handoffs.
-2. **Next:** validate real CLI on an isolated entitled host, reliable revision preparation, event intake and bounded discovery; add isolated regression test execution and an owner-gated draft publisher.
-3. **Later:** independently authenticated write broker for draft PRs, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
+1. **Current:** durable queue, read-only intake, generic skills, local dashboard, explicit allowance controls, bounded patch proposals, automatic local reviewer handoffs, and an explicit owner-gated draft publisher (offline-tested only).
+2. **Next:** validate real CLI on an isolated entitled host, reliable revision preparation, event intake and bounded discovery; add isolated regression test execution and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
+3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

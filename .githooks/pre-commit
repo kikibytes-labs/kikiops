@@ -1,0 +1,8 @@
+#!/bin/sh
+# Opt in locally with: git config core.hooksPath .githooks
+set -eu
+root=$(git rev-parse --show-toplevel)
+if [ -n "${KIKIOPS_PRIVATE_DENYLIST:-}" ]; then
+  exec python3 "$root/scripts/check_public.py" --private-denylist "$KIKIOPS_PRIVATE_DENYLIST"
+fi
+exec python3 "$root/scripts/check_public.py"

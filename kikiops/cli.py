@@ -14,6 +14,7 @@ from .github import sync
 from .runner import demo_runner, run_analysis, git, current_base, auth_check, Pause
 from .proposal import check_scope, read_scoped, load_verified
 from .store import Queue, controller_lock
+from .publisher import prepare_bundle, save_bundle, publish_from_files
 
 def parser():
     p=argparse.ArgumentParser(prog="kikiops")
@@ -34,6 +35,12 @@ def parser():
     ptask.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
     show=sub.add_parser("patch",help="Print exact verified local patch; no apply or publication")
     show.add_argument("task",type=int)
+    draft=sub.add_parser("draft-plan",help="Prepare a private local exact-diff draft plan; no remote writes")
+    draft.add_argument("task",type=int)
+    pub=sub.add_parser("publish-draft",help="Operator-only draft publication to an allowlisted private repo")
+    pub.add_argument("bundle",type=Path);pub.add_argument("--publisher-config",type=Path,required=True)
+    pub.add_argument("--approve-digest",required=True)
+    pub.add_argument("--acknowledge-ci-cost",action="store_true",required=True)
     sub.add_parser("sync",help="Ingest current GitHub PR evidence without mutations")
     run=sub.add_parser("run",help="Run queued live analysis only when explicitly enabled")
     run.add_argument("--live",action="store_true",required=True);run.add_argument("--watch",action="store_true")
@@ -89,6 +96,9 @@ def main(argv=None):
     try:
         if a.command=="demo":return demo(a)
         if a.command=="doctor":return doctor(a)
+        if a.command=="publish-draft":
+            receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
+            print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
         q=Queue(cfg.state)
         try:
@@ -123,6 +133,15 @@ def main(argv=None):
                 if not manifest or manifest["author_task"]!=a.task or row["project"] not in cfg.projects:
                     raise ValueError("Task has no allowlisted proposal")
                 sys.stdout.write(load_verified(cfg.state,manifest,row["project"]).decode())
+            elif a.command=="draft-plan":
+                with controller_lock(cfg.state):
+                    bundle=prepare_bundle(q,cfg,a.task)
+                    path=save_bundle(cfg.state,bundle)
+                plan=bundle["plan"]
+                print(json.dumps({"private_bundle":str(path),"plan_sha256":bundle["plan_sha256"],
+                                  "repository":plan["repository"],"base":plan["base_sha"],"branch":plan["branch"],
+                                  "files":[f["path"] for f in plan["files"]],"expires_at":plan["expires_at"],
+                                  "published":False},indent=2))
             elif a.command=="sync":
                 with controller_lock(cfg.state):
                     print(f"New review tasks: {sum(sync(q,p) for p in cfg.projects.values())}")

@@ -76,6 +76,22 @@ class ProposalTest(unittest.TestCase):
         self.assertEqual(git(self.repo,"status","--porcelain"),b"")
         self.assertEqual(git(self.repo,"rev-parse","HEAD").decode().strip(),self.head)
         self.assertEqual(drain(self.q,self.cfg,lambda t:run_analysis(t,self.cfg),live=True),(0,"queue exhausted"))
+    def test_local_draft_plan_requires_exact_low_review(self):
+        from dataclasses import replace
+        from kikiops.publisher import prepare_bundle,save_bundle,verify_bundle
+        cfg=replace(self.cfg,projects={"fixture":replace(self.project,repository="example/private-fixture")})
+        i=self.queue_proposal("alpha.py","Improve alpha")
+        t=self.q.claim();outcome=run_analysis(t,cfg)
+        self.q.finish_proposal(i,outcome.report,outcome.manifest)
+        with self.assertRaises(ValueError):prepare_bundle(self.q,cfg,i,now=1000)
+        reviewer=self.q.claim()
+        self.q.finish(reviewer["id"],"complete",{"summary":"Synthetic fixture review","risk":"LOW","status":"complete","findings":[],"evidence":[],"next_step":"Owner decision"})
+        b=prepare_bundle(self.q,cfg,i,now=1000); plan=verify_bundle(b,b["plan_sha256"],now=1000)
+        self.assertEqual(plan["base_sha"],self.head)
+        self.assertEqual(plan["review_task"],reviewer["id"])
+        path=save_bundle(self.q.state,b)
+        self.assertTrue(path.is_file());self.assertEqual(path.stat().st_mode&0o077,0)
+        self.assertEqual(git(self.repo,"status","--porcelain"),b"")
     def test_protected_outside_and_digest_paths(self):
         old={"alpha.py":"x\n"}
         def response(path,digest):

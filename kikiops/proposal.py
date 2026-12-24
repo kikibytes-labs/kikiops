@@ -78,8 +78,10 @@ def build_patch(originals,response):
     changes=response["changes"]
     if not isinstance(changes,list) or len(changes)>len(originals):
         raise ValueError("Patch exceeds approved scope")
+    if any(not isinstance(c,dict) or not isinstance(c.get("path"),str) for c in changes):
+        raise ValueError("Invalid change path")
     parts=[];touched=set()
-    for change in changes:
+    for change in sorted(changes,key=lambda c:c["path"]):
         if not isinstance(change,dict) or set(change)!={"path","original_sha256","replacement"}:
             raise ValueError("Malformed file change")
         p=check_path(change["path"])

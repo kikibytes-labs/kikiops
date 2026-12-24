@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.9.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.10.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -80,16 +80,19 @@ This capability has been tested against local Git fixtures and mocked command ex
 
 ## Explicitly opt in to live analysis
 
-Use a dedicated OS account or isolated machine with **no privileged repository credentials, signing assets, employer information, or production secrets**. Install a compatible Codex CLI there and sign in with an eligible ChatGPT account. Confirm unattended use is permitted by the account's plan and existing usage allowance. KikiOps checks the login mode, filters inherited environment variables and uses read-only sandbox/no approvals. It does not request API keys, purchase credits, or switch to another authentication mode. It cannot prove plan entitlement or enforce model-side token budgets. It does not execute live model calls by default.
+Use a dedicated OS account or isolated machine with **no privileged repository credentials, signing assets, employer information, or production secrets**. Install the compatible agent CLI selected for the role and sign in with an eligible existing subscription. Codex remains the backward-compatible default; Claude Code is an opt-in restricted adapter preview. See [agent adapters](docs/agent-adapters.md). Confirm unattended use is permitted by the account's plan and existing usage allowance. KikiOps checks the login mode, filters inherited environment variables and uses read-only sandbox/no approvals. It does not request API keys, purchase credits, or switch to another authentication mode. It cannot prove plan entitlement or enforce model-side token budgets. It does not execute live model calls by default.
 
 Check local capabilities without a model invocation:
 
 ```sh
 python3 -m kikiops doctor
 python3 -m kikiops doctor --check-login
+# Optional, only if Claude Code is selected:
+python3 -m kikiops doctor --check-claude-login
+python3 -m kikiops provider-plan
 ```
 
-After reviewing the threat model **and independently confirming that unattended CLI execution is covered by your existing allowance without extra charges**, set `live_analysis: true` and `allow_existing_chatgpt_usage: true`. Login mode is not proof of subscription entitlement, remaining balance or zero-cost execution. If that cannot be confirmed, keep live execution disabled. This is a local opt-in, not a guarantee of credential isolation.
+After reviewing the threat model **and independently confirming that unattended CLI execution is covered by your existing allowance without extra charges**, set `live_analysis: true` and explicitly approve every selected provider. Legacy Codex-only configurations use `allow_existing_chatgpt_usage: true`; Claude requires its own provider policy, including disabled paid extra usage and isolated-host acknowledgment. Login mode is not proof of subscription entitlement, remaining balance or zero-cost execution. If that cannot be confirmed, keep live execution disabled. This is a local opt-in, not a guarantee of credential isolation.
 
 ```sh
 python3 -m kikiops run --live
@@ -97,7 +100,7 @@ python3 -m kikiops run --live
 python3 -m kikiops run --live --watch --sync
 ```
 
-The controller dispatches sequentially, continuing after independent completion/failure/owner/CI waits. Watch mode sleeps while idle; optional GitHub intake polls at a configured interval. A global pause or configured cap stops the session. The rolling 24-hour dispatch cap is persisted in SQLite and does not reset on process restart or explicit resume. It counts reserved dispatches conservatively, not actual tokens. A quota/authentication/timeout failure pauses the controller without retry. There is no model call solely to ask whether work exists.
+The controller dispatches sequentially, continuing after independent completion/failure/owner/CI waits. Watch mode sleeps while idle; optional GitHub intake polls at a configured interval. A global pause or configured cap stops the session. The rolling 24-hour dispatch cap is persisted in SQLite and does not reset on process restart or explicit resume. It counts reserved dispatches conservatively across all configured providers, not actual tokens. A provider switch cannot reset this cap. A quota/authentication/timeout failure pauses the controller without orchestration retry or fallback to a different agent. Provider-internal behavior requires real-host validation. There is no model call solely to ask whether work exists.
 
 ```sh
 python3 -m kikiops pause      # stop new dispatch after the active unit
@@ -315,7 +318,7 @@ The public source manifest, secret-pattern checker and optional staged-file hook
 
 ## Generic skills only
 
-Original framework-independent skills ship in `kikiops/skills/`: independent PR risk review, correctness/regression audit, measured performance bottleneck audit, and behavior-preserving code maintenance. Stable role IDs remain reviewer, correctness, performance, and maintenance. Each playbook includes scope, investigation steps, evidence requirements, stop conditions, and public references. KikiOps does not search ChatGPT, employer repositories, home folders, or other skill installations for existing skills. Never add company-specific, proprietary, confidential or employer-derived skills, instructions, code, sample data or policies.
+Original framework-independent skills ship in `kikiops/skills/`: independent PR risk review, correctness/regression audit, measured performance bottleneck audit, and behavior-preserving code maintenance. Stable role IDs remain reviewer, correctness, performance, and maintenance. Maintenance also includes authorized dependency assessment; manifest/lockfile edits remain outside the scoped patch adapter. Each playbook includes scope, investigation steps, evidence requirements, stop conditions, and public references. KikiOps does not search ChatGPT, employer repositories, home folders, or other skill installations for existing skills. Never add company-specific, proprietary, confidential or employer-derived skills, instructions, code, sample data or policies.
 
 An operator may add original, generic Markdown instructions explicitly to the local configuration directory's `skills/` folder. Example:
 
@@ -348,7 +351,7 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse exact-PR reviewer handoffs, explicit remote named-check policy inspection, read-only exact-candidate/account review evidence, and an explicit owner-gated draft publisher (offline-tested only).
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, per-project/per-role agent adapters (Codex and offline-tested Claude preview), explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse exact-PR reviewer handoffs, explicit remote named-check policy inspection, read-only exact-candidate/account review evidence, and an explicit owner-gated draft publisher (offline-tested only).
 2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential and remote policy validation; independently verify actual workflow/job/path and owner authorization evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, an isolated merge broker with fresh exact-head/current-base/relevant-CI gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 

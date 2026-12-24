@@ -3,6 +3,7 @@ import time
 import json
 import subprocess
 from .runner import Pause, validate
+from .config import live_providers_authorized, provider_for
 from .proposal import ProposalOutcome
 from .store import controller_lock
 from .github import sync, IntakeError
@@ -41,7 +42,7 @@ def ingest(queue,config,blocked=None):
 def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False,
           local_runner=None,local_only=False):
     """Dispatch independent ready tasks; background mode uses the durable rolling allowance."""
-    if background and (not live or not watch or not config.background_enabled or not config.live_analysis or not config.allow_existing_chatgpt_usage):
+    if background and (not live or not watch or not config.background_enabled or not live_providers_authorized(config)):
         raise ValueError("Background dispatch requires explicit live and allowance opt-in")
     if local_only and (watch or intake or live or background or not config.local_validation_queue_enabled or local_runner is None):
         raise ValueError("Local-only drain requires explicit local queue opt-in and no model/intake/watch")
@@ -96,6 +97,7 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         if local_limit is None:raise ValueError("Local validation not enabled")
                         queue.finish_local_validation(task["id"],local_runner(task))
                         continue
+                    if live:queue.event("provider_selected",provider_for(config.projects[task["project"]],task["role"]),task["id"])
                     report=runner(task)
                     if isinstance(report,ProposalOutcome):
                         queue.finish_proposal(task["id"],validate(report.report),report.manifest)

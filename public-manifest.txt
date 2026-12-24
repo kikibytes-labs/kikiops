@@ -54,3 +54,6 @@ tests/test_dashboard_security.py
 docs/local-host-security.md
 kikiops/host_security.py
 tests/test_host_security.py
+kikiops/providers.py
+tests/test_providers.py
+docs/agent-adapters.md

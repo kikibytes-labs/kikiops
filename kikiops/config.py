@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROLES = ("reviewer", "correctness", "performance", "maintenance")
+PROVIDERS = ("codex", "claude")
 SKILL_FILES = {
     "reviewer": "independent-pr-risk-review.md",
     "correctness": "correctness-regression-audit.md",
@@ -28,6 +29,14 @@ class Project:
     issue_priority: str = "P2"
     fetch_missing_revisions: bool = False
     validation_plan: Path | None = None
+    role_providers: dict[str,str] = field(default_factory=dict)
+
+@dataclass(frozen=True)
+class ProviderPolicy:
+    allow_existing_subscription: bool = False
+    paid_overage_disabled: bool = False
+    isolated_host_acknowledged: bool = False
+    max_turns: int = 12
 
 @dataclass(frozen=True)
 class Config:
@@ -44,6 +53,42 @@ class Config:
     background_enabled: bool = False
     local_validation_queue_enabled: bool = False
     daily_max_local_jobs: int = 2
+    providers: dict[str,ProviderPolicy] = field(default_factory=dict)
+
+def provider_for(project,role):
+    if role not in project.roles:raise ValueError("Role not allowlisted")
+    name=project.role_providers.get(role,"codex")
+    if name not in PROVIDERS:raise ValueError("Unknown agent adapter")
+    return name
+
+def selected_providers(config):
+    return {provider_for(project,role) for project in config.projects.values() for role in project.roles}
+
+def provider_authorized(config,name):
+    if not config.live_analysis or name not in PROVIDERS:return False
+    policy=config.providers.get(name)
+    if policy is None:
+        # Existing Codex-only configs retain their exact previous opt-in.
+        return name=="codex" and config.allow_existing_chatgpt_usage
+    return (policy.allow_existing_subscription is True and policy.paid_overage_disabled is True
+            and policy.isolated_host_acknowledged is True)
+
+def live_providers_authorized(config):
+    names=selected_providers(config)
+    return bool(names) and all(provider_authorized(config,name) for name in names)
+
+def provider_policies(raw):
+    if not isinstance(raw,dict) or any(name not in PROVIDERS for name in raw):
+        raise ValueError("Provider policies must name known adapters")
+    result={}
+    permitted={"allow_existing_subscription","paid_overage_disabled","isolated_host_acknowledged","max_turns"}
+    for name,item in raw.items():
+        if not isinstance(item,dict) or set(item)-permitted or (name=="codex" and "max_turns" in item):
+            raise ValueError("Invalid provider policy; custom commands and credentials are not accepted")
+        flags=[item.get(k,False) for k in ("allow_existing_subscription","paid_overage_disabled","isolated_host_acknowledged")]
+        if any(type(flag) is not bool for flag in flags):raise ValueError("Provider approvals must be booleans")
+        result[name]=ProviderPolicy(*flags,integer(item.get("max_turns",12),1,30,"provider max_turns"))
+    return result
 
 def integer(value, lo, hi, name):
     if type(value) is not int or not lo <= value <= hi:
@@ -81,13 +126,14 @@ def load(path: Path) -> Config:
     if type(enabled) is not bool:
         raise ValueError("live_analysis must be a boolean")
     allow_usage = raw.get("allow_existing_chatgpt_usage", False)
+    providers=provider_policies(raw.get("providers",{}))
     live_proposals = raw.get("live_proposals", False)
     if type(allow_usage) is not bool or type(live_proposals) is not bool:
         raise ValueError("Live usage and proposal options must be booleans")
     if live_proposals and not enabled:
         raise ValueError("Live proposals also require live analysis")
     background_enabled = raw.get("background_enabled", False)
-    if type(background_enabled) is not bool or (background_enabled and not (enabled and allow_usage)):
+    if type(background_enabled) is not bool or (background_enabled and not enabled):
         raise ValueError("Background service requires explicit live analysis and existing allowance opt-in")
     local_queue = raw.get("local_validation_queue_enabled",False)
     if type(local_queue) is not bool:
@@ -130,7 +176,11 @@ def load(path: Path) -> Config:
                     or plan_name==path.name or "reviewer" not in roles):
                 raise ValueError("Validation plan must be a named private sibling JSON file for a reviewer project")
             plan_path=config_dir/plan_name
-        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path)
+        role_providers=item.get("role_providers",{})
+        if (not isinstance(role_providers,dict) or any(role not in roles or not isinstance(provider,str)
+                or provider not in PROVIDERS for role,provider in role_providers.items())):
+            raise ValueError("Role providers must map allowlisted roles to known adapters")
+        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers)
     for project in projects.values():
         if project.validation_plan is not None:
             plan=project.validation_plan
@@ -153,11 +203,14 @@ def load(path: Path) -> Config:
             if resolved_target.parent != local_dir or home in resolved_target.parents or any(p.path in resolved_target.parents for p in projects.values()):
                 raise ValueError("Skills must stay outside source and managed projects")
             extra[role]=read_private(target,32_000).decode("utf-8")
-    return Config(state, projects, integer(raw.get("max_jobs", 5), 1, 100, "max_jobs"),
+    cfg=Config(state, projects, integer(raw.get("max_jobs", 5), 1, 100, "max_jobs"),
                   integer(raw.get("timeout_seconds", 600), 10, 3600, "timeout_seconds"),
                   integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra, allow_usage,
                   integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals, background_enabled,
-                  local_queue,integer(raw.get("daily_max_local_jobs",2),1,20,"daily_max_local_jobs"))
+                  local_queue,integer(raw.get("daily_max_local_jobs",2),1,20,"daily_max_local_jobs"),providers)
+    if background_enabled and not live_providers_authorized(cfg):
+        raise ValueError("Background service requires explicit approval for every configured agent provider")
+    return cfg
 
 def skill(role: str, extra: dict[str,str] | None = None) -> str:
     if role not in ROLES:

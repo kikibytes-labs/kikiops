@@ -6,12 +6,13 @@ import plistlib
 import shutil
 import sys
 from .store import private_state
+from .config import live_providers_authorized, selected_providers
 
 LABEL = "com.kikiops.controller"
 
 
 def build_plan(config, config_path, *, source, python, tool_paths):
-    if not (config.background_enabled and config.live_analysis and config.allow_existing_chatgpt_usage):
+    if not (config.background_enabled and live_providers_authorized(config)):
         raise ValueError("Background service and existing allowance must be explicitly enabled")
     source = Path(source).resolve()
     config_path = Path(config_path).expanduser().absolute()
@@ -51,9 +52,9 @@ def build_plan(config, config_path, *, source, python, tool_paths):
 def save_plan(config, config_path):
     if sys.platform != "darwin":
         raise ValueError("Generate this service plan on the intended macOS host")
-    paths = [shutil.which(name) for name in ("git", "gh", "codex")]
+    paths = [shutil.which(name) for name in ("git", "gh", *sorted(selected_providers(config)))]
     if not all(paths):
-        raise ValueError("Git, GitHub CLI and Codex CLI must be available on this host")
+        raise ValueError("Git, GitHub CLI and all configured agent CLIs must be available on this host")
     plan = build_plan(config, config_path, source=Path(__file__).resolve().parent.parent,
                       python=sys.executable, tool_paths=paths)
     data = plistlib.dumps(plan, sort_keys=True)

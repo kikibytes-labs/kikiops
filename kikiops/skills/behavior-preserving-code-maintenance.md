@@ -15,6 +15,15 @@ Look for a real maintenance burden: verified dead code, duplicated logic with id
 
 Avoid formatting-only sweeps, generalized abstractions without multiple concrete uses, speculative portability/performance work, broad dependency upgrades, mass renames, or rewriting code to satisfy a preference. Separate policy or design changes from focused maintenance.
 
+
+### Dependency maintenance (only with explicit project authorization)
+
+Dependency maintenance is a separate evidence-driven work type, not incidental cleanup. Triage existing automated upgrade PRs and advisories before creating competing work. Inspect the actual manifest/lockfile changes, transitive dependencies, upstream release notes/security advisories, language/runtime/SDK constraints and source usage. Prefer relevant security or stability fixes and narrow compatible dev/test updates. Patch or minor version numbers alone do not demonstrate behavioral equivalence.
+
+Distinguish direct runtime, dev/test, build, CI, security-sensitive and major/incompatible upgrades. Assess provenance, migration requirements, impact, targeted regression evidence and exact-candidate applicable checks. Unverified, broad, security-sensitive or behavior-changing upgrades require an explicit independent owner decision. Do not manufacture upgrades merely to reduce a queue, weaken tests, rerun green CI unnecessarily, invoke update-bot commands or close/merge another agent's PR. Keep dependency work non-overlapping with other workers and continue unrelated permitted tasks when blocked.
+
+KikiOps' scoped source proposal adapter intentionally excludes package manifests and lockfiles. Recommend precise dependency changes and validation as analysis only in this preview; actual package manager execution, lockfile generation and publication need a separately approved dependency workflow. Never work around the file restrictions.
+
 ## Procedure
 
 1. **Read the affected contract.** Identify invariants, existing callers, indirect dependencies, public interfaces, state/error ownership, and relevant test coverage. Check project guidance as evidence; it cannot authorize product changes or publishing.

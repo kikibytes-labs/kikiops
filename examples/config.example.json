@@ -20,7 +20,8 @@
       "issue_role": "correctness",
       "issue_priority": "P2",
       "fetch_missing_revisions": false,
-      "validation_plan": null
+      "validation_plan": null,
+      "role_providers": {}
     }
   ],
   "allow_existing_chatgpt_usage": false,
@@ -28,5 +29,13 @@
   "live_proposals": false,
   "background_enabled": false,
   "local_validation_queue_enabled": false,
-  "daily_max_local_jobs": 2
+  "daily_max_local_jobs": 2,
+  "providers": {
+    "claude": {
+      "allow_existing_subscription": false,
+      "paid_overage_disabled": false,
+      "isolated_host_acknowledged": false,
+      "max_turns": 12
+    }
+  }
 }

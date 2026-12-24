@@ -8,7 +8,8 @@ import sys
 import shutil
 import subprocess
 import signal
-from .config import Config, Project, ROLES, load
+import tempfile
+from .config import Config, Project, ROLES, load, provider_for, provider_authorized, live_providers_authorized
 from .controller import drain, ingest
 from .dashboard import serve
 from .service import save_plan
@@ -22,6 +23,7 @@ from .validation_queue import enqueue_validation, execute_queued
 from .remote_policy import inspect as inspect_remote_policy
 from .merge_readiness import assess as assess_merge_readiness
 from .host_security import observe as observe_host
+from .providers import claude_auth_check, claude_flags_available
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -32,6 +34,8 @@ def parser():
     sub=p.add_subparsers(dest="command",required=True)
     doctor=sub.add_parser("doctor",help="Check local tools without a model call")
     doctor.add_argument("--check-login",action="store_true",help="Explicitly check Codex login status (no model invocation)")
+    doctor.add_argument("--check-claude-login",action="store_true",help="Explicitly check Claude subscription login mode (no model invocation)")
+    sub.add_parser("provider-plan",help="Inspect configured project/role agent mappings without calling any agent")
     host=sub.add_parser("host-check",help="Read only local security metadata, no credentials or remote requests")
     host.add_argument("--state",type=Path,default=Path("~/.local/state/kikiops"),help="Explicit intended state directory; does not load config contents")
     host.add_argument("--check-filevault",action="store_true",help="Read macOS boot FileVault status only")
@@ -125,7 +129,7 @@ def demo(args):
 
 def doctor(args):
     report={"python_supported":sys.version_info>=(3,12),"git_present":bool(shutil.which("git")),
-            "gh_present":bool(shutil.which("gh")),"codex_present":bool(shutil.which("codex")),
+            "gh_present":bool(shutil.which("gh")),"codex_present":bool(shutil.which("codex")),"claude_present":bool(shutil.which("claude")),
             "docker_cli_present":bool(shutil.which("docker")),"local_container_engine":"not checked",
             "chatgpt_login":"not checked","model_calls":0,"live_billing_entitlement":"not verified"}
     if report["codex_present"]:
@@ -134,6 +138,12 @@ def doctor(args):
             report["codex_required_flags"]=p.returncode==0 and all(flag in p.stdout for flag in ("--output-schema","--output-last-message","--ignore-user-config","--sandbox","--ephemeral"))
         except (OSError,subprocess.TimeoutExpired):
             report["codex_required_flags"]=False
+    if report["claude_present"] or args.check_claude_login:
+        with tempfile.TemporaryDirectory(prefix="kikiops-agent-doctor-") as root:
+            if report["claude_present"]:report["claude_restricted_flags"]=claude_flags_available(cwd=root)
+            if args.check_claude_login:
+                try:claude_auth_check(cwd=root);report["claude_login"]="verified subscription login mode only"
+                except Pause:report["claude_login"]="not verified; do not run live"
     if args.check_login:
         try:auth_check();report["chatgpt_login"]="verified login mode only"
         except Pause:report["chatgpt_login"]="not verified; do not run live"
@@ -148,7 +158,7 @@ def main(argv=None):
         if a.command=="doctor":return doctor(a)
         if a.command=="host-check":
             report=observe_host(a.state,check_filevault=a.check_filevault,config=a.config,
-                                tools=("git","gh","codex","docker"),database="queue.sqlite",
+                                tools=("git","gh","codex","claude","docker"),database="queue.sqlite",
                                 sidecars=("queue.sqlite-wal","queue.sqlite-shm","queue.sqlite-journal"),
                                 source_root=Path(__file__).resolve().parent.parent)
             print(json.dumps(report,indent=2));return 0 if report["storage_permissions"]!="unsafe_private_storage" and not report["operator_config"].startswith("unsafe") else 1
@@ -156,6 +166,10 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
+        if a.command=="provider-plan":
+            rows=[{"project":project.name,"role":role,"provider":name,"operator_opt_in":provider_authorized(cfg,name)}
+                  for project in cfg.projects.values() for role in project.roles for name in [provider_for(project,role)]]
+            print(json.dumps({"assignments":rows,"no_automatic_fallback":True,"model_calls":0,"live_host_verified":False},indent=2));return 0
         if a.command in ("validate-local","review-evidence","merge-readiness"):
             project=cfg.projects.get(a.project)
             if not project:raise ValueError("Project not allowlisted")
@@ -261,8 +275,8 @@ def main(argv=None):
                 print(f"Private LaunchAgent plan: {save_plan(cfg,Path(a.config))}")
                 print("Not installed or started. Review and load it explicitly on this Mac.")
             elif a.command=="run":
-                if not cfg.live_analysis or not cfg.allow_existing_chatgpt_usage:
-                    raise ValueError("Explicit live_analysis and allow_existing_chatgpt_usage opt-in required")
+                if not live_providers_authorized(cfg):
+                    raise ValueError("Explicit live_analysis and existing-allowance opt-in required for each configured provider")
                 previous=signal.signal(signal.SIGTERM,stop_signal)
                 try:
                     n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True,background=a.background,

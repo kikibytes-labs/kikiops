@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "repository": "example/example",
+  "repository_id": 100,
+  "base": "main",
+  "author_ids": [101],
+  "reviewer_ids": [102]
+}

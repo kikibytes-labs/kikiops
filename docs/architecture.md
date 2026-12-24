@@ -92,3 +92,5 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | Draft publisher scope, stale/private destination and replay checks | Simulated transport tests |
 | Real GitHub permissions and exact CI / merge candidate validation | Not verified; no live writes |
 | Signed releases, deployment, product behavior changes | Not supported |
+
+The explicit merge-readiness command combines cached full-plan evidence for the observed synthetic merge candidate, remote named-check policy evidence, and GitHub review history using privately configured stable repository and disjoint account IDs. It is not part of the worker loop and does not execute or publish anything. The advisory result requires independent manual review of all remaining gates; a distinct credential-isolated merge broker is not implemented.

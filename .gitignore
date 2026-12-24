@@ -58,3 +58,6 @@ revision-*/
 validation/
 validation-*/
 validation.local.json
+
+# Private merge-readiness policy
+merge-policy.json

@@ -46,3 +46,6 @@ kikiops/validation_queue.py
 tests/test_validation_queue.py
 kikiops/remote_policy.py
 tests/test_remote_policy.py
+kikiops/merge_readiness.py
+tests/test_merge_readiness.py
+examples/merge-policy.example.json

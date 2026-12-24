@@ -20,3 +20,5 @@ The controller and workers intentionally have no publish, push, merge, CI trigge
 - This is a preview; do not run against release-critical private code until the live integration, operating environment and security boundaries are independently validated.
 
 Report security concerns privately to the project maintainer; do not post secrets or private source in a public issue.
+
+- The explicit merge-readiness diagnostic checks allowlisted numeric GitHub account IDs, exact-head reviews, and existing exact synthetic-merge validation evidence. It cannot prove separate control of accounts, substantive review, owner authorization, or a current atomic merge decision. Keep real policy files and reports private; the output digest is not an approval credential. No merge API or automatic approval is implemented.

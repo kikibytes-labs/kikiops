@@ -20,6 +20,7 @@ from .local_validation import private_plan_file, run_local
 from .review_evidence import assess
 from .validation_queue import enqueue_validation, execute_queued
 from .remote_policy import inspect as inspect_remote_policy
+from .merge_readiness import assess as assess_merge_readiness
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -83,6 +84,10 @@ def parser():
     policy.add_argument("project")
     policy.add_argument("pr",type=int)
     policy.add_argument("--candidate",choices=["merge","head"],default="merge",help="Default requires reported test merge commit and exact parents; head is diagnosis only")
+    gate=sub.add_parser("merge-readiness",help="Read exact local and remote merge evidence plus GitHub account review provenance; never merge")
+    gate.add_argument("project");gate.add_argument("pr",type=int)
+    gate.add_argument("--plan",type=Path,required=True)
+    gate.add_argument("--policy",type=Path,required=True)
     sub.add_parser("status")
     sub.add_parser("pause")
     sub.add_parser("resume")
@@ -139,7 +144,7 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
-        if a.command in ("validate-local","review-evidence"):
+        if a.command in ("validate-local","review-evidence","merge-readiness"):
             project=cfg.projects.get(a.project)
             if not project:raise ValueError("Project not allowlisted")
             path=a.plan.expanduser().resolve()
@@ -148,6 +153,14 @@ def main(argv=None):
             plan=private_plan_file(a.plan,project,cfg.state)
             previous=signal.signal(signal.SIGTERM,stop_signal)
             try:
+                if a.command=="merge-readiness":
+                    policy_path=a.policy.expanduser().resolve()
+                    if any(policy_path==p.path or p.path in policy_path.parents for p in cfg.projects.values()):
+                        raise ValueError("Private policy cannot live in a managed repository")
+                    policy=private_plan_file(a.policy,project,cfg.state)
+                    report=assess_merge_readiness(project,cfg.state,plan,policy,a.pr)
+                    print(json.dumps(report,indent=2))
+                    return 0 if report["status"]=="manual_review_required" else 1
                 if a.command=="review-evidence":
                     report=assess(project,cfg.state,plan,a.pr)
                     print(json.dumps(report,indent=2))

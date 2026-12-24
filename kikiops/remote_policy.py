@@ -21,7 +21,7 @@ NON_CHECK_RULES={"creation","update","deletion","required_linear_history","requi
 def api_get(project, suffix, jq):
     if not project.repository or not REPO.fullmatch(project.repository):
         raise ValueError("Explicit allowlisted GitHub repository required")
-    return gh_json(["api","--hostname","github.com","--method","GET",f"repos/{project.repository}/{suffix}","--jq",jq])
+    return gh_json(["api","--hostname","github.com","--method","GET",f"repos/{project.repository}" + ("/"+suffix if suffix else ""),"--jq",jq])
 
 
 def optional(reader,project,suffix,jq):

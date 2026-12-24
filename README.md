@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.6.1 queued local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.7.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -246,6 +246,26 @@ For observed requirements, the adapter reads exact-SHA check runs and commit sta
 
 The output distinguishes `observed_named_checks_passed`, `non_passing_or_unverified`, `no_requirements_observed` and uncertainty. Exit zero reflects only observed named-check evidence on the inspected exact test-merge parents, not general permission to merge. The adapter does not establish full workflow/job/path applicability, review approvals, author identity, actual final merge method, rollout compatibility, owner decisions or release evidence. It does not inspect secrets or modify repository permissions/settings. **It always reports merge authorization false.** Head diagnostics and unavailable/incomplete evidence return nonzero.
 
+### Independent merge-readiness evidence (read-only)
+
+For an explicit independent review, copy `examples/merge-policy.example.json` to a **private, mode 0600** file outside all managed checkouts, KikiOps source and runtime state. Replace the synthetic repository and account IDs with actual GitHub numeric IDs verified by the operator. The author and trusted reviewer allowlists must be disjoint; a role name, display name, branch name or model report is not account provenance.
+
+```sh
+cp examples/merge-policy.example.json ~/.config/kikiops/merge-policy.local.json
+chmod 600 ~/.config/kikiops/merge-policy.local.json
+# Edit the private policy and use the same approved local validation plan.
+python3 -m kikiops merge-readiness example 12 \
+  --plan ~/.config/kikiops/validation.local.json \
+  --policy ~/.config/kikiops/merge-policy.local.json
+```
+
+This command only reads metadata and existing receipts; it does not execute tests, fetch source, invoke a model, approve a PR, or trigger GitHub Actions. First validate the exact locally available **synthetic test merge commit** against the observed base with the full approved local plan. A head-only or targeted pass is insufficient.
+
+The gate checks exact repository identity, same-repository PR provenance, merge-commit method availability, current full-plan candidate evidence, the latest substantive GitHub review decisions and a current exact-head approval from an allowlisted non-author account. It rejects unresolved changes requests, incomplete review history (including a full 100-entry page), unknown/nonpassing check evidence, stale or inconsistent revisions, and expired receipts. It rechecks identities and PR state after remote policy inspection. See [GitHub's review API](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request) for chronological review history.
+
+Exit zero means `manual_review_required`: machine evidence is present, **not** permission to merge. The report digest correlates that observed evidence, not a signature or reusable approval token. GitHub account IDs do not establish separate credential control or substantive independent source review. Verify those manually along with owner authority, risk, behavior equivalence, all applicable jobs and remaining repository rules, skipped/neutral applicability, and fresh exact base/head/candidate immediately before any independently authorized merge. Squash/rebase, fork authoring, pagination beyond the first review page, and automated merge execution are deliberately unsupported in this preview. Do not share the private report or real account IDs in a public repository.
+
+
 Public API reference: [effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch), [classic required status checks](https://docs.github.com/en/rest/branches/branch-protection#get-status-checks-protection), [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), [combined commit status](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference). The adapter is tested with mocked read responses only; actual private-repository permissions and policy coverage must be independently validated.
 
 ## Scoped patch proposals (opt-in)
@@ -310,7 +330,7 @@ The file is intentionally not shipped, auto-synced, or stored in a public repo. 
 | Private runtime config | `~/.config/kikiops/config.json` |
 | Queue and audit history | `~/.local/state/kikiops/queue.sqlite` (private directory) |
 | Optional service plan and logs | Private state directory; never committed |
-| Local validation plans | Private owner configuration directory; never committed |
+| Local validation and merge policy plans | Private owner configuration directory; never committed |
 | Local validation receipts, cleanup marker and outputs | Private state `validation/` directory; never committed |
 | Demo queue | `~/.local/state/kikiops-demo/` |
 | Model snapshots and optional revision storage | Private disposable Git objects and archives; cleaned on normal exit |
@@ -320,8 +340,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse exact-PR reviewer handoffs, explicit remote named-check policy inspection, and an explicit owner-gated draft publisher (offline-tested only).
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse exact-PR reviewer handoffs, explicit remote named-check policy inspection, read-only exact-candidate/account review evidence, and an explicit owner-gated draft publisher (offline-tested only).
 2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential and remote policy validation; independently verify actual workflow/job/path and owner authorization evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
-3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
+3. **Later:** independently verified credential separation, an isolated merge broker with fresh exact-head/current-base/relevant-CI gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

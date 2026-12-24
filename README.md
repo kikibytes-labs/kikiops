@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.5.0 local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.5.1 local validation preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -189,6 +189,21 @@ This checks local engine/image identity and receipts, but never pulls an image o
 
 All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. Any subsequent execution is refused regardless of candidate or retry flag. Inspect the named container on the approved local engine, stop/remove **only that container** if it remains, verify no work is running, and manually remove the private marker before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
 
+### Independent PR evidence handoff
+
+When a project has explicitly allowlisted GitHub read access, the independent reviewer can inspect existing full local evidence against a fresh PR without executing another check:
+
+```sh
+python3 -m kikiops review-evidence example 12 \
+  --plan ~/.config/kikiops/validation.local.json
+```
+
+The command only reads the named PR and target ref, looks up already recorded exact head/base/full-plan receipts using the current approved local environment, then rereads the PR and target ref. No test container is started, no remote source is fetched, no model is invoked, and no PR/comment/status/workflow is changed. Changed PR/head/base/status evidence invalidates the handoff. A missing engine, unavailable local objects or missing receipts are reported as unavailable/incomplete, not successful.
+
+It reports the observed PR state, draft/mergeability/review metadata, check-rollup counts (including pending, failed, cancelled, skipped, neutral and unknown), local evidence currency, and whether the tested head contains the observed current base. It does not certify the actual required checks, an exact GitHub test merge commit, author provenance, behavioral equivalence, release readiness or reviewer/owner authorization. Even a local full pass and a clean reported merge state never authorize a merge. Exit zero means current full local evidence exists for a head containing the observed base, **not** that the PR is mergeable or approved. The command is a read-only handoff for an independent reviewer; no remote approval or merge is implemented.
+
+See [GitHub's required status check guidance](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) for why reported rollups and previous passes must not be treated as verification of the actual required checks.
+
 ## Scoped patch proposals (opt-in)
 
 With existing-allowance authorization and an isolated host, enable `live_proposals: true` as well. The controller reads an exact committed local base and prompts the read-only model for structured, full-file replacements. A trusted local validator checks allowlisted existing text paths, matching original digests, patch size and clean application in a disposable directory.
@@ -261,8 +276,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned local validation/evidence reuse, and an explicit owner-gated draft publisher (offline-tested only).
-2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential validation and independent local evidence handoffs; collect actual required remote check evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned local validation/evidence reuse and exact-PR evidence handoffs, and an explicit owner-gated draft publisher (offline-tested only).
+2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential validation and independently verified remote-required-check policy; collect actual required remote check evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

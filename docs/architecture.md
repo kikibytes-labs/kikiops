@@ -50,7 +50,7 @@ A candidate is identified by an exact already-present commit SHA and optional ex
 
 One local validation session per state directory, one fresh isolated container per check. Read-only source mount, bounded in-container tmpfs for writes, no network, no host/root privileges or credential mounts, no pulls, process/time limits. This requires a trusted local engine and operator-verified isolated host; container security is not independently certified. A private active-run marker must be reconciled before any further execution if cleanup cannot be confirmed.
 
-Receipts are private local observations keyed by project, candidate/base, plan, validator version, engine/image identity and environment epoch. Pass reuse is limited to unexpired exact evidence; failed/blocked/interrupted work requires explicit retry. Targeted successes do not certify full coverage. Evidence-only lookup validates current plan/identity, does not execute. No merge authorization, remote status assertion or GitHub Actions trigger is produced. Full local passing evidence is an input to an independent review, not a substitute for repository-required remote checks or final-device/store gates.
+Receipts are private local observations keyed by project, candidate/base, plan, validator version, engine/image identity and environment epoch. Pass reuse is limited to unexpired exact evidence; failed/blocked/interrupted work requires explicit retry. Targeted successes do not certify full coverage. Evidence-only lookup validates current plan/identity, does not execute. No merge authorization, remote status assertion or GitHub Actions trigger is produced. Full local passing evidence is an input to an independent review, not a substitute for repository-required remote checks or final-device/store gates. The read-only PR evidence handoff observes the exact PR and actual remote target before and after evidence-only lookup, rejecting any intervening head/base/reported status change. It distinguishes unavailable/incomplete local results and ambiguous remote rollups, never claims required remote checks verified, and has no merge mutation capability.
 
 ## Scoped proposal path
 
@@ -73,6 +73,7 @@ The current worker produces only a constrained in-memory patch proposal. A separ
 | GitHub PR and opt-in issue transition/closure handling | Mocked responses |
 | Background continuation, intake failure isolation, quota stops and rolling cap | Deterministic tests |
 | Exact revision preparation and stale evidence rejection | Local Git fixtures and mocked remote command; no actual remote fetch |
+| PR local evidence handoff, freshness and rollup classification | Mocked reads and cached-evidence fixtures; no remote mutations |
 | Exact local validation snapshots, targeted fallback, cache and cleanup gate | Git fixtures, simulated execution and local subprocess fixtures; no actual container engine |
 | macOS service plan and non-restart settings | Offline plan tests; no real launch |
 | Generic skill path and owner-review gate | Deterministic test |

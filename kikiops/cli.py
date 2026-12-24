@@ -17,6 +17,7 @@ from .proposal import check_scope, read_scoped, load_verified
 from .store import Queue, controller_lock
 from .publisher import prepare_bundle, save_bundle, publish_from_files
 from .local_validation import private_plan_file, run_local
+from .review_evidence import assess
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -62,6 +63,10 @@ def parser():
     mode.add_argument("--evidence-only",action="store_true",help="Inspect current exact cached evidence; never run checks")
     local.add_argument("--targeted",action="store_true",help="Request conservative change-aware selection; default is full plan")
     local.add_argument("--retry-failed",action="store_true",help="Explicitly retry previous failed/blocked/interrupted receipts after inspecting cleanup")
+    handoff=sub.add_parser("review-evidence",help="Read fresh PR metadata and existing exact local evidence; never execute tests or merge")
+    handoff.add_argument("project")
+    handoff.add_argument("pr",type=int)
+    handoff.add_argument("--plan",type=Path,required=True)
     sub.add_parser("status")
     sub.add_parser("pause")
     sub.add_parser("resume")
@@ -118,7 +123,7 @@ def main(argv=None):
             receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
-        if a.command=="validate-local":
+        if a.command in ("validate-local","review-evidence"):
             project=cfg.projects.get(a.project)
             if not project:raise ValueError("Project not allowlisted")
             path=a.plan.expanduser().resolve()
@@ -127,6 +132,10 @@ def main(argv=None):
             plan=private_plan_file(a.plan,project,cfg.state)
             previous=signal.signal(signal.SIGTERM,stop_signal)
             try:
+                if a.command=="review-evidence":
+                    report=assess(project,cfg.state,plan,a.pr)
+                    print(json.dumps(report,indent=2))
+                    return 0 if report["local_evidence_current"] and report["head_includes_current_base"] else 1
                 report=run_local(project,cfg.state,plan,a.candidate,a.base,targeted=a.targeted,
                                  execute=a.execute,retry_failed=a.retry_failed,evidence_only=a.evidence_only)
             except subprocess.TimeoutExpired:

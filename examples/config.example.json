@@ -15,10 +15,14 @@
         "correctness",
         "maintenance",
         "performance"
-      ]
+      ],
+      "issue_label": null,
+      "issue_role": "correctness",
+      "issue_priority": "P2"
     }
   ],
   "allow_existing_chatgpt_usage": false,
   "daily_max_jobs": 5,
-  "live_proposals": false
+  "live_proposals": false,
+  "background_enabled": false
 }

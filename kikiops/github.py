@@ -4,17 +4,27 @@ import hashlib
 import json
 import re
 import subprocess
+import os
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 FIELDS = "number,title,url,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,author,mergeable,reviewDecision,statusCheckRollup"
 
+class IntakeError(RuntimeError):
+    def __init__(self,message,*,quota=False):
+        super().__init__(message)
+        self.quota=quota
+
 def gh_json(args):
     try:
-        p = subprocess.run(["gh",*args],capture_output=True,text=True,timeout=60,check=False)
+        env={k:os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL") if k in os.environ}
+        p = subprocess.run(["gh",*args],capture_output=True,text=True,timeout=60,check=False,env=env)
     except (OSError, subprocess.TimeoutExpired):
-        raise RuntimeError("GitHub CLI missing or request timed out") from None
+        raise IntakeError("GitHub CLI missing or request timed out") from None
     if p.returncode:
-        raise RuntimeError("GitHub read failed; check CLI login and repository access")
+        message=(p.stderr+" "+p.stdout).lower()
+        if any(term in message for term in ("rate limit","http 429","secondary rate","quota")):
+            raise IntakeError("GitHub read quota/rate limit; stop without retry",quota=True)
+        raise IntakeError("GitHub read failed; check CLI login and repository access")
     return json.loads(p.stdout)
 
 def normalize(pr):
@@ -33,7 +43,7 @@ def key_for(pr):
 def sync(queue, project):
     if not project.repository or "reviewer" not in project.roles:
         return 0
-    records = gh_json(["pr","list","--repo",project.repository,"--base",project.base,
+    records = gh_json(["pr","list","--repo","github.com/"+project.repository,"--base",project.base,
                        "--state","open","--limit","100","--json",FIELDS])
     if not isinstance(records,list) or len(records) >= 100:
         raise RuntimeError("PR intake may be incomplete; no changes applied")
@@ -59,5 +69,5 @@ def sync(queue, project):
     return count
 
 def fresh(project, evidence):
-    raw = gh_json(["pr","view",str(evidence["number"]),"--repo",project.repository,"--json",FIELDS+",state"])
+    raw = gh_json(["pr","view",str(evidence["number"]),"--repo","github.com/"+project.repository,"--json",FIELDS+",state"])
     return raw.get("state") == "OPEN" and key_for(normalize(raw)) == key_for(evidence)

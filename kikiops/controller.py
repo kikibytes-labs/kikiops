@@ -1,68 +1,113 @@
 from __future__ import annotations
-import json
 import time
 import subprocess
 from .runner import Pause, validate
 from .proposal import ProposalOutcome
 from .store import controller_lock
-from .github import sync
+from .github import sync, IntakeError
+from .issues import sync_issues
 
-def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False):
-    """Dispatch every eligible task until explicit budget, pause, or queue empty."""
-    processed=0
-    next_sync=0.0
+def intake_sources(config):
+    for project in config.projects.values():
+        if project.repository and "reviewer" in project.roles:
+            yield project,"pr",sync
+        if project.repository and project.issue_label:
+            yield project,"issue",sync_issues
+
+def ingest(queue,config,blocked=None):
+    """Isolate unavailable sources; never retry an error within this controller slot."""
+    if blocked is None:blocked=set()
+    count=0
+    for project,kind,reader in intake_sources(config):
+        token=(project.name,kind)
+        if token in blocked:
+            continue
+        control_key=f"intake:{project.name}:{kind}"
+        try:
+            count+=reader(queue,project)
+            if queue.control(control_key)=="blocked":
+                queue.event("intake_recovered",f"{project.name} {kind} intake available")
+            queue.control(control_key,"ok")
+        except (RuntimeError,ValueError,OSError,subprocess.SubprocessError) as error:
+            if isinstance(error,IntakeError) and error.quota:
+                raise Pause("GitHub read quota/rate limit; no automatic retry") from None
+            blocked.add(token)
+            if queue.control(control_key)!="blocked":
+                queue.event("intake_blocked",f"{project.name} {kind} intake blocked; inspect configuration/evidence.")
+            queue.control(control_key,"blocked")
+    return count,blocked
+
+def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False):
+    """Dispatch independent ready tasks; background mode uses the durable rolling allowance."""
+    if background and (not live or not watch or not config.background_enabled or not config.live_analysis or not config.allow_existing_chatgpt_usage):
+        raise ValueError("Background dispatch requires explicit live and allowance opt-in")
+    processed=0;next_sync=0.0;blocked=set()
     with controller_lock(queue.state):
         queue.recover()
-        while processed<config.max_jobs:
-            if queue.control("paused")=="1":
-                return processed,"paused"
-            if intake and time.monotonic() >= next_sync:
-                try:
-                    for project in config.projects.values():
-                        sync(queue,project)
-                    next_sync=time.monotonic()+config.poll_seconds
-                except (RuntimeError,ValueError,OSError,subprocess.SubprocessError):
-                    queue.control("pause_reason","GitHub read failed or evidence incomplete; resume after inspection")
-                    queue.control("paused","1")
-                    queue.event("paused","Intake failed; no automatic retry")
-                    return processed,"intake blocked"
-            task=queue.claim(config.daily_max_jobs if live else None)
-            if task is None:
+        queue.heartbeat("starting")
+        try:
+            while background or processed<config.max_jobs:
                 if queue.control("paused")=="1":
                     return processed,"paused"
-                if watch:
-                    sleep(config.poll_seconds)
-                    continue
-                return processed,"queue exhausted"
-            processed+=1
-            try:
-                if task["project"] not in config.projects or task["role"] not in config.projects[task["project"]].roles:
-                    raise ValueError("Task no longer allowlisted")
-                report=runner(task)
-                if isinstance(report,ProposalOutcome):
-                    queue.finish_proposal(task["id"],validate(report.report),report.manifest)
-                else:
-                    if report.get("status")!="superseded":
-                        report=validate(report)
-                    queue.finish(task["id"],report["status"],report)
-            except Pause as e:
-                queue.finish(task["id"],"interrupted",{"summary":str(e)})
-                queue.control("pause_reason",str(e))
-                queue.control("paused","1")
-                return processed,"paused"
-            except subprocess.TimeoutExpired:
-                queue.finish(task["id"],"interrupted",{"summary":"Execution timed out; explicit retry required."})
-                queue.control("pause_reason","Execution timed out")
-                queue.control("paused","1")
-                return processed,"paused"
-            except (KeyboardInterrupt,SystemExit):
-                queue.finish(task["id"],"interrupted",{"summary":"Controller stopped by operator"})
-                raise
-            except Exception as e:
-                # Avoid leaking raw stderr, paths, tokens or model content into logs.
-                queue.finish(task["id"],"failed",{"summary":f"Task failed validation/execution ({type(e).__name__}); inspect local configuration and evidence."})
-                # Move on to unrelated ready tasks.
-        queue.control("pause_reason","Configured session job cap reached")
-        queue.control("paused","1")
-        queue.event("paused","Session job cap reached")
-        return processed,"job cap reached"
+                if background and queue.usage_count() >= config.daily_max_jobs:
+                    queue.control("pause_reason","Rolling 24-hour dispatch cap reached")
+                    queue.control("paused","1")
+                    queue.event("paused","Rolling 24-hour dispatch cap reached")
+                    return processed,"paused"
+                if intake and time.monotonic() >= next_sync:
+                    queue.heartbeat("intake")
+                    try:
+                        _,blocked=ingest(queue,config,blocked)
+                    except Pause as error:
+                        queue.control("pause_reason",str(error));queue.control("paused","1")
+                        queue.event("paused",str(error))
+                        return processed,"intake quota blocked"
+                    next_sync=time.monotonic()+config.poll_seconds
+                task=queue.claim(config.daily_max_jobs if live else None)
+                if task is None:
+                    if queue.control("paused")=="1":
+                        return processed,"paused"
+                    sources={(p.name,kind) for p,kind,_ in intake_sources(config)} if intake else set()
+                    if sources and sources<=blocked:
+                        return processed,"all intake sources blocked"
+                    if watch:
+                        queue.heartbeat("idle")
+                        sleep(config.poll_seconds)
+                        continue
+                    return processed,"queue exhausted"
+                processed+=1
+                queue.heartbeat("dispatching")
+                try:
+                    if task["project"] not in config.projects or task["role"] not in config.projects[task["project"]].roles:
+                        raise ValueError("Task no longer allowlisted")
+                    report=runner(task)
+                    if isinstance(report,ProposalOutcome):
+                        queue.finish_proposal(task["id"],validate(report.report),report.manifest)
+                    else:
+                        if report.get("status")!="superseded":
+                            report=validate(report)
+                        queue.finish(task["id"],report["status"],report)
+                except (Pause,IntakeError) as error:
+                    if isinstance(error,IntakeError) and not error.quota:
+                        queue.finish(task["id"],"failed",{"summary":"Remote evidence unavailable; inspect privately."})
+                        continue
+                    reason=str(error)
+                    queue.finish(task["id"],"interrupted",{"summary":reason})
+                    queue.control("pause_reason",reason);queue.control("paused","1")
+                    return processed,"paused"
+                except subprocess.TimeoutExpired:
+                    queue.finish(task["id"],"interrupted",{"summary":"Execution timed out; explicit retry required."})
+                    queue.control("pause_reason","Execution timed out");queue.control("paused","1")
+                    return processed,"paused"
+                except (KeyboardInterrupt,SystemExit):
+                    queue.finish(task["id"],"interrupted",{"summary":"Controller stopped by operator"})
+                    raise
+                except Exception as error:
+                    # Never log raw command output, private issue text or model text from exceptions.
+                    queue.finish(task["id"],"failed",{"summary":f"Task failed validation/execution ({type(error).__name__}); inspect local configuration and evidence."})
+            queue.control("pause_reason","Configured session job cap reached")
+            queue.control("paused","1")
+            queue.event("paused","Session job cap reached")
+            return processed,"job cap reached"
+        finally:
+            queue.heartbeat("stopped")

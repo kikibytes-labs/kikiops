@@ -7,14 +7,18 @@ from pathlib import Path
 import sys
 import shutil
 import subprocess
+import signal
 from .config import Config, Project, ROLES, load
-from .controller import drain
+from .controller import drain, ingest
 from .dashboard import serve
-from .github import sync
+from .service import save_plan
 from .runner import demo_runner, run_analysis, git, current_base, auth_check, Pause
 from .proposal import check_scope, read_scoped, load_verified
 from .store import Queue, controller_lock
 from .publisher import prepare_bundle, save_bundle, publish_from_files
+
+def stop_signal(signum, frame):
+    raise KeyboardInterrupt
 
 def parser():
     p=argparse.ArgumentParser(prog="kikiops")
@@ -41,10 +45,12 @@ def parser():
     pub.add_argument("bundle",type=Path);pub.add_argument("--publisher-config",type=Path,required=True)
     pub.add_argument("--approve-digest",required=True)
     pub.add_argument("--acknowledge-ci-cost",action="store_true",required=True)
-    sub.add_parser("sync",help="Ingest current GitHub PR evidence without mutations")
+    sub.add_parser("sync",help="Ingest current GitHub PR and opted-in issue evidence without mutations")
+    sub.add_parser("service-plan",help="Generate (do not install or start) a macOS LaunchAgent")
     run=sub.add_parser("run",help="Run queued live analysis only when explicitly enabled")
     run.add_argument("--live",action="store_true",required=True);run.add_argument("--watch",action="store_true")
     run.add_argument("--sync",action="store_true",help="Read GitHub periodically while running")
+    run.add_argument("--background",action="store_true",help="Use approved background mode; rolling 24-hour cap instead of one-shot cap")
     sub.add_parser("status")
     sub.add_parser("pause")
     sub.add_parser("resume")
@@ -104,7 +110,7 @@ def main(argv=None):
         try:
             if a.command=="status":
                 s=q.snapshot()
-                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],
+                print(json.dumps({"paused":s["paused"],"pause_reason":s["pause_reason"],"counts":s["counts"],"dispatches_last_24h":s["dispatches_last_24h"],"controller_state":s["controller_state"],"controller_observed_at":s["controller_observed_at"],
                                   "tasks":[{k:t[k] for k in ("id","project","role","title","severity","status")} for t in s["tasks"]]},indent=2))
             elif a.command=="add":
                 project=cfg.projects.get(a.project)
@@ -144,11 +150,23 @@ def main(argv=None):
                                   "published":False},indent=2))
             elif a.command=="sync":
                 with controller_lock(cfg.state):
-                    print(f"New review tasks: {sum(sync(q,p) for p in cfg.projects.values())}")
+                    try:
+                        count,blocked=ingest(q,cfg)
+                        print(json.dumps({"new_tasks":count,"blocked_sources":len(blocked)}))
+                    except Pause as error:
+                        q.control("pause_reason",str(error));q.control("paused","1")
+                        print("GitHub intake quota blocked; inspect privately.");return 1
+            elif a.command=="service-plan":
+                print(f"Private LaunchAgent plan: {save_plan(cfg,Path(a.config))}")
+                print("Not installed or started. Review and load it explicitly on this Mac.")
             elif a.command=="run":
                 if not cfg.live_analysis or not cfg.allow_existing_chatgpt_usage:
                     raise ValueError("Explicit live_analysis and allow_existing_chatgpt_usage opt-in required")
-                n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True)
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True,background=a.background)
+                finally:
+                    signal.signal(signal.SIGTERM,previous)
                 print(f"Dispatched {n} task(s); {why}")
             elif a.command=="pause":
                 q.control("pause_reason","Operator requested pause after active task");q.control("paused","1")

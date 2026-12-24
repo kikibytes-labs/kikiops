@@ -21,6 +21,9 @@ class Project:
     repository: str | None
     base: str
     roles: tuple[str, ...]
+    issue_label: str | None = None
+    issue_role: str = "correctness"
+    issue_priority: str = "P2"
 
 @dataclass(frozen=True)
 class Config:
@@ -34,6 +37,7 @@ class Config:
     allow_existing_chatgpt_usage: bool = False
     daily_max_jobs: int = 5
     live_proposals: bool = False
+    background_enabled: bool = False
 
 def integer(value, lo, hi, name):
     if type(value) is not int or not lo <= value <= hi:
@@ -57,6 +61,9 @@ def load(path: Path) -> Config:
         raise ValueError("Live usage and proposal options must be booleans")
     if live_proposals and not enabled:
         raise ValueError("Live proposals also require live analysis")
+    background_enabled = raw.get("background_enabled", False)
+    if type(background_enabled) is not bool or (background_enabled and not (enabled and allow_usage)):
+        raise ValueError("Background service requires explicit live analysis and existing allowance opt-in")
     projects = {}
     for item in raw.get("projects", []):
         name = item["name"]
@@ -74,7 +81,15 @@ def load(path: Path) -> Config:
             raise ValueError("Invalid role")
         if root == state or state in root.parents or root in state.parents:
             raise ValueError("Project and controller state must not overlap")
-        projects[name] = Project(name, root, repo, base, roles)
+        issue_label = item.get("issue_label")
+        issue_role = item.get("issue_role", "correctness")
+        issue_priority = item.get("issue_priority", "P2")
+        if issue_label is not None:
+            if not repo or not isinstance(issue_label,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./:-]{0,63}",issue_label):
+                raise ValueError("Issue intake requires an explicit label and GitHub repository")
+            if issue_role not in roles or issue_role=="reviewer" or issue_priority not in ("P0","P1","P2","P3"):
+                raise ValueError("Invalid issue intake role/priority")
+        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority)
     extra = {}
     custom = raw.get("include_generic_skills", {})
     if custom:
@@ -93,7 +108,7 @@ def load(path: Path) -> Config:
     return Config(state, projects, integer(raw.get("max_jobs", 5), 1, 100, "max_jobs"),
                   integer(raw.get("timeout_seconds", 600), 10, 3600, "timeout_seconds"),
                   integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra, allow_usage,
-                  integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals)
+                  integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals, background_enabled)
 
 def skill(role: str, extra: dict[str,str] | None = None) -> str:
     if role not in ROLES:

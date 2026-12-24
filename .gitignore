@@ -49,3 +49,6 @@ reports/
 local-skills/
 *.local.md
 private-denylist.txt
+
+# Generated local service plans
+com.kikiops.controller.plist

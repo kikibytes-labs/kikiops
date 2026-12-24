@@ -30,3 +30,6 @@ tests/test_proposals.py
 tests/test_publisher.py
 tests/test_privacy.py
 tests/test_queue.py
+kikiops/issues.py
+kikiops/service.py
+tests/test_service_intake.py

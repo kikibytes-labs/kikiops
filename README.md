@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.3.0 draft-publication orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.4.0 background orchestration preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Start locally (no AI calls)
 
@@ -46,6 +46,22 @@ python3 -m kikiops sync
 
 Intake fingerprints PR number, exact head/base, author, draft and merge state, and check rollup. It supersedes obsolete pending reviews. This is not verification of actual required jobs or mergeability; intake has no GitHub mutation path. Fetch required exact Git objects into the allowlisted local clone yourself before running PR analysis. Missing objects, oversized diffs or unsupported symlink snapshots cause analysis failure rather than an invented review.
 
+### Opted-in issue discovery
+
+By default, issues are not ingested. Configure a dedicated existing issue label in the local project configuration, for example:
+
+```json
+{
+  "issue_label": "automation-ready",
+  "issue_role": "correctness",
+  "issue_priority": "P1"
+}
+```
+
+Only open issues with that exact label are eligible for read-only investigation. Restrict label assignment to trusted maintainers; applying the label does **not** authorize code changes, issue edits, feature work, external actions or publication. Review text for data sensitivity before applying it. The controller fingerprints issue text and pins the remote base, stores only metadata (not the original title/body), and rechecks the label, text and base before and after analysis. The report may still contain issue details and must remain private. Common credential patterns and oversized text block dispatch; this is not a comprehensive privacy detector.
+
+Unchanged investigated issues are not repeated merely because unrelated main commits land. Changed issue text creates new evidence; closing or removing the label supersedes pending work. An identical formerly superseded issue may need a new explicit task. Pending issues are re-pinned when the base changes. Missing local commits are never invented; fetch approved revisions separately. No labels or issues are created automatically.
+
 ## Explicitly opt in to live analysis
 
 Use a dedicated OS account or isolated machine with **no privileged repository credentials, signing assets, employer information, or production secrets**. Install a compatible Codex CLI there and sign in with an eligible ChatGPT account. Confirm unattended use is permitted by the account's plan and existing usage allowance. KikiOps checks the login mode, filters inherited environment variables and uses read-only sandbox/no approvals. It does not request API keys, purchase credits, or switch to another authentication mode. It cannot prove plan entitlement or enforce model-side token budgets. It does not execute live model calls by default.
@@ -75,7 +91,36 @@ python3 -m kikiops retry 7    # retry one interrupted/blocked/failed unit if jus
 python3 -m kikiops run --live
 ```
 
-If a machine loses power, a recovered running task is marked interrupted; it will not be blindly replayed. Watch mode needs the host awake and connected. It is not automatically installed as a background service.
+If a machine loses power, a recovered running task is marked interrupted; it will not be blindly replayed. Watch mode needs the host awake and connected.
+
+## Optional macOS background service
+
+The regular `run --live --watch --sync` command is still bounded by `max_jobs`. To keep accepting real independent work after that batch size, opt in to `background_enabled: true` **only after** verifying the dedicated account, CLI compatibility and existing allowance. The background mode has the persistent `daily_max_jobs` hard cap in place of the one-shot cap. It sleeps when idle without model calls. An unavailable intake source is isolated until the next explicit session, and the controller can process other ready work. If all configured intake sources fail, the controller drains existing ready work and exits. Any recognized quota error pauses the entire controller without retry.
+
+On the intended Mac, from the trusted source checkout and using private settings outside source:
+
+```sh
+python3 -m kikiops doctor --check-login
+python3 -m kikiops service-plan
+```
+
+This writes a private, inspectable `com.kikiops.controller.plist` in the configured state directory. It does **not** install or start anything. The plan records an absolute interpreter, local source, CLI search paths, private logs and restrictive umask. It has no automatic restart, timers or recurring schedules. The owner may manually run the equivalent foreground command first:
+
+```sh
+python3 -m kikiops run --live --watch --sync --background
+```
+
+For a login-session LaunchAgent, inspect the generated plist, validate the exact local environment and manually load it only if the start is approved. With the default state path:
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/.local/state/kikiops/com.kikiops.controller.plist"
+# Query actual launchd state (not inferred from the queue heartbeat):
+launchctl print "gui/$(id -u)/com.kikiops.controller"
+# Unload/stop:
+launchctl bootout "gui/$(id -u)/com.kikiops.controller"
+```
+
+Do not run foreground and background controllers together. A clean stop or hard allowance cap is not automatically restarted. Pause from the CLI to finish the active unit before stopping; an abrupt stop may interrupt active work. After inspecting the cause and available allowance, resume manually and explicitly start a new authorized session. The dashboard and CLI report the last recorded queue state and timestamp, not proof of a live process. This plan is offline-tested; deployment on the target Mac is not yet verified.
 
 ## Scoped patch proposals (opt-in)
 
@@ -137,7 +182,8 @@ The file is intentionally not shipped, auto-synced, or stored in a public repo. 
 |---|---|
 | Public source | This project |
 | Private runtime config | `~/.config/kikiops/config.json` |
-| Queue and audit history | `~/.local/state/kikiops/queue.sqlite` |
+| Queue and audit history | `~/.local/state/kikiops/queue.sqlite` (private directory) |
+| Optional service plan and logs | Private state directory; never committed |
 | Demo queue | `~/.local/state/kikiops-demo/` |
 | Model snapshots | Temporary Git archives, cleaned on normal exit |
 | Dashboard | Loopback, read-only, no external assets |
@@ -146,8 +192,8 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 ## Roadmap
 
-1. **Current:** durable queue, read-only intake, generic skills, local dashboard, explicit allowance controls, bounded patch proposals, automatic local reviewer handoffs, and an explicit owner-gated draft publisher (offline-tested only).
-2. **Next:** validate real CLI on an isolated entitled host, reliable revision preparation, event intake and bounded discovery; add isolated regression test execution and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
+1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, explicit allowance controls, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs and an explicit owner-gated draft publisher (offline-tested only).
+2. **Next:** validate real CLI on an isolated entitled host, reliable read-only revision preparation and CI evidence collection; add isolated regression test execution and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
 3. **Later:** independently verified credential separation, exact-head/current-base/relevant-CI merge gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.

@@ -12,9 +12,18 @@ SEVERITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
 class Queue:
     def __init__(self, state: Path):
-        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_state(state)
         self.state = state
-        self.db = sqlite3.connect(state / "queue.sqlite", timeout=15, isolation_level=None)
+        dbpath=state/"queue.sqlite"
+        for path in (dbpath,state/"queue.sqlite-wal",state/"queue.sqlite-shm"):
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_mode&0o077)):
+                raise ValueError("Queue files must be private regular files")
+        try:
+            fd=os.open(dbpath,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            os.close(fd)
+        except FileExistsError:
+            pass
+        self.db = sqlite3.connect(dbpath, timeout=15, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
         PRAGMA journal_mode=WAL;
@@ -141,6 +150,23 @@ class Queue:
                 raise ValueError("Task is not retryable")
             self.event("requeued","Explicit operator request",task_id)
 
+    def supersede_issue(self, project, number, keep_keys=()):
+        prefix=f"issue:{number}:"
+        with self.transaction():
+            rows=self.db.execute("SELECT id,dedupe FROM tasks WHERE project=? AND status IN ('ready','waiting_ci','waiting_owner')",(project,)).fetchall()
+            for row in rows:
+                if row["dedupe"].startswith(prefix) and row["dedupe"] not in keep_keys:
+                    self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?",(time.time(),row["id"]))
+                    self.event("superseded","Issue changed, closed, or no longer opted in",row["id"])
+
+    def heartbeat(self,state):
+        self.control("controller_state",state)
+        self.control("controller_observed_at",str(time.time()))
+
+    def snapshot_marker(self):
+        return {"controller_state":self.control("controller_state") or "unknown",
+                "controller_observed_at":self.control("controller_observed_at")}
+
     def supersede(self, project, number, keep_key):
         # Only non-running PR review tasks belonging to the same exact PR.
         prefix = f"pr:{number}:"
@@ -154,14 +180,20 @@ class Queue:
 
     def snapshot(self):
         counts = {row["status"]:row["n"] for row in self.db.execute("SELECT status,count(*) n FROM tasks GROUP BY status")}
-        return {"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),"dispatches_last_24h":self.usage_count(),
+        return {**self.snapshot_marker(),"counts":counts,"paused":self.control("paused")=="1","pause_reason":self.control("pause_reason"),"dispatches_last_24h":self.usage_count(),
                 "tasks":[dict(r) for r in self.db.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT 200")],
                 "events":[dict(r) for r in self.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100")]}
 
+def private_state(state: Path):
+    state.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if state.is_symlink() or not state.is_dir() or state.stat().st_mode&0o077:
+        raise ValueError("Controller state directory must be private (0700)")
+    return state
+
 @contextmanager
 def controller_lock(state: Path):
-    state.mkdir(parents=True,exist_ok=True,mode=0o700)
-    fd = os.open(state / "controller.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    private_state(state)
+    fd = os.open(state / "controller.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)

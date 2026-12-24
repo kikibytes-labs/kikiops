@@ -20,7 +20,7 @@ def forbidden_path(path):
     leaf=parts[-1].lower() if parts else ""
     blocked_dirs={"state","logs","private","secrets","credentials","proposals","drafts","receipts","snapshots","reports","local-skills","worktrees","__pycache__",".git"}
     blocked_suffixes=(".sqlite",".sqlite3",".db",".log",".patch",".diff",".zip",".tar",".tar.gz",".pem",".key",".p12",".pfx",".jks",".keystore",".kdbx",".secret",".local.json",".local.md")
-    return any(part.lower() in blocked_dirs or part.lower().startswith(".env") for part in parts) or leaf in {"config.json","publisher.json","private-denylist.txt"} or leaf.endswith(blocked_suffixes)
+    return any(part.lower() in blocked_dirs or part.lower().startswith(".env") for part in parts) or leaf in {"config.json","publisher.json","private-denylist.txt","com.kikiops.controller.plist"} or leaf.endswith(blocked_suffixes)
 
 def git(*args):
     return subprocess.run(["git","-C",str(ROOT),*args],check=True,capture_output=True).stdout

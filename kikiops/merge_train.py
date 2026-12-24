@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import json
 import time
 from .config import REPO
 from .github import SHA
@@ -23,6 +24,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS train_one_active_pr
     ON merge_train(repository,target,pr) WHERE status IN ('queued','reserved');
 CREATE UNIQUE INDEX IF NOT EXISTS train_one_reservation
     ON merge_train(repository,target) WHERE status='reserved';
+CREATE TABLE IF NOT EXISTS integration_evidence (
+    id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+    report TEXT NOT NULL, created REAL NOT NULL
+);
 """
 
 
@@ -149,6 +154,50 @@ def inspect_slot(queue, project, *, observer=observe):
                observation["reported_pr_base"] == first["base"])
     return result(status="current_observation" if current else "changed_requires_review",
                   ticket=first, observation=observation)
+
+
+def assess_reserved(queue, project, ticket_id, revision, assessor, *, observer=observe):
+    """Record advisory evidence only while the exact integration slot is current."""
+    if any(type(value) is not int or value < 1 for value in (ticket_id,revision)):
+        raise ValueError("Positive integration ticket and revision required")
+    first=ticket(queue,project,ticket_id)
+    same_revision(first,revision,("reserved",))
+    before=observer(project,first["pr"])
+    expected={"state":"OPEN","head":first["head"],"base":first["base"],
+              "reported_pr_base":first["base"],"reported_candidate":sha(before.get("reported_candidate"))}
+    if any(before.get(k)!=v for k,v in expected.items()):
+        raise ValueError("Integration coordinates changed; inspect and rebind before assessment")
+    # Do not hold SQLite's write lock across evidence/network reads. Ordinary
+    # work can proceed; the transaction below rejects intervening slot changes.
+    report=assessor(project,first["pr"])
+    binding={"repository":project.repository,"pr":first["pr"],"head":first["head"],
+             "base":first["base"],"candidate":expected["reported_candidate"]}
+    if (not isinstance(report,dict) or any(type(report.get(k)) is not type(v) or report.get(k)!=v for k,v in binding.items())
+            or report.get("merge_authorized") is not False
+            or report.get("status") not in ("blocked","manual_review_required")):
+        raise ValueError("Assessment does not match the reserved candidate or advisory contract")
+    after=observer(project,first["pr"])
+    if any(after.get(k)!=v for k,v in expected.items()):
+        raise ValueError("Integration coordinates changed during assessment; evidence not recorded")
+    recorded={**report,"integration_ticket":{"id":ticket_id,"revision":revision}}
+    encoded=json.dumps(recorded,sort_keys=True,allow_nan=False)
+    if len(encoded.encode())>256_000:
+        raise ValueError("Integration evidence exceeds private record limit")
+    with queue.transaction():
+        if ticket(queue,project,ticket_id)!=first:
+            raise ValueError("Integration reservation changed during assessment; evidence not recorded")
+        cur=queue.db.execute("""INSERT INTO integration_evidence(ticket_id,revision,report,created)
+            VALUES(?,?,?,?)""",(ticket_id,revision,encoded,time.time()))
+        queue.event("integration_assessed",f"Ticket {ticket_id} revision {revision}: {report['status']}")
+    return {**recorded,"integration_record_id":cur.lastrowid}
+
+
+def evidence_history(queue, project, ticket_id):
+    current=ticket(queue,project,ticket_id)
+    rows=queue.db.execute("SELECT * FROM integration_evidence WHERE ticket_id=? ORDER BY id DESC LIMIT 20",
+                          (ticket_id,)).fetchall()
+    return result(ticket=current,historical_only=True,remote_state_checked=False,
+                  records=[{**dict(row),"report":json.loads(row["report"])} for row in rows])
 
 
 def rebind(queue, project, ticket_id, revision, head, base, *,

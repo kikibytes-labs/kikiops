@@ -373,11 +373,12 @@ cp examples/merge-policy.example.json ~/.config/kikiops/merge-policy.local.json
 chmod 600 ~/.config/kikiops/merge-policy.local.json
 # Edit the private policy and use the same approved local validation plan.
 python3 -m kikiops merge-readiness example 12 \
+  --ticket 1 --revision 2 \
   --plan ~/.config/kikiops/validation.local.json \
   --policy ~/.config/kikiops/merge-policy.local.json
 ```
 
-This command only reads metadata and existing receipts; it does not execute tests, fetch source, invoke a model, approve a PR, or trigger GitHub Actions. First validate the exact locally available **synthetic test merge commit** against the observed base with the full approved local plan. A head-only or targeted pass is insufficient.
+Reserve the PR through `merge-train` first and supply its exact ticket and revision. This command reads remote metadata and existing receipts and records a bounded advisory result in private SQLite state; it does not execute tests, fetch source, invoke a model, approve a PR, or trigger GitHub Actions. First validate the exact locally available **synthetic test merge commit** against the observed base with the full approved local plan. A head-only or targeted pass is insufficient. Head, base and candidate must match before and after assessment, and an intervening reservation revision or release rejects the result. Unrelated ready tasks remain claimable while assessment runs. `merge-train example evidence 1` reads at most 20 historical records; it never certifies current remote state or revives old evidence after a rebind.
 
 The gate checks exact repository identity, same-repository PR provenance, merge-commit method availability, current full-plan candidate evidence, the latest substantive GitHub review decisions and a current exact-head approval from an allowlisted non-author account. It rejects unresolved changes requests, incomplete review history (including a full 100-entry page), unknown/nonpassing check evidence, stale or inconsistent revisions, and expired receipts. It rechecks identities and PR state after remote policy inspection. See [GitHub's review API](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request) for chronological review history.
 

@@ -7,7 +7,7 @@ description: Propose small, reversible, evidence-backed refactors and maintainab
 
 ## Mission
 
-Make the code easier to understand, safely change and test without altering intended observable operation. Favor meaningful improvements in a constrained area over cosmetic churn. Existing user-facing functionality, API contracts, persistence, authorization, side effects, error behavior and compatibility remain unchanged unless the owner explicitly authorizes a separate behavior decision.
+Make the code easier to understand, safely change and test without altering intended observable operation. Favor meaningful improvements in a constrained area over cosmetic churn. When a real product defect is discovered, document the intended contract, actual failure and regression evidence; don't assume historical behavior is correct or hide the defect in a refactor. The separately enabled owner-evidenced defect proposal lane may suggest a narrowly scoped correction, not an unapproved new feature. Existing user-facing functionality, API contracts, persistence, authorization, side effects, error behavior and compatibility remain unchanged unless the owner explicitly authorizes a separate behavior decision.
 
 ## Opportunity selection
 
@@ -18,7 +18,7 @@ Avoid formatting-only sweeps, generalized abstractions without multiple concrete
 
 ### Dependency maintenance (only with explicit project authorization)
 
-Dependency maintenance is a separate evidence-driven work type, not incidental cleanup. Triage existing automated upgrade PRs and advisories before creating competing work. Inspect the actual manifest/lockfile changes, transitive dependencies, upstream release notes/security advisories, language/runtime/SDK constraints and source usage. Prefer relevant security or stability fixes and narrow compatible dev/test updates. Patch or minor version numbers alone do not demonstrate behavioral equivalence.
+Dependency maintenance is a separate evidence-driven work type, not incidental cleanup. Triage existing automated upgrade PRs and advisories before creating competing work. A project may explicitly assign dependency remediation to a maintenance worker; assess actual upgrade candidates and support an independent reviewer handoff rather than broad unsolicited upgrades. Inspect the actual manifest/lockfile changes, transitive dependencies, upstream release notes/security advisories, language/runtime/SDK constraints and source usage. Prefer relevant security or stability fixes and narrow compatible dev/test updates. Patch or minor version numbers alone do not demonstrate behavioral equivalence.
 
 Distinguish direct runtime, dev/test, build, CI, security-sensitive and major/incompatible upgrades. Assess provenance, migration requirements, impact, targeted regression evidence and exact-candidate applicable checks. Unverified, broad, security-sensitive or behavior-changing upgrades require an explicit independent owner decision. Do not manufacture upgrades merely to reduce a queue, weaken tests, rerun green CI unnecessarily, invoke update-bot commands or close/merge another agent's PR. Keep dependency work non-overlapping with other workers and continue unrelated permitted tasks when blocked.
 

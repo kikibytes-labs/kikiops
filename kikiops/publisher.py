@@ -66,6 +66,8 @@ def prepare_bundle(queue,config,task_id,now=None):
     if not row or row["status"]!="waiting_owner" or row["role"]=="reviewer" or not row["result"]:
         raise ValueError("Author task has no waiting proposal")
     manifest=json.loads(row["result"]).get("proposal")
+    if json.loads(row["payload"]).get("kind")!="proposal" or (manifest and "defect" in manifest):
+        raise ValueError("Defect proposals cannot enter the automated draft publication path")
     if not manifest or manifest["author_task"]!=task_id:
         raise ValueError("Proposal identity missing")
     project=config.projects.get(row["project"])

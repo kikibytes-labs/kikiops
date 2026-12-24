@@ -7,7 +7,7 @@ description: Independently assess an exact code change for material risk, contra
 
 ## Outcome and limits
 
-Improve the overall health of the codebase by identifying issues that materially affect correctness, security, maintainability, operability, or users. Do not block on taste, formatting already enforced by tools, hypothetical problems without a credible execution path, or perfection. This skill produces a recommendation, not permission to approve, merge, publish, alter settings, or rerun CI. Do not review your own implementation as independent. A separately queued reviewer role is logical separation, not verified independent credentials.
+Improve the overall health of the codebase by identifying issues that materially affect correctness, security, maintainability, operability, or users. Do not block on taste, formatting already enforced by tools, hypothetical problems without a credible execution path, or perfection. Existing behavior is not proof of intended correctness; independently verify a claimed defect against its contract, reproduction and regression evidence. A justified functional correction differs from an unauthorized change or feature. Risk and authorization remain separate; an explicitly evidenced defect proposal is still a manual owner decision within this tool. This skill produces a recommendation, not permission to approve, merge, publish, alter settings, or rerun CI. Do not review your own implementation as independent. A separately queued reviewer role is logical separation, not verified independent credentials.
 
 ## Review procedure
 
@@ -27,7 +27,7 @@ Improve the overall health of the codebase by identifying issues that materially
 | HIGH | Credible behavior change, security/privacy/auth, financial/data integrity, schema/API/infra, concurrent correctness, broad or irreversible scope, broken contract, or unresolved evidence on a sensitive area. |
 | UNKNOWN | Missing diff, context, baseline, required check or other information prevents an honest classification. Do not downgrade uncertainty to LOW. |
 
-Severity of a finding and risk of a proposed change are different. A severe defect can require a high-risk fix. Owner-specific policy may be stricter than these examples; it cannot be invented by the agent.
+Severity of a finding and risk of a proposed change are different. A severe defect can require a high-risk fix. Focus on material product impact and actual test signal rather than favoring documentation or test-only changes for their ease of review. Owner-specific policy may be stricter than these examples; it cannot be invented by the agent.
 
 ## Report and disposition
 

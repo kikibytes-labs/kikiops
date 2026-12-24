@@ -36,6 +36,7 @@ def parser():
     doctor.add_argument("--check-login",action="store_true",help="Explicitly check Codex login status (no model invocation)")
     doctor.add_argument("--check-claude-login",action="store_true",help="Explicitly check Claude subscription login mode (no model invocation)")
     sub.add_parser("provider-plan",help="Inspect configured project/role agent mappings without calling any agent")
+    sub.add_parser("project-policy-plan",help="Inspect project maintenance and defect proposal policy without model calls")
     dep=sub.add_parser("dependency-plan",help="Read-only exact local dependency scope inventory; no upgrade or model calls")
     dep.add_argument("project");dep.add_argument("head");dep.add_argument("--base")
     dr=sub.add_parser("dependency-review-plan",help="Bind an existing local dependency candidate to full diff and local base; no agent calls")
@@ -57,6 +58,13 @@ def parser():
     ptask.add_argument("project");ptask.add_argument("role",choices=[r for r in ROLES if r!="reviewer"])
     ptask.add_argument("title");ptask.add_argument("--file",action="append",required=True)
     ptask.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
+    defect=sub.add_parser("propose-defect",help="Explicit owner-scoped defect proposal; never publication")
+    defect.add_argument("project");defect.add_argument("role",choices=[r for r in ROLES if r!="reviewer"])
+    defect.add_argument("title");defect.add_argument("--file",action="append",required=True)
+    defect.add_argument("--base",required=True,help="Exact current local target SHA")
+    defect.add_argument("--evidence",type=Path,required=True,help="Private evidence JSON file")
+    defect.add_argument("--acknowledge-defect-proposal",action="store_true",required=True)
+    defect.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
     show=sub.add_parser("patch",help="Print exact verified local patch; no apply or publication")
     show.add_argument("task",type=int)
     draft=sub.add_parser("draft-plan",help="Prepare a private local exact-diff draft plan; no remote writes")
@@ -109,6 +117,7 @@ def parser():
     sub.add_parser("pause")
     resume=sub.add_parser("resume");resume.add_argument("--acknowledge-recovery",action="store_true",help="Only after verifying abandoned workers and containers have stopped")
     r=sub.add_parser("retry");r.add_argument("task",type=int)
+    w=sub.add_parser("withdraw-proposal",help="Retain local evidence and cancel unresolved proposal/review; no remote action");w.add_argument("task",type=int)
     s=sub.add_parser("dashboard");s.add_argument("--port",type=int,default=8787)
     return p
 
@@ -180,6 +189,10 @@ def main(argv=None):
             try:report=inventory(project,a.head,a.base) if a.command=="dependency-plan" else review_plan(project,a.head,a.base)[0]
             except subprocess.TimeoutExpired:raise ValueError("Local dependency inventory timed out; no scope certified") from None
             print(json.dumps(report,indent=2));return 0
+        if a.command=="project-policy-plan":
+            print(json.dumps({"projects":[{"project":p.name,"defect_policy":p.defect_policy,
+                    "live_proposals":cfg.live_proposals,"defect_publication_authorized":False}
+                    for p in cfg.projects.values()],"model_calls":0},indent=2));return 0
         if a.command=="provider-plan":
             rows=[{"project":project.name,"role":role,"provider":name,"operator_opt_in":provider_authorized(cfg,name)}
                   for project in cfg.projects.values() for role in project.roles for name in [provider_for(project,role)]]
@@ -256,6 +269,20 @@ def main(argv=None):
                 key="manual:"+hashlib.sha256(json.dumps([a.role,head,a.title]).encode()).hexdigest()
                 i,new=q.enqueue(a.project,a.role,key,a.priority,a.title,{"kind":"manual","head":head})
                 print(f"Task {i}: {'queued' if new else 'already recorded'}")
+            elif a.command=="propose-defect":
+                from .defects import approval,load_evidence
+                project=cfg.projects.get(a.project)
+                if (not project or a.role not in project.roles or "reviewer" not in project.roles
+                        or project.defect_policy!="evidence_backed_proposals" or not cfg.live_proposals):
+                    raise ValueError("Explicit project defect policy, live proposals and separate role required")
+                paths=check_scope(a.file);head=current_base(project)
+                if head!=a.base:raise ValueError("Exact current local base required")
+                read_scoped(project,head,paths,git)
+                approved=approval(project.name,a.role,head,paths,load_evidence(a.evidence,cfg))
+                key="defect-proposal:"+approved["approval_sha256"]
+                i,new=q.enqueue(project.name,a.role,key,a.priority,a.title,
+                                {"kind":"defect_proposal","head":head,"paths":paths,"defect":approved})
+                print(f"Defect proposal {i}: {'queued' if new else 'already recorded'}; no model or publication")
             elif a.command=="propose":
                 project=cfg.projects.get(a.project)
                 if not project or a.role not in project.roles or "reviewer" not in project.roles:
@@ -313,6 +340,9 @@ def main(argv=None):
                     q.recover()
                     q.resume(acknowledge_recovery=a.acknowledge_recovery)
                 print("Dispatch enabled; run controller explicitly")
+            elif a.command=="withdraw-proposal":
+                with controller_lock(cfg.state):q.withdraw_proposal(a.task)
+                print("Local proposal withdrawn; artifacts retained, no remote action")
             elif a.command=="retry":
                 with controller_lock(cfg.state):q.retry(a.task)
                 print("Task requeued")

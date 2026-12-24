@@ -68,11 +68,27 @@ class Queue:
         self.db.execute("INSERT INTO events(task_id,kind,message,created) VALUES(?,?,?,?)",
                         (task_id, kind, message, time.time()))
 
+    def _check_proposal_overlap(self,project,payload,exclude=None):
+        if not isinstance(payload,dict) or payload.get("kind") not in ("proposal","defect_proposal"):return
+        # Same-base scoped edits must not compete. Different projects and
+        # non-overlapping files continue independently.
+        from .proposal import check_scope
+        paths={p.casefold() for p in check_scope(payload.get("paths"))}
+        candidates=self.db.execute("""SELECT id,payload FROM tasks WHERE project=? AND status IN
+            ('ready','running','waiting_owner') AND json_extract(payload,'$.kind') IN ('proposal','defect_proposal')""",(project,))
+        for row in candidates:
+            if row["id"]==exclude:continue
+            prior=json.loads(row["payload"])
+            if prior.get("head")==payload.get("head") and paths&{p.casefold() for p in check_scope(prior.get("paths"))}:
+                raise ValueError(f"Overlapping unresolved proposal task #{row['id']}; review or withdraw it first")
+
     def enqueue(self, project, role, key, severity, title, payload, *, revive_unstarted=False):
         if severity not in SEVERITY or not key or not title:
             raise ValueError("Invalid task")
         now = time.time()
         with self.transaction():
+            if not self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?",(project,key)).fetchone():
+                self._check_proposal_overlap(project,payload)
             cur = self.db.execute("""INSERT OR IGNORE INTO tasks(project,role,dedupe,severity,rank,title,payload,status,created,updated)
                 VALUES(?,?,?,?,?,?,?,'ready',?,?)""",
                 (project, role, key, severity, SEVERITY[severity], title, json.dumps(payload), now, now))
@@ -172,6 +188,13 @@ class Queue:
             row = self.db.execute("SELECT * FROM tasks WHERE id=? AND status='running'", (task_id,)).fetchone()
             if not row or row["role"] == "reviewer":
                 raise ValueError("Only running implementation tasks can hand off proposals")
+            source=json.loads(row["payload"])
+            if (source.get("kind") not in ("proposal","defect_proposal") or manifest.get("project")!=row["project"]
+                    or manifest.get("author_task")!=task_id or manifest.get("head")!=source.get("head")
+                    or sorted(manifest.get("paths",[]))!=sorted(source.get("paths",[]))
+                    or ("defect" in manifest)!=(source["kind"]=="defect_proposal")
+                    or manifest.get("defect")!=source.get("defect")):
+                raise ValueError("Proposal output does not match exact authorized task")
             now = time.time()
             result = {**report, "proposal": manifest}
             self.db.execute("UPDATE tasks SET status='waiting_owner',result=?,updated=? WHERE id=?",
@@ -243,8 +266,35 @@ class Queue:
                 self._pause_locked("Unconfirmed abandoned execution",recovery=True)
             return len(rows)
 
+    def withdraw_proposal(self,task_id):
+        """Explicit owner disposition; preserve artifacts and completed review history."""
+        with self.transaction():
+            row=self.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
+            if (not row or row["status"] not in ("ready","waiting_owner","failed","interrupted")
+                    or json.loads(row["payload"]).get("kind") not in ("proposal","defect_proposal")):
+                raise ValueError("Proposal is not withdrawable")
+            reviews=self.db.execute("""SELECT id,status FROM tasks WHERE project=? AND role='reviewer'
+                AND json_extract(payload,'$.kind')='proposal_review' AND json_extract(payload,'$.author_task')=?""",
+                (row["project"],task_id)).fetchall()
+            if any(r["status"]=="running" for r in reviews):
+                raise ValueError("Cannot withdraw while reviewer is running")
+            now=time.time()
+            self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?",(now,task_id))
+            self.event("superseded","Owner withdrew local proposal; artifacts retained, no remote mutation",task_id)
+            for r in reviews:
+                if r["status"] in ("ready","waiting_ci","waiting_owner","failed","interrupted"):
+                    self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?",(now,r["id"]))
+                    self.event("superseded","Linked proposal withdrawn by owner",r["id"])
+
     def retry(self, task_id):
         with self.transaction():
+            row=self.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
+            if row:
+                payload=json.loads(row["payload"])
+                if payload.get("kind") in ("proposal","defect_proposal"):
+                    if row["status"]=="waiting_owner":
+                        raise ValueError("Proposal awaits owner disposition; withdraw rather than replay")
+                    self._check_proposal_overlap(row["project"],payload,exclude=task_id)
             cur = self.db.execute("""UPDATE tasks SET status='ready',result=NULL,updated=?,
                                   payload=CASE WHEN json_extract(payload,'$.kind')='local_validation'
                                   THEN json_set(payload,'$.retry_failed',json('true')) ELSE payload END

@@ -7,7 +7,7 @@ description: Identify evidenced performance bottlenecks using realistic baseline
 
 ## Mission
 
-Find expensive work that materially affects latency, throughput, responsiveness, resource consumption, or reliability. Spend analysis effort where an improvement would matter. Do not optimize merely because a pattern appears inefficient or because an alternative is theoretically faster. Measure first; preserve behavior and correctness. No load tests, production profiling, external services, dependency installs or paid work without separate authorization.
+Find expensive work that materially affects latency, throughput, responsiveness, resource consumption, or reliability. Spend analysis effort where an improvement would matter. Do not optimize merely because a pattern appears inefficient or because an alternative is theoretically faster. Measure first; preserve intended behavior and correctness. Existing output, latency or error behavior may be wrong; distinguish a measured functional failure from an optimization, trace the contract, and prioritize genuine release-impacting defects over speculative speedups. Recommend bounded corrections separately under the owner's explicit defect policy. No load tests, production profiling, external services, dependency installs or paid work without separate authorization.
 
 ## Establish a usable baseline
 

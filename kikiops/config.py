@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROLES = ("reviewer", "correctness", "performance", "maintenance")
 PROVIDERS = ("codex", "claude")
+DEFECT_POLICIES = ("behavior_preserving", "evidence_backed_proposals")
 SKILL_FILES = {
     "reviewer": "independent-pr-risk-review.md",
     "correctness": "correctness-regression-audit.md",
@@ -30,6 +31,7 @@ class Project:
     fetch_missing_revisions: bool = False
     validation_plan: Path | None = None
     role_providers: dict[str,str] = field(default_factory=dict)
+    defect_policy: str = "behavior_preserving"
 
 @dataclass(frozen=True)
 class ProviderPolicy:
@@ -103,7 +105,7 @@ def read_private(path: Path,limit: int)->bytes:
         raise ValueError("Expected an owner-only regular private file") from None
     try:
         info=os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o077:
             raise ValueError("Expected an owner-only regular private file (0600)")
         with os.fdopen(fd,"rb",closefd=False) as f:contents=f.read(limit+1)
         if len(contents)>limit:raise ValueError("Private file exceeds size limit")
@@ -180,7 +182,11 @@ def load(path: Path) -> Config:
         if (not isinstance(role_providers,dict) or any(role not in roles or not isinstance(provider,str)
                 or provider not in PROVIDERS for role,provider in role_providers.items())):
             raise ValueError("Role providers must map allowlisted roles to known adapters")
-        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers)
+        defect_policy=item.get("defect_policy","behavior_preserving")
+        if (defect_policy not in DEFECT_POLICIES or
+                (defect_policy=="evidence_backed_proposals" and ("reviewer" not in roles or not set(roles)-{"reviewer"}))):
+            raise ValueError("Invalid defect policy or missing separate reviewer/author role")
+        projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers,defect_policy)
     for project in projects.values():
         if project.validation_plan is not None:
             plan=project.validation_plan

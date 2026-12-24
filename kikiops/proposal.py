@@ -134,7 +134,10 @@ def _private_patch(path):
         return data
     finally:os.close(fd)
 
-def persist(state,task,head,paths,patch,originals):
+def persist(state,task,head,paths,patch,originals,*,defect=None):
+    if defect is not None:
+        from .defects import validate_approval
+        defect=validate_approval(task["project"],head,paths,defect)
     artifact_dir=state/"proposals"
     artifact_dir.mkdir(mode=0o700,exist_ok=True)
     _private_artifact_dir(artifact_dir)
@@ -147,12 +150,18 @@ def persist(state,task,head,paths,patch,originals):
     else:
         with os.fdopen(fd,"wb") as handle:
             handle.write(patch);handle.flush();os.fsync(handle.fileno())
-    return {"digest":sha,"head":head,"paths":check_scope(paths),"project":task["project"],
-            "author_task":task["id"],"originals":{p:digest(content.encode()) for p,content in originals.items()}}
+    manifest={"digest":sha,"head":head,"paths":check_scope(paths),"project":task["project"],
+              "author_task":task["id"],"originals":{p:digest(content.encode()) for p,content in originals.items()}}
+    if defect is not None:manifest["defect"]=defect
+    return manifest
 
 def load_verified(state,manifest,project):
-    if not isinstance(manifest,dict) or set(manifest)!={"digest","head","paths","project","author_task","originals"} or manifest["project"]!=project:
+    fields={"digest","head","paths","project","author_task","originals"}
+    if not isinstance(manifest,dict) or set(manifest) not in (fields,fields|{"defect"}) or manifest["project"]!=project:
         raise ValueError("Invalid proposal identity")
+    if "defect" in manifest:
+        from .defects import validate_approval
+        validate_approval(project,manifest["head"],manifest["paths"],manifest["defect"])
     sha=manifest["digest"]
     if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha):
         raise ValueError("Invalid patch digest")

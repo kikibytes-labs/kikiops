@@ -106,3 +106,7 @@ Offline integration tests exercise multi-role work arriving during dispatch, CI/
 ## Local dependency candidate lane
 
 Owner prepares the candidate externally → immutable local plan (current target, ancestor head, full diff hash, manifest inventory) → exact-digest authorized reviewer-role task → dispatch revalidates the plan and base, materializes hash-verified regular blobs and screens source/prompt for credential patterns → read-only recommendation. No dependency resolution, remote freshness, CI success, independent identity or publishing authority is implied. Binary or oversized evidence fails closed. Duplicate approvals reuse the same queue identity. The separate model transport remains provider-independent.
+
+## Intended contract versus defect proposals
+
+Read-only roles may report a meaningful evidenced defect under either project policy. The default scoped patch lane remains behavior-equivalent. The separate evidence-backed proposal lane is explicitly owner-queued against the current local base and exact existing files; its approval digest binds project, author role, base, scope and private expected/observed contract evidence. Dispatch revalidates policy and digest; logical reviewer handoff retains the marker and evidence, and publisher admission rejects defect proposals independently of reviewer risk. No implementation or merge follows automatically. Transactional same-base overlap admission/retry and owner withdrawal avoid competing drafts while retaining review provenance and independent queue progress.

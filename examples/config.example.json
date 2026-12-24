@@ -21,7 +21,8 @@
       "issue_priority": "P2",
       "fetch_missing_revisions": false,
       "validation_plan": null,
-      "role_providers": {}
+      "role_providers": {},
+      "defect_policy": "behavior_preserving"
     }
   ],
   "allow_existing_chatgpt_usage": false,

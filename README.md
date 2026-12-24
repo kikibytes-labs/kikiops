@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.12.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.13.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Queue continuity and recovery
 
@@ -38,6 +38,52 @@ The plan contains the digest and size of the entire bounded diff, recognized cha
 ### Exact model source boundary
 
 Analysis and proposal snapshots now use the same hash-verified regular Git blob materializer as local validation, not Git archive export filters. This retains otherwise omitted files and literal committed bytes, rejects submodules, symlinks and colliding paths, and fails closed above 50,000 files or 256 MiB of committed content. High-confidence credential patterns in the snapshot or outbound prompt/diff and credential-shaped committed filenames are rejected without logging their contents. This is conservative screening, not a complete secret detector or DLP system. Use only source explicitly authorized for model processing and an isolated account. Large/sensitive projects require a manual scoped review, never silent truncation.
+
+
+## Project-level defect policy
+
+Current behavior is not always intended behavior. The generic skills prioritize real functional failures, source/caller analysis, meaningful regressions and measured impact over cosmetic or test-only activity. Historic passing tests, owner silence and implementation details do not establish correctness.
+
+The default project configuration remains `"defect_policy": "behavior_preserving"`. Every worker may investigate and recommend genuine defect corrections, even under that default; ordinary `propose` work is still behavior-equivalent. If an owner wants to permit narrowly scoped **defect proposals**, explicitly choose `"defect_policy": "evidence_backed_proposals"` for that project. Keep a separate reviewer role and the existing live proposal/usage opt-ins. This is not permission to implement, apply, publish or merge a behavior change.
+
+Inspect policy without invoking a model:
+
+```sh
+python3 -m kikiops --config /path/to/private/config.json project-policy-plan
+```
+
+For each specific correction, create an owner-only (0600, unlinked) JSON evidence file outside all source checkouts, managed projects and controller state, using this generic shape:
+
+```json
+{
+  "evidence_type": "reproduced",
+  "expected": "The documented invariant",
+  "observed": "The actual conflicting outcome",
+  "contract_basis": "Specific public contract or other authoritative local evidence",
+  "reproduction": "Exact reproducible sequence or falsifiable static trace",
+  "regression_validation": "Proposed discriminating regression and unaffected cases"
+}
+```
+
+Use `"contract_trace"` for a supported static mechanism not actually reproduced. Evidence fields are bounded, nonempty and screened for high-confidence credential patterns; don't include secrets or private personal data. The owner's assertion is not verified reproduction. The analyst must independently investigate the contract, distinguish proof from uncertainty and propose no change if ambiguous.
+
+```sh
+python3 -m kikiops --config /path/to/private/config.json propose-defect PROJECT correctness "Bounded defect correction" \
+  --file src/example.py --base EXACT_CURRENT_LOCAL_BASE_SHA \
+  --evidence /path/to/private/evidence.json --acknowledge-defect-proposal
+```
+
+This command queues one explicit scope, role, evidence and base-bound proposal digest. It starts no model or CI. Later authorized dispatch rechecks policy, scope, exact base and evidence binding; all ordinary protected-path, snapshot and usage limits still apply. The analyst can suggest only a local patch, which is checked for applicability and handed atomically to the separate reviewer-role task with exact evidence. No proposed code is executed; risk, contract, regression tests and application remain a manual owner decision. **Even a LOW reviewer recommendation cannot use the draft publisher for a defect proposal.** The logical reviewer role is not authenticated independent identity.
+
+### Avoid competing edits
+
+Two unresolved same-project/same-base proposals cannot overlap existing file scopes; case differences are treated conservatively. Non-overlapping work continues. Exact duplicate queue requests return the same task. An unresolved owner proposal retains its scope until owner disposition or the local base changes. To abandon the local proposal without deleting evidence or closing anything remotely, stop/pause any active controller and explicitly run:
+
+```sh
+python3 -m kikiops --config /path/to/private/config.json withdraw-proposal TASK_ID
+```
+
+Withdrawal refuses active author/reviewer execution, supersedes unresolved linked review tasks and retains artifacts and completed review history. It does not cancel an existing remote PR. Exact withdrawn work is not silently replayed; prepare fresh evidence/scope/base for a new task. Retrying interrupted/failed author work also respects conflict checks; waiting-owner proposals require disposition, not replay.
 
 
 ## Start locally (no AI calls)

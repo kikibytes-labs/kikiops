@@ -28,25 +28,67 @@ def sanitized_env():
 
 def auth_check():
     try:
-        p = subprocess.run(["codex","login","status"],env=sanitized_env(),
-                           text=True,capture_output=True,timeout=15)
+        code,stdout,stderr=_read_cli(["codex","login","status"],env=sanitized_env())
     except (OSError, subprocess.TimeoutExpired):
         raise Pause("Codex CLI login could not be verified") from None
-    if p.returncode or not any(line.strip().lower()=="logged in using chatgpt" for line in (p.stdout+"\n"+p.stderr).splitlines()):
+    if code or not any(line.strip().lower()=="logged in using chatgpt" for line in (stdout+b"\n"+stderr).decode(errors="replace").splitlines()):
         raise Pause("ChatGPT login not verified; no API-key fallback")
 
+def _group_alive(p):
+    try:os.killpg(p.pid,0)
+    except ProcessLookupError:return False
+    # Some hosts transiently deny signal 0 while a signalled process exits.
+    # Denial is not proof of absence: keep waiting within the cleanup bound.
+    except PermissionError:return True
+    return True
+
+
+def _wait_group(p,seconds):
+    deadline=time.monotonic()+seconds
+    while True:
+        p.poll()  # Reap our leader; its exit alone does not end the group.
+        if not _group_alive(p):return True
+        remaining=deadline-time.monotonic()
+        if remaining<=0:return False
+        time.sleep(min(.02,remaining))
+
+
 def terminate(p):
+    """Stop the original session's process group, including surviving children."""
     try:
-        os.killpg(p.pid,signal.SIGTERM)
+        try:os.killpg(p.pid,signal.SIGTERM)
+        except ProcessLookupError:pass
+        if not _wait_group(p,3):
+            try:os.killpg(p.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            if not _wait_group(p,3):
+                raise Pause("Provider process-group cleanup unconfirmed; inspect before recovery")
         p.wait(timeout=3)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        try: os.killpg(p.pid,signal.SIGKILL)
-        except ProcessLookupError: pass
-        p.wait()
+    except BaseException:
+        # A second interrupt must not turn unconfirmed cleanup into an ordinary
+        # operator stop, which would let the next controller dispatch again.
+        raise Pause("Provider process-group cleanup failed; inspect before recovery") from None
 
 
 def bounded_exchange(proc,prompt,timeout,*,stdout_limit=1_000_000,stderr_limit=256_000):
-    """Write stdin and drain both pipes without allowing an oversized result."""
+    """Bound transport and require the original group to end before accepting output."""
+    try:
+        output=_exchange(proc,prompt,timeout,stdout_limit=stdout_limit,stderr_limit=stderr_limit)
+        if _group_alive(proc):
+            raise Pause("Provider left child processes after exit; no retry or fallback")
+        return output
+    except BaseException:
+        terminate(proc)
+        raise
+    finally:
+        try:
+            for stream in (proc.stdin,proc.stdout,proc.stderr):
+                if stream is not None:stream.close()
+        except BaseException:
+            raise Pause("Provider pipe cleanup unconfirmed; inspect before recovery") from None
+
+
+def _exchange(proc,prompt,timeout,*,stdout_limit,stderr_limit):
     deadline=time.monotonic()+timeout
     pending=memoryview(prompt)
     outputs={"stdout":bytearray(),"stderr":bytearray()}
@@ -79,6 +121,14 @@ def bounded_exchange(proc,prompt,timeout,*,stdout_limit=1_000_000,stderr_limit=2
                         raise Pause("Agent output exceeded bounded transport; no retry or fallback")
         proc.wait(timeout=max(0,deadline-time.monotonic()))
     return bytes(outputs["stdout"]),bytes(outputs["stderr"])
+
+
+def _read_cli(command,*,env,cwd=None):
+    """Model-free capability/auth probes obey the same process lifetime bound."""
+    proc=subprocess.Popen(command,cwd=cwd,env=env,stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    stdout,stderr=bounded_exchange(proc,b"",15,stdout_limit=64_000,stderr_limit=64_000)
+    return proc.returncode,stdout,stderr
 
 def model_preflight(config,root,tree):
     """Recheck disposable private storage immediately before provider work."""
@@ -130,13 +180,9 @@ def codex_sandbox_health(root,tree):
             cmd=["codex","sandbox","--permission-profile",":read-only","--include-managed-config",
                  "--cd",str(tree),"--",sys.executable,"-I","-S","-B","-c",_SANDBOX_PROBE,
                  str(inside),str(outside),nonce]
-            with subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                  start_new_session=True,env=sanitized_env()|{"CODEX_HOME":str(home)}) as proc:
-                try:
-                    stdout,_=bounded_exchange(proc,b"",SANDBOX_TIMEOUT_SECONDS,stdout_limit=1024,stderr_limit=16_384)
-                except BaseException:
-                    terminate(proc)
-                    raise
+            proc=subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                  start_new_session=True,env=sanitized_env()|{"CODEX_HOME":str(home)})
+            stdout,_=bounded_exchange(proc,b"",SANDBOX_TIMEOUT_SECONDS,stdout_limit=1024,stderr_limit=16_384)
             if proc.returncode or stdout!=f"kikiops-sandbox-ok:{nonce}\n".encode():
                 raise Pause("Sandbox probe did not confirm read-only execution")
             if any((directory/"blocked").exists() or (directory/"readable").read_text()!=nonce
@@ -158,13 +204,9 @@ def invoke_codex(config,root,tree,schema,prompt):
     cmd=["codex","-a","never","exec","--ignore-user-config","--ephemeral","--sandbox","read-only",
          "--skip-git-repo-check","--cd",str(tree),"--output-schema",str(schema_path),
          "--output-last-message",str(result),"-"]
-    with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
-                          start_new_session=True,env=sanitized_env()) as proc:
-        try:
-            _,stderr=bounded_exchange(proc,prompt.encode(),config.timeout)
-        except BaseException:
-            terminate(proc)
-            raise
+    proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
+                          start_new_session=True,env=sanitized_env())
+    _,stderr=bounded_exchange(proc,prompt.encode(),config.timeout)
     if proc.returncode:
         message=stderr.decode(errors="replace").lower()
         if any(s in message for s in ("quota","usage limit","rate limit","429","credit","insufficient","authentication","unauthorized")):
@@ -189,10 +231,9 @@ def claude_env():
 
 def claude_auth_check(*,cwd=None):
     try:
-        proc=subprocess.run(["claude","auth","status"],cwd=cwd,env=claude_env(),stdin=subprocess.DEVNULL,
-                            capture_output=True,timeout=15,check=False)
-        if proc.returncode or len(proc.stdout)>64_000:raise ValueError()
-        status=json.loads(proc.stdout)
+        code,stdout,_=_read_cli(["claude","auth","status"],cwd=cwd,env=claude_env())
+        if code:raise ValueError()
+        status=json.loads(stdout)
         if (not isinstance(status,dict) or status.get("loggedIn") is not True
                 or status.get("authMethod")!="claude.ai" or status.get("apiProvider")!="firstParty"
                 or status.get("subscriptionType") not in CLAUDE_SUBSCRIPTIONS):
@@ -202,11 +243,10 @@ def claude_auth_check(*,cwd=None):
 
 def claude_flags_available(*,cwd=None):
     try:
-        p=subprocess.run(["claude","--help"],cwd=cwd,env=claude_env(),stdin=subprocess.DEVNULL,
-                         capture_output=True,timeout=15,check=False,text=True)
+        code,stdout,_=_read_cli(["claude","--help"],cwd=cwd,env=claude_env())
     except (OSError,subprocess.TimeoutExpired):
         return False
-    return p.returncode==0 and all(flag in p.stdout for flag in CLAUDE_FLAGS)
+    return code==0 and all(flag in stdout.decode(errors="replace") for flag in CLAUDE_FLAGS)
 
 def invoke_claude(config,root,tree,schema,prompt):
     """Restricted, read-only Claude Code adapter; tested only with offline fixtures.
@@ -229,12 +269,9 @@ def invoke_claude(config,root,tree,schema,prompt):
          "--max-turns",str(policy.max_turns),"--output-format","json","--json-schema",json.dumps(schema)]
     # Never pass source or prompt text in command arguments. Work only on the
     # disposable committed source snapshot and deny connector/execution tools.
-    with subprocess.Popen(cmd,cwd=tree,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                          start_new_session=True,env=claude_env()) as proc:
-        try:stdout,stderr=bounded_exchange(proc,prompt.encode(),config.timeout)
-        except BaseException:
-            terminate(proc)
-            raise
+    proc=subprocess.Popen(cmd,cwd=tree,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          start_new_session=True,env=claude_env())
+    stdout,stderr=bounded_exchange(proc,prompt.encode(),config.timeout)
     if proc.returncode:
         raise Pause("Claude execution, authentication or usage limit error; no automatic retry or fallback")
     if len(stdout)>1_000_000:raise ValueError("Claude result envelope exceeds size bound")

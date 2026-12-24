@@ -3,9 +3,11 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -139,6 +141,7 @@ class ProviderTests(unittest.TestCase):
                         providers={"claude":ProviderPolicy(True,True,True,4)})
 
     def tearDown(self):
+        self.doCleanups()
         self.env.stop();self.q.close();self.temp.cleanup()
 
     def mode(self,mode):
@@ -295,3 +298,120 @@ class ProviderTests(unittest.TestCase):
                 with self.assertRaises(Pause):bounded_exchange(proc,b"",5,stdout_limit=1024)
             finally:terminate(proc)
             self.assertIsNotNone(proc.returncode)
+
+    def child_command(self, *, leader_exits):
+        heartbeat=self.root/"child-heartbeat"
+        ready=self.root/"child-ready"
+        child='''
+import pathlib,signal,sys,time
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+heartbeat,ready=map(pathlib.Path,sys.argv[1:])
+ready.touch()
+deadline=time.monotonic()+15
+while time.monotonic()<deadline:
+    with heartbeat.open("ab") as stream:stream.write(b".")
+    time.sleep(.02)
+'''
+        leader='''
+import pathlib,subprocess,sys,time
+subprocess.Popen([sys.executable,"-c",sys.argv[1],sys.argv[2],sys.argv[3]],
+                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+deadline=time.monotonic()+5
+while not pathlib.Path(sys.argv[3]).exists():
+    if time.monotonic()>deadline:sys.exit(2)
+    time.sleep(.01)
+if sys.argv[4]=="wait":time.sleep(15)
+'''
+        return [sys.executable,"-c",leader,child,str(heartbeat),str(ready),
+                "exit" if leader_exits else "wait"],heartbeat
+
+    def child_fixture(self, *, leader_exits):
+        command,heartbeat=self.child_command(leader_exits=leader_exits)
+        proc=subprocess.Popen(command,
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              start_new_session=True)
+        def cleanup():
+            try:os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            proc.wait(timeout=5)
+            for stream in (proc.stdin,proc.stdout,proc.stderr):
+                if stream is not None:stream.close()
+        self.addCleanup(cleanup)
+        deadline=time.monotonic()+5
+        while not heartbeat.exists():
+            if time.monotonic()>deadline:self.fail("Synthetic child did not start")
+            time.sleep(.01)
+        return proc,heartbeat
+
+    def assert_child_stopped(self,heartbeat):
+        # A live heartbeat proves that the descendant retained execution after
+        # cleanup; no PID-state assumption or mocked signal can satisfy this.
+        first=heartbeat.read_bytes()
+        time.sleep(.15)
+        self.assertEqual(heartbeat.read_bytes(),first,"Provider child still running")
+
+    def test_termination_stops_child_even_when_leader_exits_on_term(self):
+        proc,heartbeat=self.child_fixture(leader_exits=False)
+        terminate(proc)
+        self.assertIsNotNone(proc.returncode)
+        self.assert_child_stopped(heartbeat)
+
+    def test_successful_leader_with_detached_stdio_child_is_rejected(self):
+        proc,heartbeat=self.child_fixture(leader_exits=True)
+        with self.assertRaises(Pause):bounded_exchange(proc,b"",5)
+        self.assert_child_stopped(heartbeat)
+
+    def test_child_failure_pauses_and_preserves_dispatch_after_restart(self):
+        self.enqueue("reviewer","orphan");self.enqueue("correctness","independent")
+        proc,heartbeat=self.child_fixture(leader_exits=True)
+        self.assertEqual(drain(self.q,self.cfg,lambda task:bounded_exchange(proc,b"",5),live=True),(1,"paused"))
+        self.assert_child_stopped(heartbeat)
+        self.q.close();self.q=Queue(self.cfg.state)
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(self.q.snapshot()["counts"],{"interrupted":1,"ready":1})
+        self.assertEqual(drain(self.q,self.cfg,lambda task:self.fail("unexpected dispatch"),live=True),(0,"paused"))
+
+    def test_second_interrupt_during_cleanup_keeps_restart_paused(self):
+        self.enqueue("reviewer","interrupted-cleanup");self.enqueue("correctness","independent")
+        command,heartbeat=self.child_command(leader_exits=False)
+        controller='''
+import subprocess,sys
+from pathlib import Path
+from kikiops.config import Config,Project,ROLES
+from kikiops.controller import drain
+from kikiops.providers import bounded_exchange
+from kikiops.store import Queue
+root=Path(sys.argv[1]);q=Queue(root/"state")
+cfg=Config(q.state,{"fixture":Project("fixture",root/"repo",None,"main",ROLES)},5,20,5,True)
+def runner(task):
+    worker=subprocess.Popen(sys.argv[2:],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,start_new_session=True)
+    (root/"worker-pid").write_text(str(worker.pid))
+    return bounded_exchange(worker,b"",10)
+drain(q,cfg,runner,live=True)
+q.close()
+'''
+        proc=subprocess.Popen([sys.executable,"-c",controller,str(self.root),*command],
+                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              start_new_session=True)
+        def cleanup():
+            if proc.poll() is None:proc.kill()
+            proc.wait(timeout=5)
+            pidfile=self.root/"worker-pid"
+            if pidfile.exists():
+                try:os.killpg(int(pidfile.read_text()),signal.SIGKILL)
+                except ProcessLookupError:pass
+            proc.stdout.close();proc.stderr.close()
+        self.addCleanup(cleanup)
+        deadline=time.monotonic()+5
+        while not heartbeat.exists():
+            if time.monotonic()>deadline:self.fail("Synthetic controller did not start worker")
+            time.sleep(.01)
+        proc.send_signal(signal.SIGINT)
+        time.sleep(.2)  # Interrupt the three-second TERM grace, not the exchange.
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=5)
+        self.q.close();self.q=Queue(self.cfg.state)
+        self.assertEqual(drain(self.q,self.cfg,lambda task:self.fail("unsafe restart dispatch"),live=True),(0,"paused"))
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(self.q.snapshot()["counts"],{"interrupted":1,"ready":1})

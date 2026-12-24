@@ -47,6 +47,8 @@ def parser():
     host=sub.add_parser("host-check",help="Read only local security metadata, no credentials or remote requests")
     host.add_argument("--state",type=Path,default=Path("~/.local/state/kikiops"),help="Explicit intended state directory; does not load config contents")
     host.add_argument("--check-filevault",action="store_true",help="Read macOS boot FileVault status only")
+    pilot=sub.add_parser("pilot",help="Exercise disposable Git workflow without models or remote services")
+    pilot.add_argument("--prepare",type=Path,help="Create new disabled local host pilot in a private directory")
     d=sub.add_parser("demo",help="Exercise isolated simulated queue, no AI or GitHub calls")
     d.add_argument("--state",default="~/.local/state/kikiops-demo")
     d.add_argument("--serve",action="store_true")
@@ -170,6 +172,9 @@ def main(argv=None):
     os.umask(0o077)
     a=parser().parse_args(argv)
     try:
+        if a.command=="pilot":
+            from .pilot import run
+            print(json.dumps(run(a.prepare),indent=2));return 0
         if a.command=="demo":return demo(a)
         if a.command=="doctor":return doctor(a)
         if a.command=="host-check":

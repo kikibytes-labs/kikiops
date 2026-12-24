@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.13.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.14.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Queue continuity and recovery
 
@@ -449,3 +449,24 @@ python3 scripts/verify_local.py --wheel
 ```
 
 The first command runs the public-file guard, local tests, CLI smoke and optional installed Node.js dashboard syntax check. The second also builds a wheel from **only** manifest-listed public files and installs it into a temporary directory, using already-installed pip/setuptools/wheel with `--no-index --no-deps --no-build-isolation`. If tooling is missing, it fails rather than downloading or installing tools; the regular source verification remains available. All staging and test data are temporary; no service, model login, agent invocation, GitHub Actions, production data or deployment is involved. The verifier filters inherited environment variables, but is not a sandbox; run only trusted source in a restricted account. Optional GnuPG tests report skips if GnuPG is unavailable. A passing local suite is not live-provider, real-account, target-OS or release certification. Linux verification was exercised; run the same command on the intended macOS host before relying on it. Native Windows execution is not certified.
+
+## Controlled integration pilot (no model calls)
+
+Run from source or an installed package:
+
+```sh
+python3 -m kikiops pilot
+```
+
+This creates a disposable real Git repository and queue, reproduces a synthetic defect and tests its proposed correction in an isolated snapshot, checks exact patch review handoffs and a local dependency candidate, and verifies that waiting work does not stop unrelated tasks. Both provider routes are exercised with deterministic injected responses, **not live Codex or Claude**. No network, hosted CI, repository publication, package manager, or real project state is used. Temporary data is removed on exit.
+
+To prepare a separate, persistent Mac host pilot, choose a new directory outside every checkout:
+
+```sh
+python3 -m kikiops pilot --prepare "$HOME/kikiops-host-pilot"
+python3 -m kikiops --config "$HOME/kikiops-host-pilot/pilot-config.json" provider-plan
+python3 -m kikiops --config "$HOME/kikiops-host-pilot/pilot-config.json" status
+python3 -m kikiops --config "$HOME/kikiops-host-pilot/pilot-config.json" host-check --state "$HOME/kikiops-host-pilot/state" --check-filevault
+```
+
+The generated configuration is disabled, contains only a local synthetic repo with no remote, and queues two read-only tasks. It cannot run models as generated. Do not enable live execution until the intended provider is installed, signed in under an existing eligible subscription, paid overage and credit purchases are disabled independently, and the host isolation requirements are satisfied. See the [local host security](docs/local-host-security.md) guidance. Verify login using `doctor --check-login` and/or `doctor --check-claude-login` for the selected provider; login is not billing verification. If only one provider has an eligible existing allowance, map both roles to that provider rather than enabling or buying another. Explicitly review the private config, enable `live_analysis` and the three approval flags for each selected provider only after verification, keep proposals/background disabled, and run one bounded `run --live` with the explicit pilot config. Never add `--sync`, `--watch` or `--background` to the host pilot. Stop on quota or auth errors. Review the two stored reports; successful synthetic execution is not independent reviewer authentication or production readiness.

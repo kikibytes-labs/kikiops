@@ -65,3 +65,5 @@ kikiops/dependency_paths.py
 tests/test_dependency_review.py
 kikiops/defects.py
 tests/test_defects.py
+kikiops/pilot.py
+tests/test_pilot.py

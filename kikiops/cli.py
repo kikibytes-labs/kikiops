@@ -51,7 +51,7 @@ def parser():
     pilot_mode=pilot.add_mutually_exclusive_group()
     pilot_mode.add_argument("--prepare",type=Path,help="Create new disabled local host pilot in a private directory")
     pilot_mode.add_argument("--run-prepared",type=Path,help="Explicitly dispatch only two prepared synthetic tasks once")
-    pilot.add_argument("--provider",choices=["mixed","codex","claude"],help="Provider routing for --prepare (default mixed)")
+    pilot.add_argument("--provider",choices=["mixed","codex","claude"],help="Provider routing for --prepare (default mixed); required explicit matching route for --run-prepared")
     pilot.add_argument("--acknowledge-existing-subscription",action="store_true")
     pilot.add_argument("--acknowledge-no-paid-overage",action="store_true")
     pilot.add_argument("--acknowledge-isolated-host",action="store_true")
@@ -202,13 +202,13 @@ def main(argv=None):
             from .pilot import run, run_prepared
             flags=(a.acknowledge_existing_subscription,a.acknowledge_no_paid_overage,a.acknowledge_isolated_host)
             if a.run_prepared is not None:
-                if a.provider is not None:raise ValueError("Provider routing is pinned at pilot preparation")
+                if a.provider is None:raise ValueError("--run-prepared requires an explicit matching --provider")
                 previous=signal.signal(signal.SIGTERM,stop_signal)
-                try:report=run_prepared(a.run_prepared,existing_subscription=flags[0],no_paid_overage=flags[1],isolated_host=flags[2])
+                try:report=run_prepared(a.run_prepared,provider=a.provider,existing_subscription=flags[0],no_paid_overage=flags[1],isolated_host=flags[2])
                 finally:signal.signal(signal.SIGTERM,previous)
                 print(json.dumps(report,indent=2));return 0 if report["status"]=="reports_received" else 1
             if any(flags) or (a.provider is not None and a.prepare is None):
-                raise ValueError("Acknowledgments only apply to --run-prepared; provider selection only to --prepare")
+                raise ValueError("Acknowledgments only apply to --run-prepared; provider selection only to --prepare or --run-prepared")
             print(json.dumps(run(a.prepare,provider=a.provider or "mixed"),indent=2));return 0
         if a.command=="demo":return demo(a)
         if a.command=="doctor":return doctor(a)

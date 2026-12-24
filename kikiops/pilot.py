@@ -214,13 +214,16 @@ def run(destination=None,*,provider="mixed"):
     try:
         for role in HOST_ROLES:
             q.enqueue("pilot",role,"pilot-"+role,"P2",HOST_TITLE,{"kind":"manual","head":base})
+        # Write the binding last: incomplete preparations cannot be executed.
+        with q.transaction():
+            q.control("host_pilot_binding",json.dumps({"provider":provider,"head":base},sort_keys=True))
     finally:q.close()
     return {"prepared":True,"config":str(config),"state":str(cfg.state),"head":base,"provider":provider,
             "ready_tasks":2,"live_enabled":False,"live_model_calls":0,"github_writes":0,"hosted_ci_runs":0,
             "next_step":"Verify existing subscription allowance, disabled paid overage and isolated host before explicit live opt-in."}
 
 
-def run_prepared(destination,*,existing_subscription=False,no_paid_overage=False,isolated_host=False,
+def run_prepared(destination,*,provider=None,existing_subscription=False,no_paid_overage=False,isolated_host=False,
                  adapter_resolver=None):
     """One bounded, explicit CLI pilot against only built-in synthetic source.
 
@@ -229,6 +232,8 @@ def run_prepared(destination,*,existing_subscription=False,no_paid_overage=False
     """
     if not all(v is True for v in (existing_subscription,no_paid_overage,isolated_host)):
         raise ValueError("Explicit subscription, disabled paid overage and isolated host acknowledgments required")
+    if provider not in HOST_CHOICES:
+        raise ValueError("Explicit prepared pilot provider required (mixed, codex or claude)")
     if os.getuid()==0 or os.getgid()==0:
         raise ValueError("Pilot requires an unprivileged dedicated account")
     root=Path(destination).expanduser().absolute()
@@ -241,11 +246,12 @@ def run_prepared(destination,*,existing_subscription=False,no_paid_overage=False
         raise ValueError("Prepared synthetic Git repository required")
     path=root/"pilot-config.json"
     raw=json.loads(read_private(path,128_000))
-    choices=[p for p in HOST_CHOICES if json.dumps(raw,sort_keys=True)==json.dumps(_host_config(root,p),sort_keys=True)]
-    if len(choices)!=1:raise ValueError("Prepared pilot config differs from the disabled generated fixture")
+    expected=_host_config(root,provider)
+    if json.dumps(raw,sort_keys=True)!=json.dumps(expected,sort_keys=True):
+        raise ValueError("Prepared pilot config differs from the disabled generated fixture for the selected provider")
     # Use only the independently constructed fixture binding. Do not re-read
     # the config after comparison and allow a changed file to redirect state.
-    mapping=_host_config(root,choices[0])["projects"][0]["role_providers"]
+    mapping=expected["projects"][0]["role_providers"]
     cfg=Config(root/"state",{"pilot":Project("pilot",repo,None,"main",HOST_ROLES,role_providers=mapping)},
                2,120,60,False,daily_max_jobs=2,providers={name:ProviderPolicy() for name in set(mapping.values())})
     head=_fixture_head(repo)
@@ -258,6 +264,8 @@ def run_prepared(destination,*,existing_subscription=False,no_paid_overage=False
         with q.transaction():
             if q.control("host_pilot_attempted") is not None:
                 raise ValueError("Prepared pilot already attempted; inspect reports, do not retry it")
+            if q.control("host_pilot_binding")!=json.dumps({"provider":provider,"head":head},sort_keys=True):
+                raise ValueError("Prepared pilot provider or fixture binding differs; prepare a new fixture")
             rows=q.db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
             if (len(rows)!=2 or {r["role"] for r in rows}!=set(HOST_ROLES)
                     or any(r["status"]!="ready" or r["result"] is not None or not _matches_task(r,head) for r in rows)
@@ -288,7 +296,7 @@ def run_prepared(destination,*,existing_subscription=False,no_paid_overage=False
         count,reason=drain(q,authorized,guarded,live=True)
         rows=q.db.execute("SELECT id,status,result FROM tasks ORDER BY id").fetchall()
         reports=sum(r["id"] in ids and r["status"] in ("complete","waiting_ci","waiting_owner") and r["result"] is not None for r in rows)
-        return {"pilot_attempted":True,"provider":choices[0],"processed_tasks":count,"dispatch_reservations":q.usage_count(),
+        return {"pilot_attempted":True,"provider":provider,"processed_tasks":count,"dispatch_reservations":q.usage_count(),
                 "structured_reports":reports,"stop_reason":reason,"status":"reports_received" if reports==2 else "incomplete",
                 "provider_mode":"configured_cli" if adapter_resolver is None else "injected_fixture",
                 "disk_config_live_enabled":False,"github_writes":0,"hosted_ci_runs":0,

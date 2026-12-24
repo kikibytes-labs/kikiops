@@ -60,3 +60,4 @@ docs/agent-adapters.md
 tests/test_continuity.py
 kikiops/dependencies.py
 tests/test_dependencies.py
+scripts/verify_local.py

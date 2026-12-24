@@ -2,7 +2,7 @@
 
 Local-first software engineering orchestration with a durable, priority-ordered work queue.
 
-KikiOps is a **0.11.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
+KikiOps is a **0.11.1 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
 ## Queue continuity and recovery
 
@@ -376,3 +376,14 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 3. **Later:** independently verified credential separation, an isolated merge broker with fresh exact-head/current-base/relevant-CI gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.
+
+## Repeatable local verification (no GitHub Actions)
+
+From the trusted source checkout, with Python 3.12 or newer already installed:
+
+```sh
+python3 scripts/verify_local.py
+python3 scripts/verify_local.py --wheel
+```
+
+The first command runs the public-file guard, local tests, CLI smoke and optional installed Node.js dashboard syntax check. The second also builds a wheel from **only** manifest-listed public files and installs it into a temporary directory, using already-installed pip/setuptools/wheel with `--no-index --no-deps --no-build-isolation`. If tooling is missing, it fails rather than downloading or installing tools; the regular source verification remains available. All staging and test data are temporary; no service, model login, agent invocation, GitHub Actions, production data or deployment is involved. The verifier filters inherited environment variables, but is not a sandbox; run only trusted source in a restricted account. Optional GnuPG tests report skips if GnuPG is unavailable. A passing local suite is not live-provider, real-account, target-OS or release certification. Linux verification was exercised; run the same command on the intended macOS host before relying on it. Native Windows execution is not certified.

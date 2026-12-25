@@ -99,6 +99,14 @@ def parser():
         continuation.add_argument("--regression-file",action="append",required=True)
         continuation.add_argument("--max-object-mb",type=int,default=1024)
         if command=="enroll-correction-continuation":continuation.add_argument("--approve-digest",required=True)
+    for command in ("publication-continuation-plan","enroll-publication-continuation"):
+        publication=sub.add_parser(command,help="Explicit defect publication outbox enrollment; no remote writes")
+        publication.add_argument("author_task",type=int)
+        publication.add_argument("--regression-check",required=True)
+        publication.add_argument("--assertion-marker",required=True)
+        if command=="enroll-publication-continuation":publication.add_argument("--approve-digest",required=True)
+    publication=sub.add_parser("export-publication",help="Recheck an enrolled private outbox entry for the operator-side publisher")
+    publication.add_argument("author_task",type=int)
     for command in ("correction-validation-plan","queue-correction-validation"):
         candidate=sub.add_parser(command,help="Preview or queue approved validation of an existing private correction candidate")
         candidate.add_argument("project");candidate.add_argument("author_task",type=int)
@@ -120,6 +128,8 @@ def parser():
     spending=pub.add_mutually_exclusive_group(required=True)
     spending.add_argument("--acknowledge-ci-cost",action="store_true")
     spending.add_argument("--no-hosted-ci",action="store_true")
+    hostpub=sub.add_parser("publish-enrolled",help="Host-only publication of one explicitly enrolled, validated correction")
+    hostpub.add_argument("host_config",type=Path)
     sub.add_parser("sync",help="Ingest current GitHub PR and opted-in issue evidence without mutations")
     sub.add_parser("service-plan",help="Generate (do not install or start) a macOS LaunchAgent")
     run=sub.add_parser("run",help="Run queued live analysis only when explicitly enabled")
@@ -257,6 +267,10 @@ def main(argv=None):
             if any(flags) or (a.provider is not None and a.prepare is None):
                 raise ValueError("Acknowledgments only apply to --run-prepared; provider selection only to --prepare or --run-prepared")
             print(json.dumps(run(a.prepare,provider=a.provider or "mixed"),indent=2));return 0
+        if a.command=="publish-enrolled":
+            from .publisher import run_enrolled
+            print(json.dumps(run_enrolled(a.host_config),sort_keys=True))
+            return 0
         if a.command=="demo":return demo(a)
         if a.command=="doctor":return doctor(a)
         if a.command=="host-check":
@@ -435,6 +449,20 @@ def main(argv=None):
                         if a.command=="enroll-correction-continuation":
                             result={"enrolled":enroll_continuation(q,cfg,result["plan"],a.approve_digest),
                                     "author_task":a.author_task,"publication_authorized":False}
+                finally:signal.signal(signal.SIGTERM,previous)
+                print(json.dumps(result,indent=2))
+            elif a.command in ("publication-continuation-plan","enroll-publication-continuation","export-publication"):
+                from .correction import publication_plan,enroll_publication,publication_export
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    with controller_lock(cfg.state):
+                        if a.command=="export-publication":result=publication_export(q,cfg,a.author_task)
+                        else:
+                            result=publication_plan(q,cfg,a.author_task,regression_check=a.regression_check,
+                                                    assertion_marker=a.assertion_marker)
+                            if a.command=="enroll-publication-continuation":
+                                result={"enrolled":enroll_publication(q,cfg,result["plan"],a.approve_digest),
+                                        "author_task":a.author_task,"remote_writes":False}
                 finally:signal.signal(signal.SIGTERM,previous)
                 print(json.dumps(result,indent=2))
             elif a.command=="prepare-correction":

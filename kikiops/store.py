@@ -60,6 +60,10 @@ class Queue:
           author_task INTEGER PRIMARY KEY, approval TEXT NOT NULL, status TEXT NOT NULL,
           result TEXT, updated REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS correction_publications (
+          author_task INTEGER PRIMARY KEY, approval TEXT NOT NULL, status TEXT NOT NULL,
+          result TEXT, updated REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS executions (
           id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, provider TEXT,
@@ -164,6 +168,14 @@ class Queue:
                     self.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?",
                                     (status,json.dumps(result),time.time(),row["author_task"]))
                     self.event("correction_continuation","Inspection cleanup acknowledged; recheck exact approval",row["author_task"])
+                rows=self.db.execute("SELECT author_task,result FROM correction_publications WHERE status='inspection_interrupted'").fetchall()
+                for row in rows:
+                    result=json.loads(row["result"]);status=result.pop("resume_status")
+                    if status not in ("enrolled","ready"):
+                        raise ValueError("Invalid interrupted publication inspection")
+                    self.db.execute("UPDATE correction_publications SET status=?,result=?,updated=? WHERE author_task=?",
+                                    (status,json.dumps(result),time.time(),row["author_task"]))
+                    self.event("correction_publication","Inspection cleanup acknowledged; recheck publication evidence",row["author_task"])
             self.control("recovery_pending","0")
             self.control("pause_reason","")
             self.control("paused","0")

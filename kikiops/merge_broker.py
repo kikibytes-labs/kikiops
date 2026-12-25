@@ -302,10 +302,14 @@ class LimaBridge:
         env={k:os.environ[k] for k in ('HOME','USER','LOGNAME','PATH','TMPDIR','LANG','LC_ALL') if k in os.environ}
         try:result=subprocess.run(command,input=data,capture_output=True,env=env,timeout=90)
         except (OSError,subprocess.TimeoutExpired):raise RuntimeError('VM bridge outcome unknown; retain durable host intent') from None
-        if result.returncode or len(result.stdout)>20_000:raise RuntimeError('VM bridge unavailable; inspect privately')
+        limit=402_000 if request.get('action')=='publication' else 20_000
+        if result.returncode or len(result.stdout)>limit:raise RuntimeError('VM bridge unavailable; inspect privately')
         try:return json.loads(result.stdout)
         except ValueError:raise RuntimeError('Invalid bounded bridge response') from None
 
+    def publication(self,author_task):return self.call({'action':'publication','author_task':author_task})
+    def ack_publication(self,author_task,approval_digest,receipt):
+        return self.call({'action':'publication_ack','author_task':author_task,'approval_digest':approval_digest,'receipt':receipt})
     def next(self):return self.call({'action':'next'})
     def claim(self,envelope,claim):
         return self.call({'action':'claim','operation_id':envelope['operation_id'],'digest':digest(envelope),'claim_id':claim})
@@ -320,6 +324,19 @@ def bridge_request(queue,config,project,request):
     integration.initialize(queue)
     if not isinstance(request,dict):raise ValueError('Invalid fixed bridge request')
     action=request.get('action')
+    if action=='publication_ack' and set(request)=={'action','author_task','approval_digest','receipt'}:
+        from .correction import ack_publication
+        integer(request['author_task'],1,2**63-1,'author_task')
+        row=queue.db.execute('SELECT project FROM tasks WHERE id=?',(request['author_task'],)).fetchone()
+        if not row or row['project']!=project.name:raise ValueError('Exact enrolled publication project required')
+        return ack_publication(queue,request['author_task'],request['approval_digest'],request['receipt'])
+    if action=='publication' and set(request)=={'action','author_task'}:
+        from .store import controller_lock
+        from .correction import publication_export
+        integer(request['author_task'],1,2**63-1,'author_task')
+        row=queue.db.execute('SELECT project FROM tasks WHERE id=?',(request['author_task'],)).fetchone()
+        if not row or row['project']!=project.name:raise ValueError('Exact enrolled publication project required')
+        with controller_lock(config.state):return publication_export(queue,config,request['author_task'])
     if action=='next' and set(request)=={'action'}:
         row=queue.db.execute("""SELECT o.envelope FROM merge_operations o JOIN merge_train t ON t.id=o.ticket_id
             WHERE o.status='ready' AND t.status='reserved' AND t.revision=o.revision AND t.repository=? AND t.target=?

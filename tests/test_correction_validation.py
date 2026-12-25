@@ -19,6 +19,26 @@ from kikiops.local_validation import run_local,validate_plan,digest
 from kikiops.store import Queue
 from kikiops import correction,validation_queue
 
+class AssertionClassificationTests(unittest.TestCase):
+    def test_machine_matcher_failure_excludes_runtime_printed_and_truncated_records(self):
+        # package:test JSON protocol 0.1.1, as used by flutter --machine.
+        events=[{'type':'start','protocolVersion':'0.1.1'},
+                {'type':'testStart','test':{'id':1,'name':'cache contract'}},
+                {'type':'error','testID':1,'isFailure':True,'error':'Expected: null\n  Actual: <value>'},
+                {'type':'testDone','testID':1,'result':'failure'},
+                {'type':'done','success':False}]
+        encode=lambda rows:'\n'.join(json.dumps(event) for event in rows)
+        self.assertTrue(correction._assertion_failure(encode(events),'Expected: null'))
+        for changed in (
+                [*events[:2],dict(events[2],isFailure=False),*events[3:]],
+                [*events[:2],dict(events[2],type='print'),*events[3:]],
+                [*events[:2],dict(events[2],error='RuntimeError: Expected: null'),*events[3:]],
+                [*events[:2],events[2],events[2],*events[3:]],
+                [*events[:1],dict(events[1],test=3),*events[2:]],
+                events[1:],events[:-1]):
+            self.assertFalse(correction._assertion_failure(encode(changed),'Expected: null'))
+        self.assertFalse(correction._assertion_failure(encode(events)[1:],'Expected: null'))
+
 class FixtureExecutor:
     def __init__(self,plan,root):self.plan=plan
     def fingerprint(self):return {'fixture':'trusted-python-subprocess-v1'}
@@ -178,6 +198,170 @@ class CorrectionValidationTests(unittest.TestCase):
             with self.subTest(variant=variant),self.assertRaises(ValueError):self.enqueue(variant)
 
 
+    def validated_continuation(self):
+        preview=correction.continuation_plan(self.q,self.cfg,'fixture',self.author,['test_core.py'])
+        correction.enroll_continuation(self.q,self.cfg,preview['plan'],preview['plan_digest'])
+        correction.advance_continuations(self.q,self.cfg)
+        drain(self.q,self.cfg,lambda task:self.fail('no model expected'),
+              local_runner=self.run_task,local_only=True)
+        correction.advance_continuations(self.q,self.cfg)
+        return dict(self.q.db.execute('SELECT * FROM correction_continuations WHERE author_task=?',(self.author,)).fetchone())
+
+    def correction_bundle(self,**kwargs):
+        from kikiops.publisher import prepare_correction_bundle
+        return prepare_correction_bundle(self.q,self.cfg,self.author,regression_check='regression',
+            assertion_marker='AssertionError',local=self.local,**kwargs)
+
+    def test_defect_publication_requires_actual_red_and_current_full_green(self):
+        from kikiops.publisher import verify_bundle,prepare_bundle
+        row=self.validated_continuation()
+        self.assertEqual(row['status'],'validation_finished')
+        with self.assertRaises(ValueError):prepare_bundle(self.q,self.cfg,self.author,no_hosted_ci=True)
+        bundle=self.correction_bundle()
+        plan=verify_bundle(bundle,bundle['plan_sha256'])
+        self.assertEqual(plan['format'],3)
+        self.assertEqual(plan['correction']['regression_candidate'],self.prepared['regression_candidate'])
+        self.assertEqual(plan['correction']['correction_candidate'],self.prepared['correction_candidate'])
+        self.assertNotIn('output_tail',json.dumps(plan))
+        self.assertEqual(plan['correction']['review_execution'],self.q.db.execute(
+            "SELECT id FROM executions WHERE task_id=?",(plan['review_task'],)).fetchone()[0])
+        self.assertEqual(self.q.usage_count(),2)
+        self.assertEqual(self.q.local_usage_count(),2)
+
+    def test_defect_publication_rejects_wrong_failure_and_cleanup_unknown(self):
+        from kikiops.publisher import prepare_correction_bundle
+        self.validated_continuation()
+        with self.assertRaisesRegex(ValueError,'regression'):
+            prepare_correction_bundle(self.q,self.cfg,self.author,regression_check='regression',
+                assertion_marker='a failure that was never observed',local=self.local)
+        receipts=[p for p in (self.q.state/'validation').glob('*.json') if p.name!='active.json']
+        red=next(p for p in receipts if json.loads(p.read_text())['status']=='failed')
+        record=json.loads(red.read_text());record['cleanup_confirmed']=False
+        red.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError,'regression'):self.correction_bundle()
+
+    def test_defect_publication_rejects_expired_green_and_changed_policy(self):
+        self.validated_continuation()
+        green=next(p for p in (self.q.state/'validation').glob('*.json')
+                   if json.loads(p.read_text()).get('status')=='passed')
+        record=json.loads(green.read_text());record['finished_at']=time.time()-7200
+        green.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError,'current.*validation'):self.correction_bundle()
+        self.plan_path.write_text(json.dumps(dict(self.plan,environment_epoch='changed')))
+        with self.assertRaises(ValueError):self.correction_bundle()
+
+    def test_defect_publication_does_not_accept_unenrolled_or_unfinished_work(self):
+        with self.assertRaisesRegex(ValueError,'continuation'):self.correction_bundle()
+        preview=correction.continuation_plan(self.q,self.cfg,'fixture',self.author,['test_core.py'])
+        correction.enroll_continuation(self.q,self.cfg,preview['plan'],preview['plan_digest'])
+        with self.assertRaisesRegex(ValueError,'continuation'):self.correction_bundle()
+
+
+    def test_incidental_assertion_text_is_not_regression_proof(self):
+        original=correction.proposal.build_patch
+        def runtime_error_patch(originals,response):
+            changed=dict(response)
+            changed['changes']=[dict(c,replacement=('from core import value\n'
+                'if value == 1:\n'
+                '    raise RuntimeError("AssertionError occurred while preparing test fixture")\n'
+                'assert value == 2\n')) if c['path']=='test_core.py' else c for c in response['changes']]
+            return original(originals,changed)
+        case=CorrectionValidationTests()
+        try:
+            with patch.object(correction.proposal,'build_patch',side_effect=runtime_error_patch):case.setUp()
+            case.validated_continuation()
+            with self.assertRaisesRegex(ValueError,'regression'):case.correction_bundle()
+        finally:case.doCleanups()
+
+    def test_multiline_runtime_error_cannot_become_assertion_proof(self):
+        original=correction.proposal.build_patch
+        def runtime_error_patch(originals,response):
+            changed=dict(response)
+            source='from core import value\nif value == 1:\n    raise RuntimeError("fixture failed\\nAssertionError")\nassert value == 2\n'
+            changed['changes']=[dict(c,replacement=source) if c['path']=='test_core.py' else c for c in response['changes']]
+            return original(originals,changed)
+        case=CorrectionValidationTests()
+        try:
+            with patch.object(correction.proposal,'build_patch',side_effect=runtime_error_patch):case.setUp()
+            case.validated_continuation()
+            with self.assertRaisesRegex(ValueError,'regression'):case.correction_bundle()
+        finally:case.doCleanups()
+
+    def test_revocation_during_publication_export_is_rejected(self):
+        self.validated_continuation();self.enroll_publication()
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        def revoke_after_read(*args,**kwargs):
+            result=self.local(*args,**kwargs)
+            self.plan_path.write_text(json.dumps(dict(self.plan,enabled=False)))
+            return result
+        with self.assertRaises(ValueError):
+            correction.publication_export(self.q,self.cfg,self.author,local=revoke_after_read)
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0],'blocked')
+
+    def enroll_publication(self):
+        preview=correction.publication_plan(self.q,self.cfg,self.author,
+            regression_check='regression',assertion_marker='AssertionError')
+        correction.enroll_publication(self.q,self.cfg,preview['plan'],preview['plan_digest'])
+        return preview
+
+    def test_publication_continuation_is_explicit_durable_and_rechecks_evidence(self):
+        self.validated_continuation()
+        before=(self.q.usage_count(),self.q.local_usage_count())
+        preview=self.enroll_publication()
+        self.assertFalse(correction.enroll_publication(self.q,self.cfg,preview['plan'],preview['plan_digest']))
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        exported=correction.publication_export(self.q,self.cfg,self.author,local=self.local)
+        self.assertEqual(exported['controller_id'],self.q.control('controller_id'))
+        self.assertEqual(exported['approval_digest'],preview['plan_digest'])
+        self.assertEqual(exported['bundle']['plan']['format'],3)
+        state=self.q.state;self.q.close();self.q=Queue(state);self.addCleanup(self.q.close)
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        self.assertEqual(correction.publication_export(self.q,self.cfg,self.author,local=self.local),exported)
+        self.assertEqual((self.q.usage_count(),self.q.local_usage_count()),before)
+        self.q.withdraw_proposal(self.author)
+        with self.assertRaises(ValueError):correction.publication_export(self.q,self.cfg,self.author,local=self.local)
+
+    def test_publication_receipt_survives_restart_and_cannot_authorize_another_send(self):
+        self.validated_continuation();preview=self.enroll_publication()
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        exported=correction.publication_export(self.q,self.cfg,self.author,local=self.local)
+        receipt={'state':'draft_created','plan_sha256':exported['bundle']['plan_sha256'],
+                 'number':17,'head':'3'*40,'base':self.base}
+        ack=lambda value:correction.ack_publication(self.q,self.author,preview['plan_digest'],value)
+        self.assertEqual(ack(receipt),receipt)
+        state=self.q.state;self.q.close();self.q=Queue(state);self.addCleanup(self.q.close)
+        self.assertEqual(ack(receipt),receipt)
+        with self.assertRaises(ValueError):ack(dict(receipt,head='4'*40))
+        with self.assertRaises(ValueError):correction.publication_export(self.q,self.cfg,self.author,local=self.local)
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0],'published')
+
+    def test_blocked_publication_cannot_be_acknowledged_or_exported(self):
+        self.validated_continuation();preview=self.enroll_publication()
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        exported=correction.publication_export(self.q,self.cfg,self.author,local=self.local)
+        self.q.db.execute("UPDATE correction_publications SET status='blocked'")
+        receipt={'state':'draft_created','plan_sha256':exported['bundle']['plan_sha256'],
+                 'number':17,'head':'3'*40,'base':self.base}
+        with self.assertRaises(ValueError):correction.ack_publication(self.q,self.author,preview['plan_digest'],receipt)
+        with self.assertRaises(ValueError):correction.publication_export(self.q,self.cfg,self.author,local=self.local)
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0],'blocked')
+
+    def test_unenrolled_validation_never_exports_and_interrupted_inspection_pauses(self):
+        self.validated_continuation()
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        self.assertEqual(self.q.db.execute('SELECT count(*) FROM correction_publications').fetchone()[0],0)
+        self.enroll_publication()
+        with patch.object(correction,'publication_evidence',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+            correction.advance_publications(self.q,self.cfg,local=self.local)
+        correction.recover_continuations(self.q,self.cfg)
+        self.assertEqual(self.q.control('recovery_pending'),'1')
+        self.assertEqual(self.q.control('paused'),'1')
+        with self.assertRaises(ValueError):self.q.resume()
+        self.q.resume(acknowledge_recovery=True)
+        correction.advance_publications(self.q,self.cfg,local=self.local)
+        self.assertEqual(correction.publication_export(self.q,self.cfg,self.author,local=self.local)['bundle']['plan']['format'],3)
+
+
 CLI_INSPECTION_CHILD = r'''
 import subprocess,sys
 from pathlib import Path
@@ -197,7 +381,13 @@ def inspection(*args,**kwargs):
 validation_queue.preview_correction_validation=inspection
 validation_queue.enqueue_correction_validation=inspection
 correction.continuation_plan=inspection
+correction.publication_plan=inspection
+correction.publication_export=inspection
 args=[command,'fixture','1','--regression-file','test.py']
+if command in ('publication-continuation-plan','enroll-publication-continuation'):
+ args=[command,'1','--regression-check','regression','--assertion-marker','AssertionError']
+if command=='export-publication':args=[command,'1']
+if command=='enroll-publication-continuation':args+=['--approve-digest','2'*64]
 if command in ('correction-validation-plan','queue-correction-validation'):
  args+=['--preparation-digest','1'*64,'--variant','correction']
 if command=='queue-correction-validation':args+=['--approve-plan-digest','2'*64]
@@ -208,7 +398,8 @@ raise SystemExit(cli.main(args))
 class CorrectionCliCancellationTests(unittest.TestCase):
     def test_sigterm_reaps_inspection_process_for_all_commands(self):
         for command in ('correction-validation-plan','queue-correction-validation',
-                        'correction-continuation-plan','enroll-correction-continuation'):
+                        'correction-continuation-plan','enroll-correction-continuation',
+                        'publication-continuation-plan','enroll-publication-continuation','export-publication'):
             with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);child_pid=None
                 process=subprocess.Popen([sys.executable,'-c',CLI_INSPECTION_CHILD,tmp,command],

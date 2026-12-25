@@ -72,8 +72,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         return stop("intake quota blocked")
                     next_sync=time.monotonic()+config.poll_seconds
                 if local_limit is not None and (live or local_only):
-                    from .correction import advance_continuations
+                    from .correction import advance_continuations,advance_publications
                     advance_continuations(queue,config)
+                    advance_publications(queue,config)
                     if queue.control("paused")=="1":return stop("paused")
                 task=queue.claim(config.daily_max_jobs if live else None,local_limit=local_limit,model_allowed=not local_only)
                 if task is None:

@@ -424,6 +424,111 @@ def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_o
         raise ValueError("Correction storage or evidence unavailable; inspect privately before retry") from None
 
 
+
+def _assertion_failure(output,marker):
+    """Recognize a terminal Python assertion or one Flutter machine matcher failure.
+
+    Test print events cannot become machine error events. Truncated, malformed,
+    incidental output and fixture/runtime exceptions fail closed.
+    """
+    import re
+    if not isinstance(output,str):return False
+    lines=output.splitlines()
+    header="Traceback (most recent call last):"
+    if re.fullmatch(r"AssertionError(?:: .+)?",marker) and lines.count(header)==1:
+        # The exception record is the first unindented line after the stack.
+        # A runtime exception's multiline message may end with AssertionError.
+        stack=lines[lines.index(header)+1:]
+        record=next((index for index,line in enumerate(stack) if line and not line[0].isspace()),None)
+        if (record is not None and record>0 and stack[record]==marker
+                and record==len(stack)-1 and stack[0].startswith('  File "')):return True
+    try:events=[json.loads(line) for line in lines if line.strip()]
+    except ValueError:return False
+    if not events or any(not isinstance(event,dict) for event in events):return False
+    errors=[event for event in events if event.get("type")=="error"]
+    starts=[event for event in events if event.get("type")=="start"]
+    done=[event for event in events if event.get("type")=="done"]
+    if (len(errors)!=1 or len(starts)!=1 or starts[0].get("protocolVersion")!="0.1.1"
+            or len(done)!=1 or done[0].get("success") is not False or events[-1]!=done[0]):return False
+    error=errors[0];test=error.get("testID")
+    if (type(test) is not int or error.get("isFailure") is not True or not isinstance(error.get("error"),str)
+            or marker not in error["error"].splitlines()):return False
+    started=[e for e in events if e.get("type")=="testStart" and isinstance(e.get("test"),dict) and e["test"].get("id")==test]
+    finished=[e for e in events if e.get("type")=="testDone" and e.get("testID")==test]
+    return (len(started)==1 and len(finished)==1 and finished[0].get("result")=="failure"
+            and not any(e.get("type")=="testDone" and e.get("result") in ("failure","error")
+                        and e.get("testID")!=test for e in events))
+
+
+def publication_evidence(queue,config,author_task,regression_check,assertion_marker,*,local=None):
+    """Verify observed red/green receipts; never execute tests or infer merge authority."""
+    from dataclasses import replace
+    from . import local_validation as validation
+    from .validation_queue import project_plan,compact
+    if (not isinstance(regression_check,str) or not isinstance(assertion_marker,str)
+            or not 1<=len(assertion_marker.encode())<=200 or '\n' in assertion_marker or '\r' in assertion_marker):
+        raise ValueError('Explicit bounded regression check and assertion marker required')
+    row=queue.db.execute('SELECT * FROM correction_continuations WHERE author_task=?',(author_task,)).fetchone()
+    if not row or row['status']!='validation_finished':
+        raise ValueError('Completed explicitly enrolled correction continuation required')
+    approved=json.loads(row['approval']);result=json.loads(row['result'])
+    project=_current_continuation(queue,config,approved)
+    initial_evidence,_=_evidence(queue,config,project,author_task,approved['regression_paths'])
+    prepared=inspect_candidates(queue,config,project,author_task,approved['regression_paths'],
+        result['preparation_digest'],max_object_mb=approved['max_object_mb'])
+    plan=project_plan(config,project)
+    if regression_check not in {check['name'] for check in plan['checks']}:
+        raise ValueError('Unknown approved regression check')
+    observed={}
+    for variant in ('regression','correction'):
+        task=_continuation_job(queue,config,approved,result,variant)
+        payload=json.loads(task['payload'])
+        report=json.loads(task['result'] or '{}').get('local_validation')
+        observed[variant]=compact(report,plan,project,payload['candidate'],payload['base'],evidence_only=False)
+    candidate_project=replace(project,path=Path(prepared['path']))
+    green=compact((local or validation.run_local)(candidate_project,config.state,plan,
+        prepared['correction_candidate'],prepared['base'],evidence_only=True),plan,candidate_project,
+        prepared['correction_candidate'],prepared['base'],evidence_only=True)
+    if (green['status']!='full_passed' or not green['includes_supplied_base']
+            or observed['correction']['status']!='full_passed'
+            or green['environment_digest']!=observed['correction']['environment_digest']):
+        raise ValueError('Full current correction validation required')
+    red=observed['regression']
+    failures=[item for item in red['checks'] if item['status']!='passed']
+    if (len(failures)!=1 or failures[0]['name']!=regression_check or failures[0]['status']!='failed'
+            or red['environment_digest']!=green['environment_digest']):
+        raise ValueError('Exactly the approved regression assertion must fail')
+    failed=failures[0]
+    receipt=validation.read_receipt(config.state/'validation',failed['receipt'])
+    context={'schema':validation.SCHEMA,'validator_version':validation.__version__,'project':project.name,
+             'repository':project.repository,'checkout':str(candidate_project.path.resolve()),
+             'candidate':prepared['regression_candidate'],'base':prepared['base'],
+             'plan_digest':validation.digest(plan)}
+    now=time.time()
+    if (not receipt or any(receipt.get(k)!=v for k,v in context.items())
+            or receipt.get('check')!=regression_check or receipt.get('status')!='failed'
+            or type(receipt.get('exit_code')) is not int or receipt['exit_code']!=1
+            or receipt.get('cleanup_confirmed') is not True
+            or not _assertion_failure(receipt.get('output_tail'),assertion_marker)
+            or type(receipt.get('finished_at')) not in (int,float)
+            or not 0<=now-receipt['finished_at']<=plan['cache_hours']*3600
+            or receipt['finished_at']!=failed.get('finished_at')
+            or validation.digest(receipt.get('environment'))!=green['environment_digest']
+            or failed['receipt']!=validation.digest({**context,'environment':receipt.get('environment'),'check':regression_check})
+            or next(item['finished_at'] for item in green['checks'] if item['name']==regression_check)<receipt['finished_at']):
+        raise ValueError('Exact current regression assertion and confirmed cleanup required')
+    evidence,_=_evidence(queue,config,project,author_task,approved['regression_paths'])
+    _current_continuation(queue,config,approved)
+    if evidence!=initial_evidence or project_plan(config,project)!=plan:
+        raise ValueError('Publication authority changed during regression evidence inspection')
+    return {'schema':1,'preparation_digest':result['preparation_digest'],
+            'regression_candidate':prepared['regression_candidate'],'correction_candidate':prepared['correction_candidate'],
+            'correction_tree':prepared['correction_tree'],'regression_check':regression_check,
+            'regression_receipt_digest':validation.digest(receipt),'validation_digest':validation.digest(green),
+            'author_execution':evidence['author_execution'],'review_execution':evidence['review_execution'],
+            'expires_at':int(min(receipt['finished_at'],*(c['finished_at'] for c in green['checks']))+plan['cache_hours']*3600)}
+
+
 def continuation_plan(queue,config,project_name,author_task,regression_paths,*,max_object_mb=1024):
     """Bind one operator-authorized author task to bounded local continuation."""
     from .store import task_input_digest
@@ -517,6 +622,9 @@ def _continuation_job(queue,config,approved,result,variant):
 
 def recover_continuations(queue,config):
     """Reconcile interrupted inspection/preparation before ANY dispatch."""
+    for row in queue.db.execute("SELECT * FROM correction_publications WHERE status='inspecting'").fetchall():
+        queue.pause("Interrupted publication inspection; verify process cleanup before resuming",recovery=True)
+        _publication_state(queue,row["author_task"],"inspection_interrupted",json.loads(row["result"]))
     rows=queue.db.execute("SELECT * FROM correction_continuations WHERE status IN ('inspecting','preparing')").fetchall()
     for row in rows:
         result=json.loads(row["result"] or "{}")
@@ -599,3 +707,141 @@ def advance_continuations(queue,config):
             _continuation_state(queue,author_task,"blocked",{**result,"publication_authorized":False,
                 "summary":"Correction continuation requires private inspection; no automatic retry"})
         if queue.control("paused")=="1":return
+
+
+def publication_plan(queue,config,author_task,*,regression_check,assertion_marker):
+    """Explicitly enroll one defect; notebook prose never grants publication authority."""
+    from .integration import tree_entries,workflow_digest
+    from .privacy import require_clear
+    from .validation_queue import project_plan
+    integer(author_task,1,2**63-1,"author_task")
+    row=queue.db.execute("SELECT approval FROM correction_continuations WHERE author_task=?",(author_task,)).fetchone()
+    if not row:raise ValueError("Explicit correction continuation required before publication enrollment")
+    approved=json.loads(row["approval"])
+    project=_current_continuation(queue,config,approved)
+    plan=project_plan(config,project)
+    if (not isinstance(regression_check,str) or regression_check not in {item["name"] for item in plan["checks"]}
+            or not isinstance(assertion_marker,str) or not 1<=len(assertion_marker.encode())<=200
+            or any(ord(c)<32 or ord(c)==127 for c in assertion_marker)):
+        raise ValueError("Approved regression check and bounded exact assertion marker required")
+    require_clear(assertion_marker.encode())
+    value={"schema":1,"controller_id":queue.control("controller_id"),"project":project.name,
+           "author_task":author_task,"continuation_digest":proposal.digest(canonical(approved)),
+           "regression_check":regression_check,"assertion_marker":assertion_marker,
+           "workflow_tree_digest":workflow_digest(tree_entries(project,_base(project)))}
+    return {"plan":value,"plan_digest":proposal.digest(canonical(value))}
+
+
+def _current_publication(queue,config,approved):
+    if not isinstance(approved,dict):raise ValueError("Explicit publication enrollment required")
+    current=publication_plan(queue,config,approved["author_task"],regression_check=approved["regression_check"],
+                             assertion_marker=approved["assertion_marker"])
+    if current["plan"]!=approved:raise ValueError("Publication enrollment changed")
+    return current
+
+
+def enroll_publication(queue,config,plan,approved_digest):
+    if not isinstance(plan,dict) or proposal.digest(canonical(plan))!=approved_digest:
+        raise ValueError("Exact publication enrollment digest required")
+    _current_publication(queue,config,plan)
+    with queue.transaction():
+        row=queue.db.execute("SELECT approval FROM correction_publications WHERE author_task=?",(plan["author_task"],)).fetchone()
+        if row:
+            if json.loads(row["approval"])!=plan:raise ValueError("Publication enrollment cannot be replaced")
+            return False
+        queue.db.execute("INSERT INTO correction_publications VALUES(?,?,'enrolled',NULL,?)",
+                         (plan["author_task"],canonical(plan).decode(),time.time()))
+        queue.event("publication_enrolled","Exact correction publication continuation approved",plan["author_task"])
+    return True
+
+
+def _publication_state(queue,author_task,status,result):
+    with queue.transaction():
+        queue.db.execute("UPDATE correction_publications SET status=?,result=?,updated=? WHERE author_task=?",
+                         (status,canonical(result).decode(),time.time(),author_task))
+        queue.event("correction_publication",status,author_task)
+
+
+def _publication_bundle(queue,config,approved,created_at,local):
+    from .publisher import prepare_correction_bundle,verify_bundle
+    _current_publication(queue,config,approved)
+    bundle=prepare_correction_bundle(queue,config,approved["author_task"],created_at,
+        regression_check=approved["regression_check"],assertion_marker=approved["assertion_marker"],local=local)
+    verify_bundle(bundle,bundle["plan_sha256"])
+    _current_publication(queue,config,approved)
+    if bundle["plan"]["workflow_tree_digest"]!=approved["workflow_tree_digest"]:
+        raise ValueError("Exact enrolled workflows changed")
+    return bundle
+
+
+def advance_publications(queue,config,*,local=None):
+    """Controller-only private outbox preparation, without model, tests or GitHub calls."""
+    from .publisher import save_bundle
+    recover_continuations(queue,config)
+    if queue.control("paused")=="1" or not config.local_validation_queue_enabled:return
+    rows=queue.db.execute("SELECT * FROM correction_publications WHERE status='enrolled' ORDER BY updated,author_task LIMIT 16").fetchall()
+    for row in rows:
+        author_task=row["author_task"];approved=json.loads(row["approval"])
+        queue.db.execute("UPDATE correction_publications SET updated=? WHERE author_task=?",(time.time(),author_task))
+        continuation=queue.db.execute("SELECT status FROM correction_continuations WHERE author_task=?",(author_task,)).fetchone()
+        if continuation and continuation["status"] in ("enrolled","prepared","validating"):continue
+        result={"created_at":int(time.time())}
+        _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"enrolled"})
+        try:
+            result["bundle"]=_publication_bundle(queue,config,approved,result["created_at"],local)
+            save_bundle(config.state,result["bundle"])
+            _publication_state(queue,author_task,"ready",result)
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
+            if isinstance(error,GitCleanupUnconfirmed):
+                queue.pause("Publication inspection cleanup requires verification",recovery=True)
+            _publication_state(queue,author_task,"blocked",{"summary":"Publication evidence requires private inspection; no automatic retry"})
+        if queue.control("paused")=="1":return
+
+
+def publication_export(queue,config,author_task,*,local=None):
+    """Recheck the durable outbox under the controller lock before host publication."""
+    if queue.control("paused")=="1":raise ValueError("Paused controller cannot authorize publication")
+    row=queue.db.execute("SELECT * FROM correction_publications WHERE author_task=?",(author_task,)).fetchone()
+    if not row or row["status"]!="ready":raise ValueError("Current publication outbox entry required")
+    approved=json.loads(row["approval"]);result=json.loads(row["result"])
+    _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"ready"})
+    try:
+        fresh=_publication_bundle(queue,config,approved,result["created_at"],local)
+        if fresh!=result["bundle"]:raise ValueError("Publication evidence changed since outbox preparation")
+    except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
+        if isinstance(error,GitCleanupUnconfirmed):queue.pause("Publication inspection cleanup requires verification",recovery=True)
+        _publication_state(queue,author_task,"blocked",{"summary":"Publication authorization no longer current"})
+        raise
+    _publication_state(queue,author_task,"ready",result)
+    return {"schema":1,"controller_id":queue.control("controller_id"),"project":approved["project"],
+            "author_task":author_task,"approval_digest":proposal.digest(canonical(approved)),"bundle":fresh}
+
+
+def ack_publication(queue,author_task,approval_digest,receipt):
+    """Record an already-observed host outcome; blocked entries remain blocked.
+
+    This writes SQLite only. Published entries cannot export authorization for
+    another send. It neither creates a PR nor queues any model/integration work.
+    """
+    fields={"state","plan_sha256","number","head","base"}
+    if (not isinstance(receipt,dict) or set(receipt)!=fields or receipt["state"]!="draft_created"
+            or type(receipt["number"]) is not int or receipt["number"]<1
+            or any(not isinstance(receipt[key],str) or not SHA.fullmatch(receipt[key]) for key in ("head","base"))):
+        raise ValueError("Exact verified host publication receipt required")
+    with queue.transaction():
+        row=queue.db.execute("SELECT * FROM correction_publications WHERE author_task=?",(author_task,)).fetchone()
+        if not row or row["status"] not in ("ready","published"):
+            raise ValueError("Blocked or incomplete publication requires private inspection")
+        approved=json.loads(row["approval"]);result=json.loads(row["result"] or "{}")
+        bundle=result.get("bundle",{});plan=bundle.get("plan",{})
+        if (proposal.digest(canonical(approved))!=approval_digest or not bundle
+                or receipt["plan_sha256"]!=bundle["plan_sha256"] or receipt["base"]!=plan["base_sha"]):
+            raise ValueError("Host receipt differs from enrolled publication")
+        if row["status"]=="published":
+            if result.get("receipt")!=receipt:raise ValueError("Published outcome cannot be replaced")
+            return receipt
+        result["receipt"]=receipt
+        queue.db.execute("UPDATE correction_publications SET status='published',result=?,updated=? WHERE author_task=?",
+                         (canonical(result).decode(),time.time(),author_task))
+        queue.event("correction_publication","Host publication outcome recorded; integration still required",author_task)
+    return receipt

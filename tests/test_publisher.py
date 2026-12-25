@@ -557,3 +557,86 @@ class NoHostedCIPublicationTests(PublisherFixture):
         self.b=bundle();api=NoHostedCIFake()
         with self.assertRaises(ValueError):self.go(api)
         self.assertFalse(api.calls)
+
+
+class EnrolledCorrectionPublicationTests(PublisherFixture):
+    def setUp(self):
+        super().setUp()
+        from kikiops.integration import workflow_digest
+        self.workflow_digest=workflow_digest({".github/workflows/check.yml":["100644","blob","6"*40]})
+        self.b['plan']['workflow_tree_digest']=self.workflow_digest
+        self.b['plan'].update(format=3,correction={
+            'schema':1,'preparation_digest':'1'*64,'regression_candidate':'1'*40,
+            'correction_candidate':'2'*40,'correction_tree':NEW,'regression_check':'regression',
+            'regression_receipt_digest':'2'*64,'validation_digest':'3'*64,
+            'author_execution':'11111111-1111-4111-8111-111111111111',
+            'review_execution':'22222222-2222-4222-8222-222222222222','expires_at':87400})
+        self.b['plan_sha256']=digest(canonical(self.b['plan']))
+        self.enrollment={'schema':1,'controller_id':'33333333-3333-4333-8333-333333333333',
+                         'project':'fixture','author_task':1,'approval_digest':'4'*64,
+                         'repository':REPO,'repository_id':42,'account_id':51,
+                         'workflow_tree_digest':self.workflow_digest,'publication_events':'push_pull_request_only'}
+        self.envelope={k:self.enrollment[k] for k in ('schema','controller_id','project','author_task','approval_digest')}
+        self.envelope['bundle']=self.b
+        self.vm_calls=[]
+        outer=self
+        class VM:
+            def publication(self,author):
+                outer.vm_calls.append(author)
+                return outer.current_export()
+        self.vm=VM();self.current_export=lambda:self.envelope
+    def go(self,api,**kwargs):
+        from kikiops.publisher import publish_enrolled
+        outer=api
+        class Authenticated:
+            def request(self,method,path,data=None):
+                if (method,path)==('GET','user'):return {'id':51}
+                return outer.request(method,path,data)
+        return publish_enrolled(self.envelope,self.enrollment,vm=self.vm,state=self.state,
+                                transport=Authenticated(),now=1000,**kwargs)
+    def test_current_vm_enrollment_rechecked_before_every_write(self):
+        api=NoHostedCIFake()
+        result=self.go(api)
+        self.assertEqual(result['state'],'draft_created')
+        self.assertEqual(self.vm_calls,[1]*4)
+        before=list(api.calls)
+        self.assertEqual(self.go(api),result)
+        self.assertEqual(api.calls,before)
+        self.assertEqual(self.vm_calls,[1]*4)
+    def test_base_advanced_during_authorization_stops_the_next_write(self):
+        for changed_at in (1,2,3,4):
+            with self.subTest(changed_at=changed_at):
+                case=EnrolledCorrectionPublicationTests();case.setUp()
+                try:
+                    api=NoHostedCIFake();calls=[0]
+                    def current():
+                        calls[0]+=1
+                        if calls[0]==changed_at:api.stale=True
+                        return case.envelope
+                    case.current_export=current
+                    with self.assertRaises(ValueError):case.go(api)
+                    self.assertEqual([p.rsplit('/',1)[-1] for m,p,_ in api.calls if m=='POST'],
+                                     ['trees','commits','refs','pulls'][:changed_at-1])
+                finally:case.tearDown()
+
+    def test_withdrawal_and_changed_enrollment_prevent_new_writes(self):
+        api=NoHostedCIFake()
+        self.current_export=lambda:dict(self.envelope,approval_digest='9'*64)
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertFalse(any(m=='POST' for m,_,_ in api.calls))
+    def test_withdrawal_between_steps_never_replays_the_first_write(self):
+        api=NoHostedCIFake()
+        def current():
+            if any(m=='POST' for m,_,_ in api.calls):raise ValueError('Withdrawn')
+            return self.envelope
+        self.current_export=current
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertEqual([p.rsplit('/',1)[-1] for m,p,_ in api.calls if m=='POST'],['trees'])
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertEqual([p.rsplit('/',1)[-1] for m,p,_ in api.calls if m=='POST'],['trees'])
+    def test_exact_correction_tree_required_before_remote_commit(self):
+        api=NoHostedCIFake()
+        self.b['plan']['correction']['correction_tree']='7'*40
+        self.b['plan_sha256']=digest(canonical(self.b['plan']))
+        with self.assertRaisesRegex(ValueError,'validated correction'):self.go(api)
+        self.assertEqual([p.rsplit('/',1)[-1] for m,p,_ in api.calls if m=='POST'],['trees'])

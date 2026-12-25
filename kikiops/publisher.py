@@ -64,14 +64,27 @@ def materialize_replacements(originals,patch):
             raise ValueError("Patch is not the canonical scoped replacement diff")
         return changes
 
+
 def prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False):
+    return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=no_hosted_ci)
+
+def prepare_correction_bundle(queue,config,task_id,now=None,*,regression_check,assertion_marker,local=None):
+    from .correction import publication_evidence
+    proof=publication_evidence(queue,config,task_id,regression_check,assertion_marker,local=local)
+    return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=True,correction=proof)
+
+def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correction=None):
     if type(no_hosted_ci) is not bool:raise ValueError("Explicit publication mode required")
     row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
     if not row or row["status"]!="waiting_owner" or row["role"]=="reviewer" or not row["result"]:
         raise ValueError("Author task has no waiting proposal")
     manifest=json.loads(row["result"]).get("proposal")
-    if json.loads(row["payload"]).get("kind")!="proposal" or (manifest and "defect" in manifest):
-        raise ValueError("Defect proposals cannot enter the automated draft publication path")
+    kind=json.loads(row["payload"]).get("kind")
+    if correction is None:
+        if kind!="proposal" or (manifest and "defect" in manifest):
+            raise ValueError("Defect proposals cannot enter the automated draft publication path")
+    elif kind!="defect_proposal" or not manifest or "defect" not in manifest:
+        raise ValueError("Verified correction evidence cannot relabel a proposal")
     if not manifest or manifest["author_task"]!=task_id:
         raise ValueError("Proposal identity missing")
     project=config.projects.get(row["project"])
@@ -87,7 +100,7 @@ def prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False):
     if payload!={"kind":"proposal_review","proposal":manifest,"author_task":task_id}:
         raise ValueError("Reviewer did not receive the exact proposal")
     report=validate(json.loads(reviewer["result"]))
-    if report["status"]!="complete" or report["risk"]!="LOW":
+    if report["status"]!="complete" or report["risk"]!="LOW" or report["findings"]:
         raise ValueError("Only LOW review recommendations eligible for owner draft approval")
     raw=load_verified(config.state,manifest,row["project"])
     require_clear(raw)
@@ -103,6 +116,8 @@ def prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False):
     if no_hosted_ci:
         from .integration import tree_entries, workflow_digest
         plan.update(format=2, workflow_tree_digest=workflow_digest(tree_entries(project,manifest["head"])))
+    if correction is not None:
+        plan.update(format=3,correction=correction,expires_at=min(plan["expires_at"],correction["expires_at"]))
     return {"plan":plan,"plan_sha256":digest(canonical(plan))}
 
 def save_bundle(state,bundle):
@@ -132,12 +147,13 @@ def _verified_bundle_identity(bundle,approved):
         raise ValueError("Invalid draft bundle envelope")
     plan=bundle["plan"]
     fields={"format","repository","base_branch","base_sha","scope","proposal_digest","patch","author_task","review_task","review_digest","risk","branch","files","expires_at"}
-    if not isinstance(plan,dict) or type(plan.get("format")) is not int or plan["format"] not in (1,2):
+    if not isinstance(plan,dict) or type(plan.get("format")) is not int or plan["format"] not in (1,2,3):
         raise ValueError("Invalid draft plan")
-    if plan["format"]==2:fields.add("workflow_tree_digest")
+    if plan["format"] in (2,3):fields.add("workflow_tree_digest")
+    if plan["format"]==3:fields.add("correction")
     if set(plan)!=fields:
         raise ValueError("Invalid draft plan")
-    if plan["format"]==2 and (not isinstance(plan["workflow_tree_digest"],str) or not HEX64.fullmatch(plan["workflow_tree_digest"])):
+    if plan["format"] in (2,3) and (not isinstance(plan["workflow_tree_digest"],str) or not HEX64.fullmatch(plan["workflow_tree_digest"])):
         raise ValueError("Exact reviewed workflow tree required")
     if not isinstance(approved,str) or not HEX64.fullmatch(approved) or approved!=bundle["plan_sha256"] or approved!=digest(canonical(plan)):
         raise ValueError("Explicit exact plan digest approval required")
@@ -159,6 +175,7 @@ def _verified_bundle_identity(bundle,approved):
     if not isinstance(plan["patch"],str) or len(plan["patch"].encode())>MAX_PATCH or digest(plan["patch"].encode())!=plan["proposal_digest"]:
         raise ValueError("Patch digest changed")
     require_clear(plan["patch"].encode())
+    if plan["format"]==3:_verify_correction_proof(plan["correction"],plan["expires_at"])
     scope=check_scope(plan["scope"])
     if not isinstance(plan["files"],list) or not plan["files"] or len(plan["files"])>len(scope):
         raise ValueError("Invalid patch replacements")
@@ -171,6 +188,27 @@ def _verified_bundle_identity(bundle,approved):
             raise ValueError("Invalid replacement")
         require_clear(checked_text(f["replacement"].encode()).encode())
     return plan
+
+
+def _verify_correction_proof(proof,expires_at):
+    fields={'schema','preparation_digest','regression_candidate','correction_candidate','correction_tree',
+            'regression_check','regression_receipt_digest','validation_digest',
+            'author_execution','review_execution','expires_at'}
+    if (not isinstance(proof,dict) or set(proof)!=fields or type(proof['schema']) is not int or proof['schema']!=1
+            or type(proof['expires_at']) is not int or expires_at>proof['expires_at']
+            or not isinstance(proof['regression_check'],str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',proof['regression_check'])):
+        raise ValueError('Exact bounded correction proof required')
+    for key in ('preparation_digest','regression_receipt_digest','validation_digest'):
+        if not isinstance(proof[key],str) or not HEX64.fullmatch(proof[key]):raise ValueError('Invalid correction digest')
+    for key in ('regression_candidate','correction_candidate','correction_tree'):
+        if not isinstance(proof[key],str) or not SHA.fullmatch(proof[key]):raise ValueError('Invalid correction revision')
+    for key in ('author_execution','review_execution'):
+        try:
+            if str(uuid.UUID(proof[key]))!=proof[key]:raise ValueError()
+        except (TypeError,ValueError,AttributeError):raise ValueError('Separate live correction executions required') from None
+    if proof['author_execution']==proof['review_execution']:raise ValueError('Correction author cannot review itself')
+    if proof['regression_candidate']==proof['correction_candidate']:raise ValueError('Distinct regression and correction required')
+
 
 def sha_blob(text):
     b=text.encode()
@@ -290,7 +328,7 @@ def _save_receipt(folder,approved,receipt):
         _save_journal(path,receipt)
 
 
-def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None,no_hosted_ci_digest=None):
+def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None,no_hosted_ci_digest=None,authorize=None):
     """Owner-approved draft; uncertain steps reconcile without repeating their POST."""
     if type(allow_ci) is not bool or type(repo_id) is not int or repo_id<1:
         raise ValueError("Explicit spending mode and stable private repo ID required")
@@ -298,7 +336,9 @@ def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None,no_hoste
     # reconcile already-attempted work with GETs after expiry; every new POST
     # independently requires a live approval immediately before transport.
     plan=_verified_bundle_identity(bundle,approved)
-    if plan["format"]==2:
+    if plan["format"]==3 and not callable(authorize):
+        raise ValueError("Correction publication requires current enrolled controller authorization")
+    if plan["format"] in (2,3):
         if allow_ci or no_hosted_ci_digest!=plan["workflow_tree_digest"]:
             raise ValueError("Exact operator-reviewed no-hosted-CI workflow policy required")
     elif not allow_ci or no_hosted_ci_digest is not None:
@@ -306,10 +346,10 @@ def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None,no_hoste
     folder=private_directory(state)
     lane=digest(canonical({"repository_id":repo_id,"repository":plan["repository"].lower(),"branch":plan["branch"]}))
     with _publication_lock(folder/(lane+".lock")):
-        return _publish_locked(plan,approved,repo_id,folder,transport,folder/(lane+".claim"),now)
+        return _publish_locked(plan,approved,repo_id,folder,transport,folder/(lane+".claim"),now,authorize)
 
 
-def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
+def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,authorize):
     journal=folder/(approved+".json")
     record=_journal(journal,plan,approved,repo_id)
     claim_binding={"schema":1,"plan_sha256":approved,"repository_id":repo_id,
@@ -334,7 +374,7 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
     repo=api("GET","")
     if repo.get("id")!=repo_id or repo.get("full_name")!=plan["repository"] or repo.get("private") is not True or repo.get("archived") is not False:
         raise ValueError("Target must be the exact allowlisted, non-archived private repository")
-    no_ci=plan["format"]==2
+    no_ci=plan["format"] in (2,3)
     if no_ci and repo.get("default_branch")!=plan["base_branch"]:
         raise ValueError("No-hosted-CI policy requires the reviewed default branch as target")
     def check_base():
@@ -391,6 +431,9 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
             if step["request_digest"]!=request_digest:raise ValueError("Publication request changed")
             return step
         check_base();check_expiry()
+        if authorize is not None:authorize()
+        # VM evidence inspection can be slow; bind the remote state again after it.
+        check_base();check_expiry()
         step={"state":"intent","request_digest":request_digest,"identity":None}
         record["steps"][name]=step
         _save_journal(journal,record)
@@ -424,6 +467,8 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
     desired=dict(old)
     for f in expected:desired[f["path"]]=("100644","blob",sha_blob(f["replacement"]))
     if new!=desired:raise ValueError("New tree contains unexpected differences")
+    if plan["format"]==3 and new_tree!=plan["correction"]["correction_tree"]:
+        raise ValueError("Published tree differs from the validated correction")
     verified(tree_step,new_tree)
 
     message=f"KikiOps scoped proposal #{plan['author_task']}"+(" [skip ci]" if no_ci else "")
@@ -487,7 +532,7 @@ def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=N
         policy=policies.get(plan["repository"]) if isinstance(policies,dict) else None
         if (not isinstance(policy,dict) or set(policy)!={"workflow_tree_digest","publication_events"}
                 or policy["publication_events"]!="push_pull_request_only"
-                or plan["format"]!=2 or policy["workflow_tree_digest"]!=plan["workflow_tree_digest"]):
+                or plan["format"] not in (2,3) or policy["workflow_tree_digest"]!=plan["workflow_tree_digest"]):
             raise ValueError("Operator must review exact workflows and all publication-triggered events")
         workflow_digest=policy["workflow_tree_digest"]
     allowed=raw.get("allowed_repositories",{})
@@ -499,3 +544,72 @@ def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=N
         raise ValueError("Publisher state must be outside public source and draft input directory")
     return publish(bundle,approved,repo_id=allowed[plan["repository"]],state=state,
                    transport=transport or GhTransport(),allow_ci=allow_ci,no_hosted_ci_digest=workflow_digest)
+
+
+def _enrolled_export(envelope,enrollment):
+    """Host enrollment owns destination and controller identity, never model output."""
+    from .config import integer,NAME
+    fields={"schema","controller_id","project","author_task","approval_digest","repository",
+            "repository_id","account_id","workflow_tree_digest","publication_events"}
+    if (not isinstance(enrollment,dict) or set(enrollment)!=fields or type(enrollment["schema"]) is not int
+            or enrollment["schema"]!=1 or enrollment["publication_events"]!="push_pull_request_only"
+            or not isinstance(enrollment["project"],str)
+            or not NAME.fullmatch(enrollment["project"])):
+        raise ValueError("Explicit bounded host publication enrollment required")
+    try:
+        if str(uuid.UUID(enrollment["controller_id"]))!=enrollment["controller_id"]:raise ValueError()
+    except (ValueError,TypeError,AttributeError):raise ValueError("Canonical controller identity required") from None
+    for key in ("author_task","repository_id","account_id"):integer(enrollment[key],1,2**63-1,key)
+    for key in ("approval_digest","workflow_tree_digest"):
+        if not isinstance(enrollment[key],str) or not HEX64.fullmatch(enrollment[key]):raise ValueError("Exact host enrollment digest required")
+    fixed={k:enrollment[k] for k in ("schema","controller_id","project","author_task","approval_digest")}
+    if (not isinstance(envelope,dict) or set(envelope)!=set(fixed)|{"bundle"}
+            or any(type(envelope[k]) is not type(v) or envelope[k]!=v for k,v in fixed.items())
+            or len(canonical(envelope))>MAX_BUNDLE+2000):
+        raise ValueError("VM export differs from exact host enrollment")
+    bundle=envelope["bundle"];plan=_verified_bundle_identity(bundle,bundle.get("plan_sha256") if isinstance(bundle,dict) else None)
+    if (plan["format"]!=3 or plan["repository"]!=enrollment["repository"]
+            or plan["author_task"]!=enrollment["author_task"]
+            or plan["workflow_tree_digest"]!=enrollment["workflow_tree_digest"]):
+        raise ValueError("VM publication destination or spending policy changed")
+    return plan
+
+
+def publish_enrolled(envelope,enrollment,*,vm,state,transport,now=None):
+    """Host-only continuation using the existing non-replaying publication journal."""
+    plan=_enrolled_export(envelope,enrollment)
+    def authorize():
+        current=vm.publication(enrollment["author_task"])
+        _enrolled_export(current,enrollment)
+        if current!=envelope:raise ValueError("VM publication authority/evidence changed before send")
+        if transport.request("GET","user").get("id")!=enrollment["account_id"]:
+            raise ValueError("Enrolled GitHub account changed")
+    return publish(envelope["bundle"],envelope["bundle"]["plan_sha256"],repo_id=enrollment["repository_id"],
+                   state=state,transport=transport,allow_ci=False,now=now,
+                   no_hosted_ci_digest=plan["workflow_tree_digest"],authorize=authorize)
+
+
+def run_enrolled(path):
+    """Read a private fixed Lima/host policy; retain the exact export for GET recovery."""
+    from .config import read_private
+    from .merge_broker import outside_source,LimaBridge
+    outside_source(path)
+    raw=json.loads(read_private(path,32_000))
+    keys={"schema","state","limactl","vm","source","config","project","enrollment"}
+    if not isinstance(raw,dict) or set(raw)!=keys or type(raw["schema"]) is not int or raw["schema"]!=1:
+        raise ValueError("Invalid host publication configuration")
+    state=outside_source(raw["state"])
+    if state==path.resolve().parent or raw["project"]!=raw["enrollment"]["project"]:
+        raise ValueError("Distinct host state and exact enrolled project required")
+    folder=private_directory(state);bridge=LimaBridge(raw)
+    saved=folder/(digest(canonical(raw["enrollment"]))+".export.json")
+    if saved.exists() or saved.is_symlink():
+        envelope=json.loads(read_private(saved,MAX_BUNDLE+2000))
+    else:
+        envelope=bridge.publication(raw["enrollment"]["author_task"])
+        _enrolled_export(envelope,raw["enrollment"])
+        write_new(saved,canonical(envelope));_sync_directory(folder)
+    receipt=publish_enrolled(envelope,raw["enrollment"],vm=bridge,state=folder,transport=GhTransport())
+    if bridge.ack_publication(raw["enrollment"]["author_task"],raw["enrollment"]["approval_digest"],receipt)!=receipt:
+        raise ValueError("VM publication acknowledgment differs; retain host journal")
+    return receipt

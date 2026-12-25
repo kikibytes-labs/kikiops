@@ -2,8 +2,9 @@ import base64
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
-from kikiops.publisher import publish, verify_bundle, canonical, sha_blob, materialize_replacements, prepare_bundle, save_bundle
+from kikiops.publisher import publish, publish_from_files, verify_bundle, canonical, sha_blob, materialize_replacements, prepare_bundle, save_bundle
 from kikiops.proposal import build_patch, digest
 
 REPO="example/private-fixture"
@@ -22,7 +23,11 @@ def bundle():
 
 class Fake:
     def __init__(self,*,private=True,stale=False,extra=False,fail_pr=False):
-        self.calls=[];self.private=private;self.stale=stale;self.extra=extra;self.fail_pr=fail_pr
+        self.calls=[];self.private=private;self.stale=stale;self.extra=extra;self.fail_pr=fail_pr;self.branch=None;self.pr_created=False
+    def pr(self):
+        return {"number":12,"state":"open","draft":True,
+                "head":{"sha":HEAD,"ref":self.branch,"repo":{"id":42}},
+                "base":{"sha":BASE,"ref":"main","repo":{"id":42}}}
     def request(self,method,path,data=None):
         self.calls.append((method,path,data))
         prefix="repos/"+REPO
@@ -32,6 +37,11 @@ class Fake:
             return {"id":42,"private":self.private,"full_name":REPO,"archived":False}
         if method=="GET" and p=="/git/ref/heads/main":return {"object":{"sha":"e"*40 if self.stale else BASE}}
         if method=="GET" and p=="/git/commits/"+BASE:return {"sha":BASE,"tree":{"sha":TREE}}
+        if method=="GET" and p=="/git/commits/"+HEAD:return {"sha":HEAD,"tree":{"sha":NEW},"parents":[{"sha":BASE}]}
+        if method=="GET" and p.startswith("/git/ref/heads/kikiops/"):
+            return {"ref":"refs/heads/"+self.branch,"object":{"sha":HEAD}}
+        if method=="GET" and p.startswith("/pulls?"):return [self.pr()] if self.pr_created else []
+        if method=="GET" and p=="/pulls/12":return self.pr()
         if method=="GET" and p.startswith("/git/trees/"):
             text=REPLACEMENT if NEW in p else OLD
             items=[{"path":PATH,"type":"blob","mode":"100644","sha":sha_blob(text)}]
@@ -46,20 +56,24 @@ class Fake:
         if (method,p)==("POST","/git/commits"):return {"sha":HEAD,"tree":{"sha":NEW},"parents":[{"sha":BASE}]}
         if (method,p)==("POST","/git/refs"):
             assert data["ref"].startswith("refs/heads/kikiops/proposal-")
+            self.branch=data["ref"].removeprefix("refs/heads/")
             return {"ref":data["ref"],"object":{"sha":HEAD}}
         if (method,p)==("POST","/pulls"):
             assert data["draft"] is True and data["base"]=="main"
             if self.fail_pr:raise RuntimeError("uncertain fixture")
-            return {"draft":True,"head":{"sha":HEAD},"base":{"ref":"main"},"number":12}
+            self.pr_created=True
+            return self.pr()
         raise AssertionError("Unexpected request "+method+" "+p)
 
-class PublisherTests(unittest.TestCase):
+class PublisherFixture(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.state=Path(self.tmp.name)/"state"
         self.b=bundle()
     def tearDown(self):self.tmp.cleanup()
     def go(self,api,**kwargs):
         return publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,transport=api,allow_ci=kwargs.get("allow_ci",True),now=1000)
+
+class PublisherTests(PublisherFixture):
     def test_exact_private_draft_only(self):
         api=Fake()
         receipt=self.go(api)
@@ -67,7 +81,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([p.split("/")[-1] for m,p,d in api.calls if m=="POST"],["trees","commits","refs","pulls"])
         self.assertEqual(len(list(self.state.glob("*.json"))),2)
         api2=Fake()
-        with self.assertRaises(ValueError):self.go(api2)
+        self.assertEqual(self.go(api2),receipt)
         self.assertFalse(api2.calls)
     def test_public_and_stale_block_before_writes(self):
         for api in (Fake(private=False),Fake(stale=True)):
@@ -93,12 +107,331 @@ class PublisherTests(unittest.TestCase):
         api=Fake(fail_pr=True)
         with self.assertRaises(RuntimeError):self.go(api)
         self.assertEqual(len(list(self.state.glob("*.json"))),1)
-        api2=Fake()
+        api2=api;api2.calls=[]
         with self.assertRaises(ValueError):self.go(api2)
-        self.assertFalse(api2.calls)
+        self.assertFalse(any(m=="POST" for m,p,d in api2.calls))
     def test_expired_review_gate(self):
         with self.assertRaises(ValueError):verify_bundle(self.b,self.b["plan_sha256"],now=1000+86400)
     def test_local_materialization_no_source_mutation(self):
         self.assertEqual(materialize_replacements({PATH:OLD},self.b["plan"]["patch"].encode()),self.b["plan"]["files"])
+
+class PublicationCrash(BaseException):
+    pass
+
+
+class RecoverableFake(Fake):
+    """Stateful remote fixture: writes may commit before their response is lost."""
+    def __init__(self, *, lose=None, crash_after=None):
+        super().__init__()
+        self.lose=lose;self.crash_after=crash_after;self.created=set();self.branch=None
+        self.before_post=None;self.foreign_ref=False;self.pr_records=None
+
+    def pr(self):
+        return {"number":12,"state":"open","draft":True,
+                "head":{"sha":HEAD,"ref":self.branch,"repo":{"id":42}},
+                "base":{"sha":BASE,"ref":"main","repo":{"id":42}}}
+
+    def request(self,method,path,data=None):
+        suffix=path.removeprefix("repos/"+REPO)
+        if method=="POST":
+            step={"/git/trees":"tree","/git/commits":"commit","/git/refs":"ref","/pulls":"pr"}[suffix]
+            if self.before_post:self.before_post(step)
+            if step in self.created:raise AssertionError("Duplicate mutation: "+step)
+            self.created.add(step)
+            if step=="ref":self.branch=data["ref"].removeprefix("refs/heads/")
+            if step=="pr":
+                self.calls.append((method,path,data));response=self.pr()
+            else:response=super().request(method,path,data)
+            if self.lose==step:
+                self.lose=None
+                raise RuntimeError("Synthetic response lost after commit")
+            return response
+        self.calls.append((method,path,data))
+        if suffix=="/git/commits/"+HEAD:
+            if "commit" not in self.created:raise RuntimeError("Absent commit")
+            response={"sha":HEAD,"tree":{"sha":NEW},"parents":[{"sha":BASE}]}
+        elif suffix.startswith("/git/ref/heads/kikiops/"):
+            if "ref" not in self.created:raise RuntimeError("Absent ref")
+            response={"ref":"refs/heads/"+self.branch,"object":{"sha":"e"*40 if self.foreign_ref else HEAD}}
+        elif suffix.startswith("/pulls?"):
+            response=self.pr_records if self.pr_records is not None else ([self.pr()] if "pr" in self.created else [])
+        elif suffix=="/pulls/12":
+            if "pr" not in self.created:raise RuntimeError("Absent PR")
+            response=self.pr()
+        elif suffix.startswith("/git/matching-refs/"):
+            response=[] if "ref" not in self.created else [{"ref":"refs/heads/"+self.branch,"object":{"sha":HEAD}}]
+        else:
+            self.calls.pop()
+            response=super().request(method,path,data)
+        step=("tree" if suffix.startswith("/git/trees/"+NEW) else
+              "commit" if suffix=="/git/commits/"+HEAD else
+              "ref" if suffix.startswith("/git/ref/heads/kikiops/") else
+              "pr" if suffix=="/pulls/12" else None)
+        if step is not None and self.crash_after==step:
+            self.crash_after=None
+            raise PublicationCrash("Synthetic exit after response was journaled")
+        return response
+
+
+class PublicationRecoveryTests(PublisherFixture):
+    def posts(self,api):return [p for m,p,d in api.calls if m=="POST"]
+
+    def journal(self):return json.loads((self.state/(self.b["plan_sha256"]+".json")).read_bytes())
+
+    def test_send_intent_and_prior_identity_are_durable_before_each_write(self):
+        api=RecoverableFake();seen=[]
+        def inspect(step):
+            record=self.journal()
+            self.assertEqual(record["plan_sha256"],self.b["plan_sha256"])
+            self.assertEqual(record["repository_id"],42)
+            self.assertEqual(record["steps"][step]["state"],"intent")
+            self.assertTrue(record["claim_id"])
+            for previous in seen:
+                self.assertEqual(record["steps"][previous]["state"],"verified")
+                self.assertTrue(record["steps"][previous]["identity"])
+            seen.append(step)
+        api.before_post=inspect
+        self.assertEqual(self.go(api)["number"],12)
+        self.assertEqual(seen,["tree","commit","ref","pr"])
+
+    def test_lost_unaddressable_object_response_stays_blocked(self):
+        for step in ("tree","commit"):
+            with self.subTest(step=step),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake(lose=step)
+                with self.assertRaises(RuntimeError):self.go(api)
+                writes=self.posts(api)
+                with self.assertRaises(ValueError):self.go(api)
+                self.assertEqual(self.posts(api),writes)
+                self.assertEqual(self.journal()["steps"][step]["state"],"intent")
+
+    def test_lost_ref_and_pr_responses_are_reconciled_without_repeat(self):
+        for step in ("ref","pr"):
+            with self.subTest(step=step),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake(lose=step)
+                with self.assertRaises(RuntimeError):self.go(api)
+                receipt=self.go(api)
+                self.assertEqual(receipt["number"],12)
+                self.assertEqual(len(self.posts(api)),4)
+                before=len(api.calls)
+                self.assertEqual(self.go(api),receipt)
+                self.assertEqual(len(api.calls),before)
+
+    def test_restart_after_recorded_response_only_sends_unattempted_steps(self):
+        for step in ("tree","commit","ref","pr"):
+            with self.subTest(step=step),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake(crash_after=step)
+                with self.assertRaises(PublicationCrash):self.go(api)
+                record=self.journal()
+                self.assertEqual(record["steps"][step]["state"],"observed")
+                self.assertTrue(record["steps"][step]["identity"])
+                claim=record["claim_id"]
+                self.assertEqual(self.go(api)["number"],12)
+                self.assertEqual(self.journal()["claim_id"],claim)
+                self.assertEqual(len(self.posts(api)),4)
+
+    def test_foreign_or_missing_ref_retains_operation(self):
+        for missing in (False,True):
+            with self.subTest(missing=missing),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake(lose="ref")
+                with self.assertRaises(RuntimeError):self.go(api)
+                if missing:api.created.remove("ref")
+                else:api.foreign_ref=True
+                writes=self.posts(api)
+                with self.assertRaises((ValueError,RuntimeError)):self.go(api)
+                self.assertEqual(self.posts(api),writes)
+                self.assertEqual(self.journal()["steps"]["ref"]["state"],"intent")
+
+    def test_absent_ambiguous_or_foreign_pr_never_reposts(self):
+        for variant in ("absent","multiple","foreign"):
+            with self.subTest(variant=variant),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake(lose="pr")
+                with self.assertRaises(RuntimeError):self.go(api)
+                other=api.pr();other["head"]={**other["head"],"sha":"e"*40}
+                api.pr_records={"absent":[],"multiple":[api.pr(),api.pr()],"foreign":[other]}[variant]
+                with self.assertRaises(ValueError):self.go(api)
+                self.assertEqual(len(self.posts(api)),4)
+                self.assertEqual(self.journal()["steps"]["pr"]["state"],"intent")
+
+    def test_same_operation_cannot_be_claimed_concurrently(self):
+        api=RecoverableFake();competing=RecoverableFake()
+        def overlap(step):
+            with self.assertRaises(RuntimeError):self.go(competing)
+            self.assertFalse(competing.calls)
+        api.before_post=overlap
+        self.assertEqual(self.go(api)["number"],12)
+        self.assertEqual(len(self.posts(api)),4)
+
+    def test_resuming_call_holds_claim_before_any_remote_read(self):
+        api=RecoverableFake(crash_after="tree")
+        with self.assertRaises(PublicationCrash):self.go(api)
+        original=api.request;interleaved=[]
+        def overlap(method,path,data=None):
+            if not interleaved:
+                interleaved.append(True);before=len(api.calls)
+                with self.assertRaises(RuntimeError):self.go(api)
+                self.assertEqual(len(api.calls),before)
+            return original(method,path,data)
+        api.request=overlap
+        self.assertEqual(self.go(api)["number"],12)
+        self.assertEqual(len(self.posts(api)),4)
+
+    def test_exit_after_send_intent_before_transport_stays_blocked(self):
+        api=RecoverableFake()
+        def crash(step):raise PublicationCrash("Intent persisted; transport entry interrupted")
+        api.before_post=crash
+        with self.assertRaises(PublicationCrash):self.go(api)
+        api.before_post=None
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertFalse(self.posts(api))
+        self.assertEqual(self.journal()["steps"]["tree"]["state"],"intent")
+
+    def test_completed_journal_recovers_missing_receipt_without_remote_access(self):
+        api=RecoverableFake()
+        with patch("kikiops.publisher._save_receipt",side_effect=PublicationCrash("Exit before receipt file")):
+            with self.assertRaises(PublicationCrash):self.go(api)
+        receipt=self.journal()["receipt"]
+        before=len(api.calls)
+        self.assertEqual(self.go(api),receipt)
+        self.assertEqual(len(api.calls),before)
+        self.assertEqual(json.loads((self.state/(self.b["plan_sha256"]+".receipt.json")).read_bytes()),receipt)
+
+    def test_existing_lost_pr_response_reconciles_at_and_after_expiry(self):
+        for now in (87400,87401):
+            with self.subTest(now=now),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake(lose="pr")
+                with self.assertRaises(RuntimeError):self.go(api)
+                before=len(api.calls)
+                receipt=publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,
+                                transport=api,allow_ci=True,now=now)
+                self.assertEqual(receipt["number"],12)
+                self.assertTrue(api.calls[before:])
+                self.assertTrue(all(method=="GET" for method,path,data in api.calls[before:]))
+                self.assertEqual(len(self.posts(api)),4)
+
+    def test_completed_receipt_replays_at_and_after_expiry_without_network(self):
+        api=RecoverableFake();receipt=self.go(api);before=len(api.calls)
+        for now in (87400,87401):
+            with self.subTest(now=now):
+                self.assertEqual(publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,
+                                         transport=api,allow_ci=True,now=now),receipt)
+                self.assertEqual(len(api.calls),before)
+
+    def test_operator_file_entry_allows_only_existing_expired_recovery(self):
+        api=RecoverableFake(lose="pr")
+        with self.assertRaises(RuntimeError):self.go(api)
+        config=Path(self.tmp.name)/"publisher.json";drafts=Path(self.tmp.name)/"drafts"
+        drafts.mkdir(mode=0o700);bundle_path=drafts/"bundle.json"
+        config.write_bytes(canonical({"enabled":True,"state":str(self.state),
+                                      "allowed_repositories":{REPO:42}}));config.chmod(0o600)
+        bundle_path.write_bytes(canonical(self.b));bundle_path.chmod(0o600)
+        before=len(api.calls)
+        with patch("kikiops.publisher.time.time",return_value=87400):
+            receipt=publish_from_files(config,bundle_path,self.b["plan_sha256"],True,api)
+            self.assertEqual(receipt["number"],12)
+            self.assertTrue(all(method=="GET" for method,path,data in api.calls[before:]))
+            before=len(api.calls)
+            self.assertEqual(publish_from_files(config,bundle_path,self.b["plan_sha256"],True,api),receipt)
+            self.assertEqual(len(api.calls),before)
+            config.write_bytes(canonical({"enabled":True,"state":str(Path(self.tmp.name)/"new-state"),
+                                          "allowed_repositories":{REPO:42}}))
+            with self.assertRaises(ValueError):
+                publish_from_files(config,bundle_path,self.b["plan_sha256"],True,api)
+            self.assertEqual(len(api.calls),before)
+
+    def test_expiry_during_each_intent_fsync_prevents_that_send(self):
+        from kikiops import publisher
+        save=publisher._save_journal
+        for index,step in enumerate(("tree","commit","ref","pr")):
+            with self.subTest(step=step),tempfile.TemporaryDirectory() as tmp:
+                self.state=Path(tmp)/"state";api=RecoverableFake();clock=[1000]
+                def expire(path,record):
+                    save(path,record)
+                    if record["steps"].get(step,{}).get("state")=="intent":clock[0]=87400
+                with patch("kikiops.publisher._save_journal",side_effect=expire), \
+                        patch("kikiops.publisher.time.time",side_effect=lambda:clock[0]):
+                    with self.assertRaises(ValueError):
+                        publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,
+                                transport=api,allow_ci=True)
+                self.assertEqual(len(self.posts(api)),index)
+                self.assertEqual(self.journal()["steps"][step]["state"],"intent")
+                before=len(api.calls)
+                with self.assertRaises((ValueError,RuntimeError)):
+                    publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,
+                            transport=api,allow_ci=True,now=87401)
+                self.assertTrue(all(method=="GET" for method,path,data in api.calls[before:]))
+                self.assertEqual(len(self.posts(api)),index)
+
+    def test_crash_during_receipt_write_does_not_poison_completed_replay(self):
+        from kikiops import publisher
+        save=publisher._save_receipt;fdopen=publisher.os.fdopen;active=[False];written=[]
+        class InterruptedWrite:
+            def __init__(self,handle):self.handle=handle
+            def __enter__(self):self.handle.__enter__();return self
+            def __exit__(self,*args):return self.handle.__exit__(*args)
+            def write(self,data):
+                self.handle.write(data[:8]);self.handle.flush()
+                publisher.os.fsync(self.handle.fileno());written.append(data[:8])
+                raise PublicationCrash("Exit after partial receipt bytes")
+        def interrupt_open(*args,**kwargs):
+            handle=fdopen(*args,**kwargs)
+            return InterruptedWrite(handle) if active[0] else handle
+        def arm(*args):
+            active[0]=True
+            return save(*args)
+        api=RecoverableFake()
+        with patch("kikiops.publisher._save_receipt",side_effect=arm), \
+                patch("kikiops.publisher.os.fdopen",side_effect=interrupt_open):
+            with self.assertRaises(PublicationCrash):self.go(api)
+        self.assertEqual([len(data) for data in written],[8])
+        path=self.state/(self.b["plan_sha256"]+".receipt.json")
+        self.assertFalse(path.exists())
+        receipt=self.journal()["receipt"];before=len(api.calls)
+        self.assertEqual(self.go(api),receipt)
+        self.assertEqual(json.loads(path.read_bytes()),receipt)
+        self.assertEqual(len(api.calls),before)
+
+    def test_changed_approval_or_expiry_cannot_resume_unsent_work(self):
+        api=RecoverableFake(crash_after="tree")
+        with self.assertRaises(PublicationCrash):self.go(api)
+        writes=self.posts(api)
+        with self.assertRaises(ValueError):
+            publish(self.b,self.b["plan_sha256"],repo_id=43,state=self.state,transport=api,allow_ci=True,now=1000)
+        with self.assertRaises(ValueError):
+            publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,transport=api,allow_ci=True,now=87400)
+        api.stale=True
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertEqual(self.posts(api),writes)
+
+    def test_refreshed_approval_cannot_bypass_existing_branch_claim(self):
+        api=RecoverableFake(crash_after="tree")
+        with self.assertRaises(PublicationCrash):self.go(api)
+        changed=json.loads(json.dumps(self.b))
+        changed["plan"]["expires_at"]-=1
+        changed["plan_sha256"]=digest(canonical(changed["plan"]))
+        with self.assertRaises(ValueError):
+            publish(changed,changed["plan_sha256"],repo_id=42,state=self.state,transport=api,allow_ci=True,now=1000)
+        self.assertEqual(len(self.posts(api)),1)
+
+    def test_expiry_during_preflight_prevents_first_send(self):
+        clock=[1000];api=RecoverableFake()
+        original=api.request
+        def expire(method,path,data=None):
+            result=original(method,path,data)
+            if "/git/matching-refs/" in path:clock[0]=87400
+            return result
+        api.request=expire
+        with patch("kikiops.publisher.time.time",side_effect=lambda:clock[0]),self.assertRaises(ValueError):
+            publish(self.b,self.b["plan_sha256"],repo_id=42,state=self.state,transport=api,allow_ci=True)
+        self.assertFalse(self.posts(api))
+
+    def test_legacy_or_corrupt_journal_does_not_authorize_replay(self):
+        self.state.mkdir(mode=0o700)
+        path=self.state/(self.b["plan_sha256"]+".json")
+        for record in ({"state":"started","plan_sha256":self.b["plan_sha256"]},{"schema":2}):
+            path.write_text(json.dumps(record));path.chmod(0o600)
+            api=RecoverableFake()
+            with self.assertRaises(ValueError):self.go(api)
+            self.assertFalse(self.posts(api))
+
 
 if __name__=="__main__":unittest.main()

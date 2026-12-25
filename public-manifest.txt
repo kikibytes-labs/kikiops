@@ -78,3 +78,5 @@ tests/test_integration_candidate.py
 tests/test_merge_operations.py
 tests/test_merge_broker.py
 docs/solo-owner-integration.md
+kikiops/correction.py
+tests/test_correction.py

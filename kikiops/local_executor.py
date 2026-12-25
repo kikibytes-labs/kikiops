@@ -4,6 +4,8 @@ A container is defense in depth; a trusted local engine and isolated host remain
 operator prerequisites. No host-command fallback, image pull or build.
 """
 from __future__ import annotations
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import threading
 from .config import MAX_SNAPSHOT_FILES
 from .host_security import private_metadata, storage_preflight
 from .validation_snapshot import safe_path
+from .github import SHA
 
 TAIL_BYTES=32*1024
 
@@ -65,20 +68,70 @@ class LocalDocker:
                 or any(not isinstance(x,str) for x in identity["SecurityOptions"])
                 or not {"name=rootless","name=seccomp,profile=builtin","name=cgroupns"}.issubset(identity["SecurityOptions"])):
             raise ValueError("Rootless engine with seccomp and delegated cgroup v2 resource controls required")
-        return {"engine":identity,"image":fields[0],"architecture":fields[2],"transfer":"private-tar-v1",
-                "uid":os.getuid(),"gid":os.getgid(),"workspace_exec":self.plan.get("workspace_exec") is True}
+        return {"engine":identity,"image":fields[0],"architecture":fields[2],"transfer":"private-tar-v2",
+                "uid":os.getuid(),"gid":os.getgid(),"workspace_exec":self.plan.get("workspace_exec") is True,
+                "git_index":self.plan.get("git_index") is True}
 
-    def _archive(self, source, stream):
+    def _index_data(self, index):
+        enabled=self.plan.get("git_index") is True
+        if not enabled and index is None:return {},b""
+        if (not enabled or not isinstance(index,dict) or set(index)!={"candidate","tree","entries"}
+                or any(not isinstance(index[k],str) or not SHA.fullmatch(index[k]) for k in ("candidate","tree"))
+                or not isinstance(index["entries"],list) or not 1<=len(index["entries"])<=MAX_SNAPSHOT_FILES):
+            raise ValueError("Exact controller index evidence and approved policy required")
+        expected={};data=bytearray()
+        for entry in index["entries"]:
+            if not isinstance(entry,list) or len(entry)!=3 or any(not isinstance(v,str) for v in entry):
+                raise ValueError("Invalid index entry")
+            name,mode,oid=entry
+            path=safe_path(name.encode()).as_posix()
+            if (path in expected or path.split("/")[0].casefold()==".kikiops-index"
+                    or mode not in ("100644","100755") or not SHA.fullmatch(oid)):
+                raise ValueError("Invalid or conflicting index entry")
+            expected[path]=(mode,oid)
+            data.extend((mode+" "+oid+"\t"+path).encode()+b"\0")
+            if len(data)>self.plan["max_snapshot_mb"]*1024*1024:
+                raise ValueError("Index evidence exceeds snapshot budget")
+        return expected,bytes(data)
+
+    def _index_setup(self, index):
+        # Fixed commands and checked hexadecimal tree IDs only. Restrictions are
+        # local to bootstrap; test-created repositories keep their own Git env.
+        self._index_data(index)
+        if index is None:return ""
+        git=("/usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "
+             "GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "
+             "GIT_NO_REPLACE_OBJECTS=1 /usr/bin/git -c core.hooksPath=/dev/null "
+             "-c core.fsmonitor=false ")
+        return ('[ ! -e .git ] && [ ! -L .git ] && '+git+'init --quiet --object-format=sha1 --template= && '
+                +git+'update-index -z --index-info < .kikiops-index && '
+                '[ "$('+git+'write-tree --missing-ok)" = "'+index["tree"]+'" ] && '
+                'printf "%s\n" "'+index["candidate"]+'" "'+index["tree"]+'" > .git/kikiops-index-only && '
+                '/bin/rm -- .kikiops-index && ')
+
+    def _archive(self, source, stream, *, index=None):
         # Source is already an exact materialized Git tree. Recheck the transport
         # boundary without following links or exporting host ownership/metadata.
         if private_metadata(source,"directory")!="private":
             raise ValueError("Private snapshot required")
         def identity(info):
             return tuple(getattr(info,k) for k in ("st_dev","st_ino","st_mode","st_uid","st_gid","st_nlink","st_size","st_mtime_ns","st_ctime_ns"))
-        entries=[];total=0;archive_bytes=2*tarfile.BLOCKSIZE
+        expected,index_data=self._index_data(index)
+        entries=[];files=set();total=len(index_data);archive_bytes=2*tarfile.BLOCKSIZE
+        if index is not None:
+            metadata=tarfile.TarInfo(".kikiops-index");metadata.mode=0o600;metadata.size=len(index_data)
+            archive_bytes+=len(metadata.tobuf(format=tarfile.PAX_FORMAT))+(metadata.size+511)//512*512
         for path in source.rglob("*"):
             info=path.lstat();relative=safe_path(path.relative_to(source).as_posix().encode()).as_posix()
             directory=stat.S_ISDIR(info.st_mode)
+            if index is not None:
+                if relative.split("/")[0].casefold()==".kikiops-index":
+                    raise ValueError("Reserved index evidence path in source")
+                if not directory:
+                    files.add(relative)
+                    mode="100755" if info.st_mode&0o100 else "100644"
+                    if relative not in expected or expected[relative][0]!=mode:
+                        raise ValueError("Snapshot paths or modes differ from index evidence")
             if (info.st_uid!=os.getuid() or info.st_mode&0o077
                     or not (directory or stat.S_ISREG(info.st_mode))
                     or (not directory and info.st_nlink!=1)):
@@ -89,10 +142,11 @@ class LocalDocker:
             member.size=0 if directory else info.st_size
             total+=member.size
             entries.append((path,info,member))
-            if len(entries)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
+            if len(entries)+(index is not None)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
                 raise ValueError("Snapshot transport exceeds bounded size/count")
             archive_bytes+=len(member.tobuf(format=tarfile.PAX_FORMAT))+(member.size+511)//512*512
         if not entries:raise ValueError("Empty snapshot transport")
+        if index is not None and files!=set(expected):raise ValueError("Incomplete index snapshot")
         archive_bytes=((archive_bytes+tarfile.RECORDSIZE-1)//tarfile.RECORDSIZE)*tarfile.RECORDSIZE
         storage_preflight(self.root,required_bytes=archive_bytes,allocation_units=1)
         with tarfile.open(fileobj=stream,mode="w",format=tarfile.PAX_FORMAT) as archive:
@@ -101,9 +155,16 @@ class LocalDocker:
                 with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),"rb") as source_file:
                     if identity(os.fstat(source_file.fileno()))!=identity(info):
                         raise ValueError("Snapshot changed before transfer")
+                    if index is not None:
+                        h=hashlib.sha1(f"blob {member.size}\0".encode(),usedforsecurity=False)
+                        while chunk:=source_file.read(1024*1024):h.update(chunk)
+                        if h.hexdigest()!=expected[member.name][1]:
+                            raise ValueError("Snapshot bytes differ from index evidence")
+                        source_file.seek(0)
                     archive.addfile(member,source_file)
                     if identity(os.fstat(source_file.fileno()))!=identity(info):
                         raise ValueError("Snapshot changed during transfer")
+            if index is not None:archive.addfile(metadata,io.BytesIO(index_data))
         if stream.tell()>archive_bytes:raise ValueError("Snapshot archive exceeded capacity budget")
         stream.seek(0)
 
@@ -125,7 +186,7 @@ class LocalDocker:
             'done < /proc/self/mountinfo; '
             '[ "$tmp_mounts" = 1 ] && [ "$workspace_mounts" = 1 ] || exit 125; ')
 
-    def command(self, name, source, check):
+    def command(self, name, source, check, *, index=None):
         limits=self.plan["resources"]
         executable=self.plan.get("workspace_exec") is True
         execution="exec" if executable else "noexec"
@@ -147,7 +208,7 @@ class LocalDocker:
                 "--env","TMPDIR="+temp,"--env","CI=true","--env","TAR_OPTIONS=",
                 "--tmpfs",f"/workspace:rw,nosuid,nodev,{execution},size={limits['workspace_mb']}m,uid={os.getuid()},gid={os.getgid()},mode=0700",
                 "--workdir","/workspace","--entrypoint","/bin/sh",
-                self.plan["image_id"],"-c",guard+'umask 077; /bin/tar --extract --file=- --no-same-owner --no-same-permissions && '+scratch+'exec "$@" < /dev/null',
+                self.plan["image_id"],"-c",guard+'umask 077; /bin/tar --extract --file=- --no-same-owner --no-same-permissions && '+self._index_setup(index)+scratch+'exec "$@" < /dev/null',
                 "kikiops-check",*check["argv"]]
 
     def cleanup(self,name):
@@ -169,14 +230,14 @@ class LocalDocker:
         removed=self.cleanup(name)
         return stopped and removed
 
-    def run(self, source, check, *, name):
+    def run(self, source, check, *, name, index=None):
         tail=bytearray();p=None
         try:
             # A private regular file avoids blocking controller writes to a pipe
             # before the process timeout begins. Docker owns the inherited fd.
             with tempfile.TemporaryFile(dir=self.root) as archive:
-                self._archive(source,archive)
-                p=subprocess.Popen(self.command(name,source,check),env=self.env,stdin=archive,
+                self._archive(source,archive,index=index)
+                p=subprocess.Popen(self.command(name,source,check,index=index),env=self.env,stdin=archive,
                                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
         except (OSError,ValueError,tarfile.TarError):
             # Even closing the archive can fail after a successful spawn.

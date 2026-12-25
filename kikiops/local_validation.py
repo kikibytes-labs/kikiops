@@ -17,7 +17,7 @@ from .config import NAME, integer
 from .local_executor import LocalDocker
 from .store import private_state
 from .privacy import findings
-from .validation_snapshot import candidate_paths, materialize
+from .validation_snapshot import candidate_paths, materialize, index_evidence
 
 SCHEMA=1
 IMAGE=re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -64,7 +64,8 @@ def paths(value):
 def validate_plan(raw, project):
     required={"schema","enabled","isolated_host_acknowledged","project","docker_socket","image_id",
               "environment_epoch","cache_hours","max_snapshot_mb","resources","full_paths","checks"}
-    if (not isinstance(raw,dict) or set(raw) not in (required,required|{"workspace_exec"})
+    optional={"workspace_exec","git_index"}
+    if (not isinstance(raw,dict) or not required<=set(raw) or set(raw)-required-optional
             or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA):
         raise ValueError("Invalid local validation plan schema")
     if raw["project"]!=project.name:
@@ -73,7 +74,9 @@ def validate_plan(raw, project):
         raise ValueError("Validation flags must be booleans")
     if type(raw.get("workspace_exec",False)) is not bool:
         raise ValueError("Workspace execution requires an explicit boolean policy")
-    raw={**raw,"workspace_exec":raw.get("workspace_exec",False)}
+    if type(raw.get("git_index",False)) is not bool:
+        raise ValueError("Git index evidence requires an explicit boolean policy")
+    raw={**raw,"workspace_exec":raw.get("workspace_exec",False),"git_index":raw.get("git_index",False)}
     socket=raw["docker_socket"]
     if not isinstance(socket,str) or not Path(socket).expanduser().is_absolute() or "://" in socket:
         raise ValueError("Only an explicitly configured local Unix socket is supported")
@@ -235,7 +238,7 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
                  "plan_digest":report["plan_digest"],"environment":environment}
         report["environment_digest"]=digest(environment)
         report["evidence_only"]=evidence_only
-        snapshot=None;results=[];stop=False
+        snapshot=None;index=None;results=[];stop=False
         for check in selected:
             key=digest({**context,"check":check["name"]})
             previous=read_receipt(folder,key)
@@ -259,12 +262,13 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
             if snapshot is None:
                 snapshot=root/"source"
                 materialize(project,candidate,snapshot,max_bytes=plan["max_snapshot_mb"]*1024*1024)
+                if plan["git_index"]:index=index_evidence(project,candidate)
             record={"key":key,**context,"check":check["name"],"status":"running","started_at":when,"finished_at":None}
             save_receipt(folder,key,record)
             name="kikiops-validation-"+uuid.uuid4().hex
             active=mark_active(folder,key,name)
             try:
-                execution=executor.run(snapshot,check,name=name)
+                execution=executor.run(snapshot,check,name=name,**({"index":index} if index is not None else {}))
             except BaseException:
                 save_receipt(folder,key,{**record,"status":"interrupted","finished_at":now(),"detail":"Execution interrupted; inspect local environment"})
                 raise

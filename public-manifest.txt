@@ -39,6 +39,7 @@ kikiops/validation_snapshot.py
 kikiops/local_executor.py
 kikiops/local_validation.py
 tests/test_local_validation.py
+tests/test_index_validation.py
 examples/validation.example.json
 kikiops/review_evidence.py
 tests/test_review_evidence.py

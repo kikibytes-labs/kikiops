@@ -64,32 +64,12 @@ def _materialize(project, candidate, destination, *, max_bytes, max_files):
     integer(max_files,1,MAX_FILES,"max_files")
     if not SHA.fullmatch(candidate) or not local_objects(project,[candidate]):
         raise ValueError("Exact local candidate required")
-    raw=git_read(project,["ls-tree","-rz","--full-tree",candidate])
-    entries=[]; seen=set(); prefixes={}
-    for item in raw.split(b"\0"):
-        if not item:continue
-        meta,name=item.split(b"\t",1)
-        mode,kind,oid=meta.decode("ascii").split()
-        path=safe_path(name)
-        if mode not in ("100644","100755") or kind!="blob" or not SHA.fullmatch(oid):
-            raise ValueError("Validation supports regular committed files only; symlink/submodule requires manual validation")
-        # Conservative macOS case/normalization collisions fail before execution.
-        folded=unicodedata.normalize("NFC",str(path)).casefold()
-        if folded in seen:raise ValueError("Colliding Git paths")
-        seen.add(folded)
-        for count in range(1,len(path.parts)+1):
-            original="/".join(path.parts[:count])
-            normalized=unicodedata.normalize("NFC",original).casefold()
-            if normalized in prefixes and prefixes[normalized]!=original:
-                raise ValueError("Colliding Git directory/file names")
-            prefixes[normalized]=original
-        entries.append((path,mode,oid))
-        if len(entries)>max_files:raise ValueError("Snapshot file count exceeds configured limit")
-    if not entries:raise ValueError("Empty candidate cannot be validated")
+    entries,prefixes=tree_entries(project,candidate,max_files=max_files)
     request="".join(oid+"\n" for _,_,oid in entries).encode("ascii")
     info=git_read(project,["cat-file","--batch-check"],data=request).splitlines()
     if len(info)!=len(entries):raise ValueError("Missing blob metadata")
     sizes=[];total=0
+
     for (_,_,oid),line in zip(entries,info):
         parts=line.decode("ascii").split()
         if len(parts)!=3 or parts[:2]!=[oid,"blob"] or not parts[2].isdigit():
@@ -124,3 +104,39 @@ def _materialize(project, candidate, destination, *, max_bytes, max_files):
             target.chmod(0o700 if mode=="100755" else 0o600)
         if stream.read(1):raise ValueError("Unexpected extra blob data")
     return len(entries), total
+
+
+def tree_entries(project, candidate, *, max_files=MAX_FILES):
+    raw=git_read(project,["ls-tree","-rz","--full-tree",candidate])
+    entries=[];seen=set();prefixes={}
+    for item in raw.split(b"\0"):
+        if not item:continue
+        meta,name=item.split(b"\t",1)
+        mode,kind,oid=meta.decode("ascii").split()
+        path=safe_path(name)
+        if mode not in ("100644","100755") or kind!="blob" or not SHA.fullmatch(oid):
+            raise ValueError("Validation supports regular committed files only; symlink/submodule requires manual validation")
+        # Conservative macOS case/normalization collisions fail before execution.
+        folded=unicodedata.normalize("NFC",str(path)).casefold()
+        if folded in seen:raise ValueError("Colliding Git paths")
+        seen.add(folded)
+        for count in range(1,len(path.parts)+1):
+            original="/".join(path.parts[:count])
+            normalized=unicodedata.normalize("NFC",original).casefold()
+            if normalized in prefixes and prefixes[normalized]!=original:
+                raise ValueError("Colliding Git directory/file names")
+            prefixes[normalized]=original
+        entries.append((path,mode,oid))
+        if len(entries)>max_files:raise ValueError("Snapshot file count exceeds configured limit")
+    if not entries:raise ValueError("Empty candidate cannot be validated")
+    return entries,prefixes
+
+
+def index_evidence(project, candidate):
+    """Controller-created index input; never copy a checkout's Git metadata."""
+    if not SHA.fullmatch(candidate) or not local_objects(project,[candidate]):
+        raise ValueError("Exact local index candidate required")
+    entries,_=tree_entries(project,candidate)
+    tree=git_read(project,["rev-parse","--verify",candidate+"^{tree}"]).decode("ascii").strip()
+    if not SHA.fullmatch(tree):raise ValueError("Exact candidate tree required")
+    return {"candidate":candidate,"tree":tree,"entries":[[str(path),mode,oid] for path,mode,oid in entries]}

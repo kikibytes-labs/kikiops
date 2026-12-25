@@ -1,8 +1,10 @@
 """Prepare private exact-base regression/correction commits; never execute or publish."""
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +31,7 @@ class GitCleanupUnconfirmed(ValueError):
 MAX_OBJECTS = 200_000
 MAX_METADATA = MAX_OBJECTS * 100
 GIT_SECONDS = 300
+GROUP_EXIT_SECONDS = 2
 MAX_PREPARED_OBJECTS = MAX_OBJECTS + 2 * proposal.MAX_FILES * 242 + 8
 STORE_CONFIG = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n\tfsync = all\n"
 IDENTITY = "KikiOps <kikiops@localhost> 946684800 +0000"
@@ -72,12 +75,28 @@ def _git(root, *args, data=None, input_file=None, output=None, limit=MAX_METADAT
                 code = process.wait(timeout=max(0.01, deadline-time.monotonic()))
                 if code:raise ValueError("Required local Git evidence unavailable or corrupt")
             except BaseException:
-                cleanup_error = False
+                cleanup_error = recheck = False
                 try:os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:pass
+                except PermissionError:recheck = True
                 except OSError:cleanup_error = True
+                # A second interruption here also leaves cleanup unconfirmed.
                 try:process.wait(timeout=10)
-                except (OSError, subprocess.TimeoutExpired):cleanup_error = True
+                except BaseException:cleanup_error = True
+                if recheck and not cleanup_error:
+                    # macOS refuses to signal a group whose members are exiting,
+                    # briefly even after its leader is reaped. Only a group that
+                    # no longer exists is confirmed; anything else stays an error.
+                    gone_by = time.monotonic() + GROUP_EXIT_SECONDS
+                    try:
+                        while True:
+                            try:os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:break
+                            except OSError:pass
+                            if time.monotonic() >= gone_by:
+                                cleanup_error = True;break
+                            time.sleep(0.01)
+                    except BaseException:cleanup_error = True
                 if cleanup_error:
                     raise GitCleanupUnconfirmed("Local Git cleanup unconfirmed; inspection required") from None
                 raise
@@ -94,7 +113,8 @@ def _base(project):
     return value
 
 
-def _inventory(root, base, max_bytes):
+def _inventory(root, base, max_bytes, *, max_objects=None):
+    max_objects = MAX_OBJECTS if max_objects is None else min(max_objects, MAX_OBJECTS)
     if _git(root, "rev-parse", "--is-shallow-repository", limit=64).strip() != b"false":
         raise ValueError("Complete non-shallow base history required")
     paths = _git(root, "rev-parse", "--git-path", "objects", "--git-path", "info/grafts",
@@ -111,9 +131,9 @@ def _inventory(root, base, max_bytes):
     if any(key.lower() == "extensions.partialclone" or
            (key.lower().startswith("remote.") and key.lower().endswith(".promisor")) for key in settings):
         raise ValueError("Partial clone history cannot prepare candidates")
-    raw = _git(root, "rev-list", "--objects", "--no-object-names", base, "--", limit=MAX_OBJECTS*41)
+    raw = _git(root, "rev-list", "--objects", "--no-object-names", base, "--", limit=max_objects*41)
     objects = raw.decode("ascii").splitlines()
-    if (not objects or len(objects)>MAX_OBJECTS or len(set(objects))!=len(objects)
+    if (not objects or len(objects)>max_objects or len(set(objects))!=len(objects)
             or any(not SHA.fullmatch(oid) for oid in objects)):
         raise ValueError("Reachable base object inventory exceeds bounds or is incomplete")
     objects.sort(); request = "".join(oid+"\n" for oid in objects).encode("ascii")
@@ -129,6 +149,23 @@ def _inventory(root, base, max_bytes):
         if total > max_bytes:raise ValueError("Reachable base objects exceed approved unpacked byte limit")
     return {"count": len(objects), "unpacked_bytes": total,
             "digest": proposal.digest(b"\n".join(rows)+b"\n")}, request
+
+
+def still_applies(project, manifest, base):
+    """Whether a finished patch fits a newer base: same history, and none of its files changed."""
+    try:
+        _git(project.path,"merge-base","--is-ancestor",manifest["head"],base)
+        current=proposal.read_scoped(project,base,manifest["paths"],_git)
+    except GitCleanupUnconfirmed:raise
+    except ValueError:return False
+    return {name:proposal.digest(value.encode()) for name,value in current.items()}==manifest["originals"]
+
+
+def base_allowed(queue, project, author_task, manifest, base):
+    """The author's exact base, or the one newer base this controller moved the unchanged patch to."""
+    if base==manifest["head"]:return True
+    row=queue.db.execute("SELECT base FROM moved_fixes WHERE author_task=?",(author_task,)).fetchone()
+    return bool(row) and row["base"]==base and still_applies(project,manifest,base)
 
 
 def _evidence(queue, config, project, author_task, regression_paths):
@@ -157,23 +194,25 @@ def _evidence(queue, config, project, author_task, regression_paths):
         review, review_run = execution(queue,review["id"])
         report = validate(json.loads(review["result"]))
         if (review["status"]!="complete" or review["id"]==author_task or report["status"]!="complete"
-                or report["risk"]!="LOW" or report["findings"]
+                or report["risk"] not in ("LOW","MEDIUM") or report["findings"]
                 or author_run["id"]==review_run["id"] or author_run["finished"]>review_run["started"]
                 or json.loads(review["payload"])!={"kind":"proposal_review","proposal":manifest,"author_task":author_task}):
-            raise ValueError("Separate completed LOW review without findings required")
+            raise ValueError("Separate completed LOW or MEDIUM review without findings required")
         identity = {"controller_id":queue.control("controller_id"), "author_task":author_task,
                     "author_execution":author_run["id"],"author_result_digest":author_run["result_digest"],
                     "review_task":review["id"],"review_execution":review_run["id"],
                     "review_result_digest":review_run["result_digest"]}
     base = _base(project)
-    if base!=manifest["head"]:raise ValueError("Current base differs from approved defect")
+    if not base_allowed(queue,project,author_task,manifest,base):raise ValueError("Current base differs from approved defect")
     patch = proposal.load_verified(config.state,manifest,project.name)
     originals = proposal.read_scoped(project,base,manifest["paths"],_git)
     if {name:proposal.digest(value.encode()) for name,value in originals.items()}!=manifest["originals"]:
         raise ValueError("Exact proposal originals changed")
     replacements = materialize_replacements(originals,patch)
     changed = {item["path"] for item in replacements}
-    if not set(regression_paths)<changed:
+    # A grouped author may leave some offered findings, and their tests, for later.
+    regression_paths = [name for name in regression_paths if name in changed]
+    if not regression_paths or not set(regression_paths)<changed:
         raise ValueError("Nonempty changed regression subset and separate correction required")
     plan = {"schema":1,"project":project.name,"repository":project.repository,"source":str(project.path.resolve()),
             "base_branch":project.base,"base":base,**identity,"proposal_digest":manifest["digest"],
@@ -448,16 +487,18 @@ def _assertion_failure(output,marker):
     errors=[event for event in events if event.get("type")=="error"]
     starts=[event for event in events if event.get("type")=="start"]
     done=[event for event in events if event.get("type")=="done"]
-    if (len(errors)!=1 or len(starts)!=1 or starts[0].get("protocolVersion")!="0.1.1"
+    if (not errors or len(starts)!=1 or starts[0].get("protocolVersion")!="0.1.1"
             or len(done)!=1 or done[0].get("success") is not False or events[-1]!=done[0]):return False
-    error=errors[0];test=error.get("testID")
-    if (type(test) is not int or error.get("isFailure") is not True or not isinstance(error.get("error"),str)
-            or marker not in error["error"].splitlines()):return False
-    started=[e for e in events if e.get("type")=="testStart" and isinstance(e.get("test"),dict) and e["test"].get("id")==test]
-    finished=[e for e in events if e.get("type")=="testDone" and e.get("testID")==test]
-    return (len(started)==1 and len(finished)==1 and finished[0].get("result")=="failure"
-            and not any(e.get("type")=="testDone" and e.get("result") in ("failure","error")
-                        and e.get("testID")!=test for e in events))
+    # Grouped fixes may prove several bugs at once, but every failure must be an assertion.
+    tests=[error.get("testID") for error in errors]
+    if (any(type(test) is not int for test in tests) or len(set(tests))!=len(tests)
+            or any(error.get("isFailure") is not True or not isinstance(error.get("error"),str) for error in errors)
+            or not any(marker in error["error"].splitlines() for error in errors)):return False
+    for test in tests:
+        started=[e for e in events if e.get("type")=="testStart" and isinstance(e.get("test"),dict) and e["test"].get("id")==test]
+        finished=[e for e in events if e.get("type")=="testDone" and e.get("testID")==test]
+        if len(started)!=1 or len(finished)!=1 or finished[0].get("result")!="failure":return False
+    return not any(e.get("type")=="testDone" and e.get("result") in ("failure","error") and e.get("testID") not in tests for e in events)
 
 
 def publication_evidence(queue,config,author_task,regression_check,assertion_marker,*,local=None):
@@ -550,7 +591,9 @@ def continuation_plan(queue,config,project_name,author_task,regression_paths,*,m
     paths=proposal.check_scope(regression_paths)
     if approved["role"]!=row["role"] or not set(paths)<set(proposal.check_scope(payload["paths"])):
         raise ValueError("Separate regression and correction scopes required")
-    if _base(project)!=payload["head"]:raise ValueError("Correction base changed")
+    manifest=json.loads(row["result"] or "{}").get("proposal") or {"head":payload["head"]}
+    if _base(project)!=payload["head"] and (len(manifest)==1 or not base_allowed(queue,project,author_task,manifest,_base(project))):
+        raise ValueError("Correction base changed")
     plan=project_plan(config,project)
     if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
         raise ValueError("Explicit local validation plan and isolated host required")
@@ -575,14 +618,19 @@ def enroll_continuation(queue,config,plan,approved_digest):
     _current_continuation(queue,config,plan)
     with queue.transaction():
         _current_continuation(queue,config,plan)
-        row=queue.db.execute("SELECT approval FROM correction_continuations WHERE author_task=?",(plan["author_task"],)).fetchone()
-        if row:
-            if json.loads(row["approval"])!=plan:raise ValueError("Existing continuation approval cannot be replaced")
-            return False
-        queue.db.execute("INSERT INTO correction_continuations VALUES(?,?,'enrolled',NULL,?)",
-                         (plan["author_task"],canonical(plan).decode(),time.time()))
-        queue.event("continuation_enrolled","Exact correction-to-validation continuation approved",plan["author_task"])
-        return True
+        return _admit_continuation(queue,plan)
+
+
+def _admit_continuation(queue,plan):
+    # The caller holds the transaction in which this exact plan was rechecked.
+    row=queue.db.execute("SELECT approval FROM correction_continuations WHERE author_task=?",(plan["author_task"],)).fetchone()
+    if row:
+        if json.loads(row["approval"])!=plan:raise ValueError("Existing continuation approval cannot be replaced")
+        return False
+    queue.db.execute("INSERT INTO correction_continuations VALUES(?,?,'enrolled',NULL,?)",
+                     (plan["author_task"],canonical(plan).decode(),time.time()))
+    queue.event("continuation_enrolled","Exact correction-to-validation continuation approved",plan["author_task"])
+    return True
 
 
 def _continuation_state(queue,author_task,status,result):
@@ -625,6 +673,9 @@ def recover_continuations(queue,config):
     for row in queue.db.execute("SELECT * FROM correction_publications WHERE status='inspecting'").fetchall():
         queue.pause("Interrupted publication inspection; verify process cleanup before resuming",recovery=True)
         _publication_state(queue,row["author_task"],"inspection_interrupted",json.loads(row["result"]))
+    for row in queue.db.execute("SELECT * FROM correction_integrations WHERE status='inspecting'").fetchall():
+        queue.pause("Interrupted integration inspection; verify process cleanup before resuming",recovery=True)
+        _integration_state(queue,row["author_task"],"inspection_interrupted",json.loads(row["result"]))
     rows=queue.db.execute("SELECT * FROM correction_continuations WHERE status IN ('inspecting','preparing')").fetchall()
     for row in rows:
         result=json.loads(row["result"] or "{}")
@@ -727,7 +778,7 @@ def publication_plan(queue,config,author_task,*,regression_check,assertion_marke
     require_clear(assertion_marker.encode())
     value={"schema":1,"controller_id":queue.control("controller_id"),"project":project.name,
            "author_task":author_task,"continuation_digest":proposal.digest(canonical(approved)),
-           "regression_check":regression_check,"assertion_marker":assertion_marker,
+           "regression_check":regression_check,"assertion_marker":assertion_marker,"base":_base(project),
            "workflow_tree_digest":workflow_digest(tree_entries(project,_base(project)))}
     return {"plan":value,"plan_digest":proposal.digest(canonical(value))}
 
@@ -810,7 +861,9 @@ def publication_export(queue,config,author_task,*,local=None):
         if fresh!=result["bundle"]:raise ValueError("Publication evidence changed since outbox preparation")
     except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
         if isinstance(error,GitCleanupUnconfirmed):queue.pause("Publication inspection cleanup requires verification",recovery=True)
-        _publication_state(queue,author_task,"blocked",{"summary":"Publication authorization no longer current"})
+        # The host asks for this only before it requests a PR, so an expired export was never sent.
+        late={"unsent":True} if result["bundle"]["plan"]["expires_at"]<=time.time() else {}
+        _publication_state(queue,author_task,"blocked",{"summary":"Publication authorization no longer current",**late})
         raise
     _publication_state(queue,author_task,"ready",result)
     return {"schema":1,"controller_id":queue.control("controller_id"),"project":approved["project"],
@@ -845,3 +898,280 @@ def ack_publication(queue,author_task,approval_digest,receipt):
                          (canonical(result).decode(),time.time(),author_task))
         queue.event("correction_publication","Host publication outcome recorded; integration still required",author_task)
     return receipt
+
+
+def block_unsent(queue,project,author_task,approval_digest):
+    """The host proved no PR request was ever attempted, so this approval can end."""
+    row=queue.db.execute("SELECT * FROM correction_publications WHERE author_task=?",(author_task,)).fetchone()
+    if not row or json.loads(row["approval"])["project"]!=project.name or proposal.digest(canonical(json.loads(row["approval"])))!=approval_digest:
+        raise ValueError("Exact enrolled publication required")
+    if row["status"]=="blocked":return
+    if row["status"]!="ready":raise ValueError("Only an unpublished outbox entry can end unsent")
+    _publication_state(queue,author_task,"blocked",{"summary":"It could not be sent to GitHub in time","unsent":True})
+
+
+# Two commits cross from the host. Everything else in the published tree already
+# exists locally, because it is byte-identical to the validated correction.
+MAX_COMMIT_BYTES = 4096
+MAX_TRANSFER_OBJECTS = 2000
+MAX_TRANSFER_BYTES = 16*1024*1024
+INTEGRATION_ERRORS = (ValueError,LookupError,TypeError,OSError,RuntimeError,subprocess.SubprocessError)
+
+
+def _published(queue,author_task):
+    row=queue.db.execute("SELECT * FROM correction_publications WHERE author_task=?",(author_task,)).fetchone()
+    if not row:raise ValueError("Explicit publication enrollment required before integration enrollment")
+    return row
+
+
+def integration_plan(queue,config,author_task,*,priority="P1"):
+    """Bind one published correction to the final integration lane; never merge authority."""
+    from .integration import project_policy
+    from .local_validation import digest
+    from .store import SEVERITY
+    from .validation_queue import project_binding,project_plan
+    integer(author_task,1,2**63-1,"author_task")
+    if priority not in SEVERITY:raise ValueError("Explicit integration priority required")
+    row=_published(queue,author_task)
+    if row["status"] in ("blocked","inspection_interrupted"):raise ValueError("Publication requires private inspection first")
+    publication=json.loads(row["approval"]);_current_publication(queue,config,publication)
+    project=config.projects[publication["project"]];policy=project_policy(project);plan=project_plan(config,project)
+    if (not config.local_validation_queue_enabled or digest(plan)!=policy["validation_plan_digest"]
+            or publication["workflow_tree_digest"]!=policy["workflow_tree_digest"]):
+        raise ValueError("Integration policy differs from the approved validation plan or workflows")
+    value={"schema":1,"controller_id":queue.control("controller_id"),"project":project.name,
+           "project_binding":project_binding(project),"author_task":author_task,
+           "publication_digest":proposal.digest(canonical(publication)),"policy_digest":digest(policy),
+           "validation_plan_digest":digest(plan),"priority":priority,
+           "acquisition":{"commits":2,"max_commit_bytes":MAX_COMMIT_BYTES}}
+    return {"plan":value,"plan_digest":proposal.digest(canonical(value)),"merge_authorized":False}
+
+
+def _current_integration(queue,config,approved):
+    current=integration_plan(queue,config,approved["author_task"],priority=approved["priority"])
+    if current["plan"]!=approved:raise ValueError("Integration enrollment changed")
+    return config.projects[approved["project"]]
+
+
+def enroll_integration(queue,config,plan,approved_digest):
+    """Admit one exact continuation, or explicitly reopen the same blocked one."""
+    if not isinstance(plan,dict) or proposal.digest(canonical(plan))!=approved_digest:
+        raise ValueError("Exact integration enrollment digest required")
+    with queue.transaction():
+        _current_integration(queue,config,plan)
+        row=queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?",(plan["author_task"],)).fetchone()
+        if row and json.loads(row["approval"])!=plan:
+            # A changed policy or plan needs a new approval, but never under live work.
+            if row["status"]!="blocked":raise ValueError("Active integration enrollment cannot be replaced")
+        elif row and row["status"]!="blocked":return False
+        queue.db.execute("INSERT OR REPLACE INTO correction_integrations VALUES(?,?,'enrolled',NULL,?)",
+                         (plan["author_task"],canonical(plan).decode(),time.time()))
+        queue.event("integration_enrolled","Exact published correction approved for the integration lane",plan["author_task"])
+    return True
+
+
+def _integration_state(queue,author_task,status,result):
+    with queue.transaction():
+        queue.db.execute("UPDATE correction_integrations SET status=?,result=?,updated=? WHERE author_task=?",
+                         (status,canonical(result).decode(),time.time(),author_task))
+        queue.event("correction_integration",status,author_task)
+
+
+def _block_integration(queue,config,row,result,summary,error=None):
+    """Stop this work and free its lane, unless a host claim still owns the outcome."""
+    from . import merge_train
+    if isinstance(error,GitCleanupUnconfirmed):
+        queue.pause("Integration inspection cleanup requires verification",recovery=True)
+    project=config.projects.get(json.loads(row["approval"])["project"])
+    if "ticket" not in result and result.get("ticketing") and project:
+        # Interrupted between admission and recording: find this exact PR head's own ticket.
+        # A different priority means admission was refused and the ticket belongs to someone else.
+        receipt=json.loads(_published(queue,row["author_task"])["result"])["receipt"];priority=json.loads(row["approval"])["priority"]
+        for entry in merge_train.list_train(queue,project)["entries"]:
+            if (entry["pr"],entry["head"],entry["severity"])==(receipt["number"],receipt["head"],priority):result={**result,"ticket":entry["id"]}
+    if "ticket" in result:
+        try:
+            if not project:raise ValueError("Project no longer allowlisted")
+            ticket=merge_train.ticket(queue,project,result["ticket"])
+            if ticket["status"] in ("queued","reserved"):
+                merge_train.release(queue,project,ticket["id"],ticket["revision"],"failed")
+        except ValueError:
+            # The lane may stay held, but blocked work must never still be offered to the host.
+            queue.db.execute("UPDATE merge_operations SET status='retired' WHERE ticket_id=? AND status='ready'",(result["ticket"],))
+            # An unresolved host claim owns the lane until it is acknowledged.
+            if queue.db.execute("SELECT 1 FROM merge_operations WHERE ticket_id=? AND status='claimed'",(result["ticket"],)).fetchone():
+                if queue.db.execute("SELECT status FROM correction_integrations WHERE author_task=?",(row["author_task"],)).fetchone()["status"]!=row["status"]:
+                    _integration_state(queue,row["author_task"],row["status"],result)
+                return {"author_task":row["author_task"],"status":row["status"]}
+            summary+="; its lane reservation could not be released, inspect the merge train"
+    _integration_state(queue,row["author_task"],"blocked",{**result,"summary":summary,"merge_authorized":False})
+    return {"author_task":row["author_task"],"status":"blocked","summary":summary}
+
+
+def integration_request(queue,project):
+    """The exact published PR for which this controller needs a host observation."""
+    for row in queue.db.execute("SELECT * FROM correction_integrations WHERE status IN ('enrolled','waiting_lane') "
+                                "ORDER BY updated,author_task").fetchall():
+        approved=json.loads(row["approval"]);publication=_published(queue,row["author_task"])
+        if approved["project"]!=project.name or publication["status"]!="published":continue
+        receipt=json.loads(publication["result"])["receipt"]
+        # Rotate on selection, so one PR the host cannot read never starves the others.
+        queue.db.execute("UPDATE correction_integrations SET updated=? WHERE author_task=?",(time.time(),row["author_task"]))
+        return {"schema":1,"controller_id":approved["controller_id"],"project":project.name,
+                "author_task":row["author_task"],"approval_digest":proposal.digest(canonical(approved)),
+                "pr":receipt["number"],"head":receipt["head"],"base":receipt["base"]}
+    return None
+
+
+def _acquire(queue,project,correction,commits,*,head,base,candidate):
+    """Add verified objects to the source database; refs, index and files stay untouched."""
+    tree=correction["correction_tree"]
+    if not isinstance(commits,list) or len(commits)!=2:raise ValueError("Exact head and candidate commits required")
+    parents={head:[base],candidate:[base,head]}
+    if len(parents)!=2:raise ValueError("Distinct head and candidate required")
+    raw={}
+    for oid,encoded in zip((head,candidate),commits):
+        if not isinstance(encoded,str) or len(encoded)>MAX_COMMIT_BYTES*4//3+4:raise ValueError("Commit exceeds the approved bound")
+        data=base64.b64decode(encoded,validate=True)
+        expected="".join(["tree ",tree,"\n",*("parent "+p+"\n" for p in parents[oid]),"author "]).encode()
+        if (len(data)>MAX_COMMIT_BYTES or not data.startswith(expected)
+                or hashlib.sha1(b"commit "+str(len(data)).encode()+b"\0"+data).hexdigest()!=oid):
+            raise ValueError("Published commit differs from the validated correction")
+        raw[oid]=data
+    store=queue.state.resolve()/"corrections"/correction["preparation_digest"]/"objects.git";_directory(store)
+    # Reading the proof store never changes it; every copied object is checked by hash.
+    listed=_git(store,"rev-list","--objects","--no-object-names",correction["correction_candidate"],"--not",base,"--",
+                limit=MAX_TRANSFER_OBJECTS*41).split()
+    rows=[line.decode("ascii").split() for line in _git(store,"cat-file","--batch-check=%(objectname) %(objecttype) %(objectsize)",
+          data=b"".join(oid+b"\n" for oid in listed)).splitlines()]
+    if len(rows)!=len(listed) or any(len(r)!=3 or not r[2].isdigit() for r in rows) or sum(int(r[2]) for r in rows)>MAX_TRANSFER_BYTES:
+        raise ValueError("Validated correction objects exceed the acquisition bound")
+    storage_preflight(project.path,required_bytes=sum(int(r[2]) for r in rows)+2*MAX_COMMIT_BYTES,allocation_units=len(rows)+2)
+    def write(kind,oid,data):
+        if _git(project.path,"hash-object","-w","-t",kind,"--stdin",data=data,limit=64).decode().strip()!=oid:
+            raise ValueError("Acquired object identity differs")
+    # Children first, commits last: an interrupted copy leaves only harmless unreferenced objects.
+    for kind in ("blob","tree"):
+        for oid,_,size in reversed([r for r in rows if r[1]==kind]):
+            write(kind,oid,_git(store,"cat-file",kind,oid,limit=int(size)))
+    for oid,data in raw.items():write("commit",oid,data)
+
+
+def accept_candidate(queue,config,project,request):
+    """Turn one fresh host observation into acquired objects, a reservation and queued validation.
+
+    The host reports facts only. It cannot choose the PR, head, base or tree.
+    """
+    from . import integration,merge_train
+    from .validation_queue import enqueue_validation
+    observed=request.get("observation") if isinstance(request,dict) else None
+    if (not isinstance(request,dict) or set(request)!={"author_task","approval_digest","observation","commits"}
+            or not isinstance(observed,dict) or set(observed)!={"state","head","base","candidate"}
+            or observed["state"] not in ("OPEN","MERGED","CLOSED","CHANGED")
+            or any(not isinstance(observed[k],str) or not SHA.fullmatch(observed[k]) for k in ("head","base"))):
+        raise ValueError("Exact bounded host observation required")
+    integer(request["author_task"],1,2**63-1,"author_task")
+    if queue.control("paused")=="1":raise ValueError("Paused controller cannot accept an integration candidate")
+    recover_continuations(queue,config)
+    if queue.control("paused")=="1":raise ValueError("Interrupted inspection requires recovery first")
+    row=queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?",(request["author_task"],)).fetchone()
+    if not row:raise ValueError("Explicit integration enrollment required")
+    approved=json.loads(row["approval"]);publication=_published(queue,row["author_task"])
+    if approved["project"]!=project.name or proposal.digest(canonical(approved))!=request["approval_digest"]:
+        raise ValueError("Host observation belongs to another enrollment")
+    if row["status"] not in ("enrolled","waiting_lane"):
+        # A lost host response: report the durable state without repeating anything.
+        return {"author_task":row["author_task"],"status":row["status"]}
+    if publication["status"]!="published":raise ValueError("Verified publication receipt required")
+    outbox=json.loads(publication["result"]);receipt=outbox["receipt"];result=json.loads(row["result"] or "{}")
+    if observed["state"]!="OPEN" or any(observed[k]!=receipt[k] for k in ("head","base")):
+        moved=observed["state"]=="OPEN" and observed["head"]==receipt["head"]
+        return _block_integration(queue,config,row,{**result,"moved":moved},"Published PR or its base changed; a new correction is required")
+    _integration_state(queue,row["author_task"],"inspecting",{**result,"resume_status":row["status"]})
+    try:
+        if _current_integration(queue,config,approved)!=project:raise ValueError("Allowlisted project changed")
+        head,base,candidate,number=receipt["head"],receipt["base"],observed["candidate"],receipt["number"]
+        if not isinstance(candidate,str) or not SHA.fullmatch(candidate):raise ValueError("Exact merge candidate required")
+        _acquire(queue,project,outbox["bundle"]["plan"]["correction"],request["commits"],head=head,base=base,candidate=candidate)
+        integration.initialize(queue)
+        def observer(_,wanted):
+            if wanted!=number:raise ValueError("Another ticket needs its own observation")
+            return {"state":"OPEN","head":head,"base":base}
+        _integration_state(queue,row["author_task"],"inspecting",{**result,"ticketing":True,"resume_status":row["status"]})
+        result={**result,"ticketing":True}
+        # Red and green validation of this exact tree is the approved focused preflight.
+        ticket=merge_train.enqueue(queue,project,number,head,approved["priority"],preflight_acknowledged=True,observer=observer)["ticket"]
+        result={"ticket":ticket["id"],"merge_authorized":False}
+        _integration_state(queue,row["author_task"],"inspecting",{**result,"resume_status":row["status"]})
+        first=next(iter(merge_train.list_train(queue,project)["entries"]),None)
+        if first is None:raise ValueError("Integration ticket was released during admission")
+        if first["id"]!=ticket["id"]:
+            _integration_state(queue,row["author_task"],"waiting_lane",result)
+            return {"author_task":row["author_task"],"status":"waiting_lane"}
+        if first["status"]=="queued":first=merge_train.reserve(queue,project,observer=observer)["ticket"]
+        if first["status"]!="reserved" or any(first[k]!=v for k,v in (("id",ticket["id"]),("pr",number),("head",head),("base",base))):
+            raise ValueError("Reservation does not belong to this exact candidate")
+        task,_=enqueue_validation(queue,config,project.name,candidate,base,approved["validation_plan_digest"],priority=approved["priority"])
+        _integration_state(queue,row["author_task"],"validating",
+                           {**result,"revision":first["revision"],"candidate":candidate,"validation_task":task})
+        return {"author_task":row["author_task"],"status":"validating"}
+    except INTEGRATION_ERRORS as error:
+        return _block_integration(queue,config,row,result,"Integration candidate requires private inspection; no automatic retry",error)
+
+
+def advance_integrations(queue,config):
+    """Controller-only: validated candidate, separate review, then one immutable export."""
+    from . import integration
+    recover_continuations(queue,config)
+    if queue.control("paused")=="1" or not config.local_validation_queue_enabled:return
+    rows=queue.db.execute("SELECT * FROM correction_integrations WHERE status IN "
+        "('validating','reviewing','exported') ORDER BY updated,author_task LIMIT 16").fetchall()
+    for row in rows:
+        author_task=row["author_task"];status=row["status"];result=json.loads(row["result"]);approved=json.loads(row["approval"])
+        queue.db.execute("UPDATE correction_integrations SET updated=? WHERE author_task=?",(time.time(),author_task))
+        try:
+            author=queue.db.execute("SELECT status FROM tasks WHERE id=?",(author_task,)).fetchone()
+            if status=="reviewing":
+                # An export that committed just before an interruption is already durable; adopt it.
+                prepared=queue.db.execute("SELECT id FROM merge_operations WHERE ticket_id=? AND revision=?",
+                                          (result["ticket"],result["revision"])).fetchone()
+                if prepared:
+                    status="exported";result={**result,"operation":prepared["id"]}
+                    _integration_state(queue,author_task,status,result);row={**dict(row),"status":status}
+            if status=="exported":
+                operation=integration.operation(queue,config.projects[approved["project"]],result["operation"])
+                if operation["status"]=="acknowledged":
+                    if json.loads(operation["outcome"])["status"]=="merged":_integration_state(queue,author_task,"integrated",result)
+                    else:
+                        if json.loads(operation["outcome"])["reason"]=="merged_differently":result={**result,"merged_differently":True}
+                        _block_integration(queue,config,row,result,"Host integration was refused, cancelled before sending or merged differently")
+                elif operation["status"]=="retired":
+                    _block_integration(queue,config,row,result,"Host cancelled the unsent integration before claiming it")
+                elif operation["status"]=="ready" and (author["status"]!="waiting_owner"
+                        or time.time()>=json.loads(operation["envelope"])["evidence"]["expires_at"]):
+                    _block_integration(queue,config,row,result,"Unsent integration was withdrawn or its evidence expired")
+                continue
+            if author["status"]!="waiting_owner":raise ValueError("Author proposal withdrawn or stale")
+            while status in ("validating","reviewing"):
+                key="validation_task" if status=="validating" else "review_task"
+                task=queue.db.execute("SELECT * FROM tasks WHERE id=?",(result[key],)).fetchone()
+                # An interrupted run needs its explicit operator retry, then continues here.
+                if task["status"] in ("ready","running","interrupted"):break
+                if task["status"]!="complete":raise ValueError("Candidate validation or review did not pass")
+                _integration_state(queue,author_task,"inspecting",{**result,"resume_status":status})
+                project=_current_integration(queue,config,approved)
+                published=json.loads(_published(queue,author_task)["result"]);receipt=published["receipt"]
+                if status=="validating":
+                    review,_=integration.enqueue_review(queue,config,project,author_task,pr=receipt["number"],head=receipt["head"],
+                        base=receipt["base"],candidate=result["candidate"],priority=approved["priority"])
+                    payload=json.loads(queue.db.execute("SELECT payload FROM tasks WHERE id=?",(review,)).fetchone()["payload"])
+                    if payload["author_execution"]!=published["bundle"]["plan"]["correction"]["author_execution"]:
+                        raise ValueError("Published author execution changed")
+                    status="reviewing";result={**result,"review_task":review}
+                else:
+                    envelope=integration.prepare_operation(queue,config,project,result["ticket"],result["revision"],result["review_task"])
+                    status="exported";result={**result,"operation":envelope["operation_id"]}
+                _integration_state(queue,author_task,status,result)
+        except INTEGRATION_ERRORS as error:
+            _block_integration(queue,config,row,result,"Integration did not pass its gates; inspect privately, no automatic retry",error)
+        if queue.control("paused")=="1":return

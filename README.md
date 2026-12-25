@@ -15,6 +15,13 @@ product decisions and reviewer escalations remain blocked for owner judgment.
 This is an offline-tested handoff; complete project cutover still requires the
 real workflow and applicable toolchain/platform acceptance described in the guide.
 
+## Standing autonomy
+
+An optional private policy lets KikiOps find, group, fix, review and merge routine
+corrections without per-fix approval. Business-logic and severe-risk changes wait
+for the owner, and a plain-English log records the rest. See
+[standing autonomy](docs/standing-autonomy.md).
+
 ## Coordinated final integration
 
 The operator-controlled [merge train](docs/merge-train.md) reserves one final
@@ -75,7 +82,7 @@ Investigate each finding locally without sending its value to a model or testing
 
 For **verified non-secret matches only**, an operator may prepare a private sibling JSON file and name it with the project's optional `credential_review` setting. Copy only `schema`, `project`, `repository`, `head`, `scanner_digest` and `findings` from the report. Add `classification: "non_secret"` and a substantive, value-free `evidence` explanation to each finding. Keep the file owner-only (0600), outside source and state. No command automatically approves findings. The operator owns the truth of the classification; the program cannot certify it.
 
-Dispatch rescans all files and requires every exact finding, its whole-file digest, coordinates, project/repository, full commit and scanner rules to match the review. Changed commits, rules or incomplete records fail closed. There are no wildcard paths or ignored files; credential-shaped paths cannot be approved. The snapshot keeps every original byte. Inventory is capped at 1,000 findings; private review files are bounded at 32 MiB and each evidence explanation at 2,000 UTF-8 bytes. Exceeding any limit leaves source blocked. Filesystem failures report no original path. Local Git reads disable replacement objects so a reported commit cannot silently select a replacement tree. Reviews are never included in the model snapshot or prompt. Raw input values and scoped source are screened before JSON encoding, then the assembled prompt is screened again. Prompt/diff and public-publication scanning remain unconditional, so a proposal that includes a matching literal can still be blocked even when its source snapshot was reviewed.
+Dispatch rescans all files and requires every exact finding, its whole-file digest, coordinates, project/repository, full commit and scanner rules to match the review. Changed commits, rules or incomplete records fail closed, unless the private file opts in to carrying byte-identical files as described in [standing autonomy](docs/standing-autonomy.md). There are no wildcard paths or ignored files; credential-shaped paths cannot be approved. The snapshot keeps every original byte. Inventory is capped at 1,000 findings; private review files are bounded at 32 MiB and each evidence explanation at 2,000 UTF-8 bytes. Exceeding any limit leaves source blocked. Filesystem failures report no original path. Local Git reads disable replacement objects so a reported commit cannot silently select a replacement tree. Reviews are never included in the model snapshot or prompt. Raw input values and scoped source are screened before JSON encoding, then the assembled prompt is screened again. Prompt/diff and public-publication scanning remain unconditional, so a proposal that includes a matching literal can still be blocked even when its source snapshot was reviewed.
 
 ## Project-level defect policy
 
@@ -111,6 +118,22 @@ python3 -m kikiops --config /path/to/private/config.json propose-defect PROJECT 
 ```
 
 This command queues one explicit scope, role, evidence and base-bound proposal digest. It starts no model or CI. Later authorized dispatch rechecks policy, scope, exact base and evidence binding; all ordinary protected-path, snapshot and usage limits still apply. The analyst can suggest only a local patch, which is checked for applicability and handed atomically to the separate reviewer-role task with exact evidence. No proposed code is executed; risk, contract, regression tests and application remain a manual owner decision. **Even a LOW reviewer recommendation cannot use the draft publisher for a defect proposal.** The logical reviewer role is not authenticated independent identity.
+
+### Enroll one recorded finding
+
+A finished `manual`, PR or issue analysis (including one waiting for the owner) can report findings, but a finding is untrusted text and never starts a correction. An operator can approve one finding as an exact, bounded correction:
+
+```sh
+python3 -m kikiops finding-correction-plan PROJECT SOURCE_TASK FINDING_NUMBER correctness "Operator-written title" \
+  --file src/example.py --file tests/test_example.py --regression-file tests/test_example.py \
+  --base EXACT_CURRENT_LOCAL_BASE_SHA --evidence /path/to/private/evidence.json
+# Repeat the same arguments after reviewing the plan:
+python3 -m kikiops enroll-finding-correction ... --approve-digest EXACT_PLAN_DIGEST
+```
+
+The digest binds the source task, its live execution and result, the exact finding text, the role, title, priority, files, separate regression files, base commit, operator evidence, object size limit, controller, project binding and private validation plan. All are rechecked at enrollment. The scope, title and evidence always come from the operator; the finding text is shown for review and is not passed to the author. The preview also shows the commit the analysis looked at and any correction already approved for the same text. HIGH or UNKNOWN risk in the selected analysis, credential patterns, tasks without live execution provenance, and results of proposals or of proposal, dependency and integration reviews are refused.
+
+Enrollment queues the author task and its [validation continuation](docs/architecture.md#approved-correction-continuation) in one transaction, so a crash leaves both or neither. It needs the same policy as `propose-defect`, plus an approved local validation plan, and it runs no model or test. Repeating it returns the same task with its current status. One finding, even if several audits report identical text, gets one approval per base and only one unresolved correction. It can be approved again on a new base after `withdraw-proposal`, once the author task is superseded, or when the author finished without proposing a patch. Retrying a failed author does not restore its blocked continuation; withdraw it instead. Publication still needs its own [explicit enrollment](docs/publication-safety.md#enrolled-correction-publication), and merging its own gates.
 
 ### Avoid competing edits
 
@@ -300,6 +323,12 @@ Both writable mounts explicitly default to `noexec`. Some suites execute generat
 For checks that need tracked paths, modes or ignore behavior, the private plan can opt in to `git_index: true`. The controller transports a bounded manifest from the exact candidate tree, rechecks every source file's bytes and executable mode, and builds a fresh index inside the disposable workspace using the image's `/usr/bin/git`. No host Git configuration, hooks, remotes, object history or credentials are copied. Source `.git` paths remain prohibited; `.kikiops-index` is reserved for controller input. The reconstructed tree must match before a check runs. The repository has an index-only marker and no HEAD commit: it cannot satisfy a history scan. A history gate must verify the exact commit and complete reachable objects independently; checking only that a repository is non-shallow is insufficient. Local comparison-history validation now rejects missing reachable commits, trees or blobs and unsupported graft, alternate or promisor storage. It never fetches missing objects during inspection.
 
 Checks that additionally require `git rev-parse HEAD` may explicitly opt in to `git_commit: true` alongside `git_index: true`. This transfers only the exact candidate commit object, capped at 64 KiB and credential-screened, with its ID and tree checked before execution. The disposable repository has a detached HEAD and is explicitly shallow; the index-only marker remains. Commit metadata is not complete history or a complete object database: history scans and reads of Git blobs still require independent complete-history evidence. The reserved `.kikiops-commit` payload is removed before checks, counts toward snapshot/storage limits, and never imports host configuration. Enabling this option changes plan/environment fingerprints; omitted and false values preserve existing receipts.
+
+Checks that must read complete history, such as a history secret scan, may additionally opt in to `git_history` alongside both options above, with three explicit limits: `{"max_objects": 100000, "max_pack_mb": 2048, "max_unpacked_mb": 3072}`. The controller inventories every object reachable from the exact candidate, refuses shallow, grafted, borrowed, partial-clone, index-only or missing history, checks storage, and writes one private pack containing only those objects. Unrelated branches, remotes, hooks, configuration and reflogs are never included. The executor rechecks the pack's size, object count and SHA-256 while transferring it. Inside the workspace a strict Git import must reproduce the pack identity, candidate, tree and exact reachable object count before the check starts; an import that fails is reported as `blocked`, and one that outlasts the check's time limit as `timeout`; neither is a check result. If the controller itself refuses the history (over a limit, incomplete, or not enough storage), the run stops with an error and writes no receipt. Only this mode omits the index-only and shallow markers.
+
+`max_snapshot_mb` plus `max_pack_mb` must stay below `workspace_mb`, because source and history share the bounded workspace. While transferring, the state volume temporarily holds the source, the pack and an archive of both. Import time counts toward each check's `timeout_seconds`. The strict import also refuses malformed objects that some old repositories contain; a candidate whose history includes one cannot use this option. A clean `git fsck --strict` beforehand rules that out, though a failure may come from objects outside the candidate's history. Except for the candidate commit object, history is **not** credential-screened before transfer: old secrets are what the scan looks for. Use only redacting scanners, since a bounded output tail is stored in the private receipt. Receipts record the object count, sizes and digests. Omitting the option preserves existing plan and receipt identities.
+
+If a controller dies during history preparation, or cannot confirm that its Git process stopped, `validation/active.json` names `history-preparation` instead of a container. Confirm that no Git process from that run remains before removing the marker. After that, the next explicit execution of a `git_history` plan deletes history workspaces abandoned by a killed run. It removes only directories carrying the claim file written when they were created; receipts, markers, renamed or copied directories and anything else are left alone. Plans without `git_history` never delete anything, and leftovers from them still need manual removal.
 
 The index policy defaults to false and participates in the plan/environment fingerprints. This transport upgrade invalidates older validation receipts and queued plan approvals, including plans that omit the new flag. Renew explicit plan and integration-policy bindings after independent review; do not relabel old passes as evidence for the upgraded runner.
 

@@ -138,6 +138,7 @@ def workflow_digest(entries):
 def candidate_evidence(queue,config,project,policy,plan,author_task,*,pr,head,base,candidate,evidence_reader=None):
     """Prove the entire candidate is exactly one completed author's scoped patch."""
     from . import proposal
+    from .correction import base_allowed
     from .runner import git, current_base
     from .publisher import materialize_replacements, sha_blob
     from .local_validation import run_local, validate_plan
@@ -151,8 +152,8 @@ def candidate_evidence(queue,config,project,policy,plan,author_task,*,pr,head,ba
     payload=json.loads(author['payload']);manifest=json.loads(author['result']).get('proposal')
     if (author['project']!=project.name or author['role']=='reviewer' or author['status']!='waiting_owner'
             or payload.get('kind') not in ('proposal','defect_proposal') or not isinstance(manifest,dict)
-            or manifest.get('author_task')!=author_task or manifest.get('head')!=base
-            or payload.get('head')!=base or sorted(payload.get('paths',[]))!=manifest.get('paths')):
+            or manifest.get('author_task')!=author_task or manifest.get('head')!=payload.get('head')
+            or not base_allowed(queue,project,author_task,manifest,base) or sorted(payload.get('paths',[]))!=manifest.get('paths')):
         raise ValueError('Completed exact-base author proposal required')
     if payload['kind']=='defect_proposal':
         if project.defect_policy!='evidence_backed_proposals' or manifest.get('defect')!=payload.get('defect'):
@@ -264,6 +265,7 @@ def prepare_operation(queue,config,project,ticket_id,revision,review_task):
         if previous:
             old=json.loads(previous['envelope'])
             if old['evidence']!=evidence:raise ValueError('Immutable operation already prepared with different evidence')
+            if previous['status']=='retired':raise ValueError('Operation was retired; release and queue the ticket again')
             return old
         queue.db.execute("INSERT INTO merge_operations(id,ticket_id,revision,envelope,digest,status) VALUES(?,?,?,?,?,'ready')",
                          (envelope['operation_id'],ticket_id,revision,encoded,digest(envelope)))
@@ -306,6 +308,21 @@ def claim_operation(queue,project,operation_id,envelope_digest,claim_id,*,config
         return {'operation_id':operation_id,'claim_id':claim_id,'digest':row['digest'],'status':'claimed'}
 
 
+def retire_operation(queue,project,operation_id,envelope_digest,claim_id):
+    """Settle one unsent host claim: report it if it landed, otherwise forbid it forever."""
+    if not isinstance(claim_id,str) or str(uuid.UUID(claim_id))!=claim_id:raise ValueError('Invalid broker claim')
+    with queue.transaction():
+        row=operation(queue,project,operation_id)
+        if row['digest']!=envelope_digest:raise ValueError('Immutable export digest mismatch')
+        if (row['status']=='claimed' or row['claim_id']) and row['claim_id']!=claim_id:raise ValueError('Operation belongs to another host claim')
+        if row['status'] not in ('ready','claimed','retired'):raise ValueError('Terminal operation cannot be retired')
+        if row['status']=='ready' or not row['claim_id']:
+            queue.db.execute("UPDATE merge_operations SET status='retired',claim_id=? WHERE id=?",(claim_id,operation_id))
+            queue.event('integration_retired',f"Ticket {row['ticket_id']}: unsent export can no longer be claimed")
+        return {'operation_id':operation_id,'digest':row['digest'],'claim_id':claim_id,
+                'status':'claimed' if row['status']=='claimed' else 'retired'}
+
+
 def validate_operation(queue,config,project,operation_id,envelope_digest,claim_id):
     from .merge_train import ticket,same_revision
     before=operation(queue,project,operation_id)
@@ -327,7 +344,7 @@ def ack_operation(queue,project,operation_id,claim_id,outcome):
     if outcome['status']=='merged':
         if set(outcome)!={'status','commit','tree'} or any(not isinstance(outcome[k],str) or not SHA.fullmatch(outcome[k]) for k in ('commit','tree')):
             raise ValueError('Verified merge identity required')
-    elif set(outcome)!={'status','reason'} or outcome['reason'] not in ('server_refused','cancelled_before_send'):
+    elif set(outcome)!={'status','reason'} or outcome['reason'] not in ('server_refused','cancelled_before_send','closed_unmerged','merged_differently'):
         raise ValueError('Explicit definitive refusal required')
     encoded=json.dumps(outcome,sort_keys=True)
     with queue.transaction():

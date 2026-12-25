@@ -72,7 +72,7 @@ An operation journal is created before remote mutations; failures are not automa
 ## Enrolled correction publication
 
 An explicitly enrolled defect can now continue into a private publication outbox
-once its independent LOW proposal review, expected failing regression, and full
+once its independent LOW or MEDIUM proposal review, expected failing regression, and full
 current correction validation are verified. Ordinary defect proposals still
 cannot use the legacy draft command. Notebook text alone is not enrollment.
 No check, test or model runs during evidence export.
@@ -131,4 +131,6 @@ published entry cannot export authority for another send, and a blocked entry
 cannot be acknowledged as published. Keep uncertain or blocked entries for
 private inspection. This acknowledgment does not queue integration or grant
 merge permission: the separate current-candidate validation, final independent
-review and serialized integration gates still apply.
+review and serialized integration gates still apply. An operator can approve
+those steps in advance with an
+[integration continuation](solo-owner-integration.md#continue-a-published-correction).

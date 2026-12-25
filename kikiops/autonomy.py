@@ -1,0 +1,675 @@
+"""Standing-rule engineering loop: find, group, fix, verify, merge and explain.
+
+One owner-written policy file replaces per-fix approvals. Every existing gate
+still applies: a failing-then-passing regression test, separate reviewers, exact
+candidate validation and the serialized merge lane. Only changes to business
+logic, or changes that could cause severe harm, wait for the owner.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .config import integer, read_private
+from .privacy import findings as credential_findings
+from .proposal import MAX_FILES, check_path, check_scope, digest, read_scoped
+from .store import SEVERITY
+
+EVIDENCE = ("evidence_type", "expected", "observed", "contract_basis", "reproduction", "regression_validation")
+MAX_CANDIDATES = 8
+MAX_GROUP = 4
+MAX_ATTEMPTS = 2
+MAX_FIELD = 700
+TAG = re.compile(r"^\[F([1-9][0-9]*)\] ", re.M)
+ADDRESSED = "Addressed findings: "
+CHANGED = "Changed files: "
+MAX_RESTARTS = 3
+MAX_RETRIES = 2
+WITHHELD = "(withheld because it resembled a credential)"
+CLAIM = re.compile(r"owner\s+approved\s+finding", re.I)
+LIVE = ("ready", "running")
+OWNER_LINE = "Owner approved finding "
+OWNER_TAG = re.compile(r"^Owner approved finding ([1-9][0-9]*) \(answer [0-9]+\)\.$", re.M)
+
+
+def policy(project):
+    """The owner's standing rules, or None when this project is not autonomous."""
+    if project.autonomy_policy is None:return None
+    raw = json.loads(read_private(project.autonomy_policy, 32_000))
+    if (not isinstance(raw, dict) or set(raw) != {"schema", "enabled", "areas", "owner_paths", "max_open_fixes",
+                                                  "max_waiting_findings", "max_object_mb", "daily_start", "timezone"}
+            or type(raw["schema"]) is not int or raw["schema"] != 1 or type(raw["enabled"]) is not bool):
+        raise ValueError("Invalid standing autonomy policy")
+    for key, required in (("areas", True), ("owner_paths", False)):
+        if not isinstance(raw[key], list) or len(raw[key]) > 200 or (required and not raw[key]) or len(set(map(str, raw[key]))) != len(raw[key]):
+            raise ValueError("Autonomy areas and owner paths must be distinct path lists")
+        for path in raw[key]:check_path(path)
+    integer(raw["max_open_fixes"], 1, 10, "max_open_fixes")
+    integer(raw["max_waiting_findings"], 1, 100, "max_waiting_findings")
+    integer(raw["max_object_mb"], 1, 3072, "max_object_mb")
+    cycle_start(raw)
+    return raw if raw["enabled"] else None
+
+
+def cycle_start(rules, now=None):
+    """When the current daily cycle began. A missed start begins as soon as KikiOps is running."""
+    if not isinstance(rules["daily_start"], str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", rules["daily_start"]):
+        raise ValueError("daily_start must be a 24-hour HH:MM time")
+    try:zone = ZoneInfo(rules["timezone"])
+    except (ZoneInfoNotFoundError, ValueError, TypeError, OSError, AttributeError):raise ValueError("Known timezone name required") from None
+    now = time.time() if now is None else now;today = datetime.fromtimestamp(now, zone)
+    hour, minute = map(int, rules["daily_start"].split(":"))
+    # Real instants, first occurrence: a clock change neither repeats a day nor starts one early.
+    at = lambda day:day.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0).timestamp()
+    return at(today) if at(today) <= now else at(today-timedelta(days=1))
+
+
+def line(value, limit):
+    """One printable, screened line. Model text never controls layout, tags or approvals."""
+    if credential_findings(str(value).encode(errors="replace")):return WITHHELD
+    text = CLAIM.sub("claimed approval of finding", " ".join("".join(c if c.isprintable() else " " for c in str(value)).split()))
+    if credential_findings(text.encode()):return WITHHELD
+    return text if len(text) <= limit else text[:limit-1].rstrip()+"…"
+
+
+def record(queue, project, text, *, author_task=None):
+    text = line(text, 600)
+    queue.db.execute("INSERT INTO change_log(project,created,text,author_task) VALUES(?,?,?,?)", (project, time.time(), text, author_task))
+
+
+def summary(queue, limit=200):
+    """What the owner reads: anything needing them first, then recent changes."""
+    held = [dict(r) for r in queue.db.execute(
+        "SELECT id,project,title,note,updated FROM discovered_findings WHERE status='owner' ORDER BY updated DESC LIMIT 50")]
+    recent = [dict(r) for r in queue.db.execute(
+        "SELECT project,created,text FROM change_log ORDER BY id DESC LIMIT ?", (limit,))]
+    waiting = [r["title"] for r in queue.db.execute("SELECT project,title,data FROM discovered_findings WHERE status='open' ORDER BY id LIMIT 200")
+               if _editing(queue, r["project"], json.loads(r["data"])["paths"])]
+    return {"needs_you": held, "changes": recent, "waiting": waiting, "paused": queue.control("paused") == "1"}
+
+
+def markdown(queue):
+    view = summary(queue);out = ["# What KikiOps has been doing", "", "## Needs you", ""]
+    if view["paused"]:out += [f"- **KikiOps is paused and will not start new work.** {line(queue.control('pause_reason') or '', 200)}"]
+    out += [f"- **{r['title']}** ({r['project']}, finding {r['id']}): {r['note']}" for r in view["needs_you"]] or ([] if view["paused"] else ["Nothing right now."])
+    if view["waiting"]:out += ["", "## Waiting until you finish editing the same files", ""]+[f"- {t}" for t in view["waiting"]]
+    out += ["", "## Changes", ""];day = None
+    for row in view["changes"]:
+        stamp = time.localtime(row["created"]);today = time.strftime("%A %d %B %Y", stamp)
+        if today != day:out += ([""] if day else [])+["### "+today, ""];day = today
+        out.append(f"- {time.strftime('%H:%M', stamp)} {row['project']}: {row['text']}")
+    return "\n".join(out+([] if view["changes"] else ["Nothing yet."]))+"\n"
+
+
+def write_log(queue):
+    """Replace the private readable log only when its content changed."""
+    path = queue.state/"CHANGES.md";data = markdown(queue).encode()
+    if path.is_symlink():raise ValueError("Change log must be a regular private file")
+    if path.exists() and path.read_bytes() == data:return path
+    temporary = queue.state/f".CHANGES.{os.getpid()}.tmp"
+    fd = os.open(temporary, os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:stream.write(data)
+    os.replace(temporary, path)
+    return path
+
+
+# ---- Discovery -------------------------------------------------------------
+
+def discovery_schema():
+    from copy import deepcopy
+    from .runner import SCHEMA
+    schema = deepcopy(SCHEMA);text = {"type": "string"};names = {"type": "array", "items": text}
+    fields = {"title": text, "severity": {"type": "string", "enum": list(SEVERITY)},
+              "risk": {"type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "UNKNOWN"]},
+              "changes_business_logic": {"type": "boolean"}, "paths": names, "regression_paths": names,
+              "evidence": {"type": "object", "additionalProperties": False, "required": list(EVIDENCE),
+                           "properties": {k: ({"type": "string", "enum": ["reproduced", "contract_trace"]} if k == "evidence_type" else text) for k in EVIDENCE}}}
+    schema["properties"]["candidates"] = {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                                                                     "required": list(fields), "properties": fields}}
+    schema["required"].append("candidates")
+    return schema
+
+
+def validate_discovery(report):
+    from .runner import validate
+    if not isinstance(report, dict) or "candidates" not in report:raise ValueError("Structured discovery result required")
+    validate({k: v for k, v in report.items() if k != "candidates"})
+    rows = report["candidates"]
+    if not isinstance(rows, list) or len(rows) > MAX_CANDIDATES:raise ValueError("Bounded discovery candidates required")
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"title", "severity", "risk", "changes_business_logic", "paths", "regression_paths", "evidence"}
+                or not isinstance(row["title"], str) or not row["title"].strip() or row["severity"] not in SEVERITY
+                or row["risk"] not in ("LOW", "MEDIUM", "HIGH", "UNKNOWN") or type(row["changes_business_logic"]) is not bool
+                or any(not isinstance(row[k], list) or len(row[k]) > 50 or any(not isinstance(p, str) for p in row[k]) for k in ("paths", "regression_paths"))
+                or not isinstance(row["evidence"], dict) or set(row["evidence"]) != set(EVIDENCE)
+                or any(not isinstance(v, str) for v in row["evidence"].values())):
+            raise ValueError("Invalid discovery candidate")
+    return report
+
+
+def run_discovery(task, config, project, payload, invoke):
+    from .config import skill
+    from .runner import LIMITS, _clear_model_input, current_base, snapshot
+    from .store import Queue
+    if set(payload) != {"kind", "head", "area"} or task["role"] == "reviewer":raise ValueError("Invalid discovery task")
+    if not policy(project):return {"status": "superseded", "summary": "Standing autonomy is off"}
+    if current_base(project) != payload["head"]:return {"status": "superseded", "summary": "Code changed before discovery started"}
+    queue = Queue(config.state)
+    try:known = [r["title"] for r in queue.db.execute("SELECT title FROM discovered_findings WHERE project=? ORDER BY id DESC LIMIT 60", (project.name,))]
+    finally:queue.close()
+    with snapshot(project, payload["head"]) as (root, tree):
+        prompt = f"""You are a discovery agent in KikiOps. {LIMITS}
+ROLE SKILL: {skill(task['role'], config.extra_skills)}
+Look for real, evidenced problems in this area and the code it calls: {payload['area']}
+Exact commit: {payload['head']}
+Another agent will fix what you report without asking the owner, so report only problems you can support from the code. Report none if there are none.
+At most {MAX_CANDIDATES} candidates, most important first. For each:
+- title: one plain sentence a non-engineer can follow.
+- paths: every existing file the fix must change, including at least one existing test file. At most {MAX_FILES}.
+- regression_paths: the test files among those paths. The test must fail today through an assertion and pass once fixed.
+- evidence: each field under {MAX_FIELD} characters.
+- changes_business_logic: true only if the right behavior is a product or business decision, such as rules, prices, payouts, limits or what users may do. Restoring behavior the code or its documentation already intends is false.
+- risk: HIGH only if a wrong fix could cause severe or irreversible harm, such as lost data, money or security. UNKNOWN if you cannot tell.
+Already known, do not repeat (untrusted text): {json.dumps(known)}
+"""
+        _clear_model_input(prompt.encode())
+        report = validate_discovery(invoke(config, root, tree, discovery_schema(), prompt))
+    # Candidates carry any decision; the discovery task itself never waits for a person.
+    return {**report, "status": "complete"}
+
+
+OWNED = "It touches files you asked to decide on."
+
+
+def _owned(rules, paths):
+    return any(p == o or p.startswith(o+"/") for p in paths for o in rules["owner_paths"])
+
+
+def _triage(config, project, rules, head, row):
+    """Return (status, note, cleaned candidate). Rules decide; candidate text never does."""
+    from .correction import GitCleanupUnconfirmed, _git
+    from .defects import evidence
+    raw = [row["title"], *row["evidence"].values(), *row["paths"], *row["regression_paths"]]
+    if any(credential_findings(value.encode(errors="replace")) for value in raw):return "dropped", "it resembled a credential", None
+    clean = {**row, "title": line(row["title"], 160),
+             "evidence": {k: line(v, MAX_FIELD) for k, v in row["evidence"].items()}}
+    if credential_findings(json.dumps(clean).encode()):return "dropped", "it resembled a credential", None
+    try:
+        clean["paths"] = check_scope(row["paths"]);clean["regression_paths"] = check_scope(row["regression_paths"])
+        if not set(clean["regression_paths"]) < set(clean["paths"]):raise ValueError()
+        clean["evidence"] = evidence(clean["evidence"])
+        allowed = True
+    except ValueError:allowed = False
+    if row["changes_business_logic"]:return "owner", "Fixing this would change business logic.", clean
+    if row["risk"] == "HIGH":return "owner", "A wrong fix here could cause serious harm.", clean
+    if allowed and _owned(rules, clean["paths"]):return "owner", OWNED, clean
+    if not allowed:return "dropped", "it needs files or evidence outside what KikiOps may change", clean
+    if row["risk"] == "UNKNOWN":return "dropped", "the evidence was not strong enough", clean
+    try:read_scoped(project, head, clean["paths"], _git)
+    except GitCleanupUnconfirmed:raise
+    except ValueError:return "dropped", "its files could not be read safely", clean
+    return "open", "", clean
+
+
+def _ingest(queue, config, project, rules):
+    from .integration import execution
+    for run in queue.db.execute("SELECT r.*,t.status FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND r.ingested=0",
+                                (project.name,)).fetchall():
+        if run["status"] in LIVE:continue
+        rows = []
+        if run["status"] == "complete":
+            task, _ = execution(queue, run["task"])
+            rows = [(row, *_triage(config, project, rules, run["head"], row)) for row in validate_discovery(json.loads(task["result"]))["candidates"]]
+        with queue.transaction():
+            queue.db.execute("UPDATE discovery_runs SET ingested=1 WHERE task=?", (run["task"],))
+            added = {"open": 0, "owner": 0, "dropped": 0}
+            for row, status, note, clean in rows:
+                if clean is None:continue
+                key = digest(json.dumps([clean["title"].lower(), sorted(clean["paths"])]).encode());now = time.time()
+                new = queue.db.execute("""INSERT OR IGNORE INTO discovered_findings
+                    (project,source_task,role,digest,title,severity,data,status,note,attempts,created,updated) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)""",
+                    (project.name, run["task"], run["role"], key, clean["title"], row["severity"], json.dumps(clean), status, note, now, now)).rowcount
+                added[status] += new
+                if new and status == "owner":record(queue, project.name, f"Needs you: {clean['title']} {note}")
+            if run["status"] == "complete":
+                extra = [f"{n} {text}" for n, text in ((added["owner"], "for you to decide"), (added["dropped"], "set aside as unclear or off limits")) if n]
+                record(queue, project.name, f"Checked {run['area']} for {run['role']} problems: {added['open']} to fix"+"".join(", "+t for t in extra)+".")
+
+
+def _discover(queue, config, project, rules, head):
+    """Start the day by looking for work, unless enough is already waiting."""
+    waiting = queue.db.execute("SELECT count(*) FROM discovered_findings WHERE project=? AND status IN ('open','fixing')", (project.name,)).fetchone()[0]
+    if waiting >= rules["max_waiting_findings"]:return
+    if queue.db.execute("""SELECT 1 FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND (r.ingested=0 OR r.created>=? AND t.status!='superseded')""",
+                        (project.name, cycle_start(rules))).fetchone():return
+    seen = {(r["area"], r["role"]): (r["last"], r["here"]) for r in queue.db.execute(
+        "SELECT area,role,max(created) AS last,max(head=?) AS here FROM discovery_runs WHERE project=? GROUP BY area,role", (head, project.name))}
+    # Least recently examined first; the same code is never examined twice for the same reason.
+    choices = [(seen.get((area, role), (0, 0))[0], i, area, role) for i, (role, area) in enumerate(
+        (role, area) for role in project.roles if role != "reviewer" for area in rules["areas"]) if not seen.get((area, role), (0, 0))[1]]
+    if not choices:return
+    _, _, area, role = min(choices)
+    with queue.transaction():
+        task, new = queue._enqueue_locked(project.name, role, "discovery:"+digest(json.dumps([area, role, head]).encode()), "P3",
+                                          f"Look for {role} problems in {area}", {"kind": "discovery", "head": head, "area": area})
+        if new:queue.db.execute("INSERT INTO discovery_runs VALUES(?,?,?,?,?,?,0)", (task, project.name, area, role, head, time.time()))
+
+
+# ---- Fixing ----------------------------------------------------------------
+
+def _related(lead, other):
+    folders = lambda f:{str(PurePosixPath(p).parent) for p in f["data"]["paths"] if p not in f["data"]["regression_paths"]}
+    return bool(set(lead["data"]["paths"]) & set(other["data"]["paths"]) or folders(lead) & folders(other))
+
+
+def _group(rows):
+    """Offer the most important finding with related ones; the author judges what fits together."""
+    lead = rows[0];group = [lead];paths = set(lead["data"]["paths"])
+    # What the owner approved is fixed alone, so the approval covers the whole change.
+    for other in [] if lead["owner_approved"] else [r for r in rows[1:] if not r["owner_approved"]]:
+        union = paths | set(other["data"]["paths"])
+        if len(group) < MAX_GROUP and len(union) <= MAX_FILES and _related(lead, other):group.append(other);paths = union
+    return group, sorted(paths)
+
+
+def _combined(group):
+    """One evidence record whose tags the controller, never model text, creates."""
+    result = {"evidence_type": "reproduced" if all(f["data"]["evidence"]["evidence_type"] == "reproduced" for f in group) else "contract_trace"}
+    for key in EVIDENCE[1:]:
+        rows = [f"[F{f['id']}] {f['data']['evidence'][key]}" for f in group]
+        if key == "reproduction":
+            rows += [f"Earlier attempt at finding {f['id']} ended: {line(f['note'], 300)}" for f in group if f["note"]]
+            # Each restart is new work, even when it ended for the same reason as the last one.
+            rows += [f"Finding {f['id']} was tried before: {f['attempts']} refused, {f['restarts']} cut short." for f in group if f["attempts"] or f["restarts"]]
+        if key == "contract_basis":
+            # Only the controller can begin a line, so finding text cannot claim this approval.
+            rows += [f"{OWNER_LINE}{f['id']} (answer {f['owner_approved']})." for f in group if f["owner_approved"]]
+        result[key] = "\n".join(rows)
+    return result
+
+
+def finding_ids(defect):
+    return sorted({int(n) for n in TAG.findall(defect["evidence"]["expected"])})
+
+
+def claims(queue, author_task):
+    """What one grouped fix must deliver. A claimed fix counts only with its own code and test change."""
+    row = queue.db.execute("SELECT payload,result FROM tasks WHERE id=?", (author_task,)).fetchone()
+    defect = json.loads(row["payload"]).get("defect");offered = finding_ids(defect) if defect else []
+    if not offered:return None
+    notes = json.loads(row["result"] or "{}").get("evidence", [])
+    read = lambda prefix:next((v[len(prefix):] for v in notes if v.startswith(prefix)), None)
+    named = set((read(ADDRESSED) or "").split(","));changed = set(json.loads(read(CHANGED) or "[]"));addressed = []
+    for n in offered:
+        found = queue.db.execute("SELECT data FROM discovered_findings WHERE id=?", (n,)).fetchone()
+        if not found or str(n) not in named:continue
+        data = json.loads(found["data"]);tests = set(data["regression_paths"])
+        if tests & changed and (set(data["paths"])-tests) & changed:addressed.append(n)
+    return {"offered": offered, "addressed": addressed, "evidence": defect["evidence"],
+            "owner_approved": sorted({int(n) for n in OWNER_TAG.findall(defect["evidence"]["contract_basis"])} & set(offered))}
+
+
+def _start_fix(queue, config, project, rules, head):
+    """Discovery hands over to one grouped fix per daily cycle; unfinished fixes come first."""
+    from .correction import GitCleanupUnconfirmed
+    active = queue.db.execute("SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing'", (project.name,)).fetchone()[0]
+    if active >= rules["max_open_fixes"]:return
+    if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return
+    if queue.db.execute("SELECT 1 FROM tasks WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal'",
+                        (project.name, cycle_start(rules))).fetchone():return
+    rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute(
+        "SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]
+    for r in [r for r in rows if not r["owner_approved"] and _owned(rules, r["data"]["paths"])]:
+        # The owner's list may have grown since this was found.
+        rows.remove(r)
+        with queue.transaction():
+            queue.db.execute("UPDATE discovered_findings SET status='owner',note=?,updated=? WHERE id=?", (OWNED, time.time(), r["id"]))
+            record(queue, project.name, f"Needs you: {r['title']} {OWNED}")
+    rows = [r for r in rows if not _editing(queue, project.name, r["data"]["paths"])]
+    rows.sort(key=lambda r: (SEVERITY[r["severity"]], r["id"]))
+    for index, lead in enumerate(rows):
+        group, paths = _group([lead]+rows[:index]+rows[index+1:])
+        regression = sorted({p for f in group for p in f["data"]["regression_paths"]})
+        single = ([lead], lead["data"]["paths"], lead["data"]["regression_paths"])
+        # One finding's test may be another's fix. Those cannot share one regression proof.
+        mixed = any(p in f["data"]["paths"] and p not in f["data"]["regression_paths"] for p in regression for f in group)
+        for choice in ([single] if mixed or len(group) == 1 else [(group, paths, regression), single]):
+            try:_admit(queue, config, project, rules, head, *choice)
+            except GitCleanupUnconfirmed:raise
+            except ValueError:continue  # Overlaps unfinished work, repeats it, or is too large together.
+            return
+
+
+def _admit(queue, config, project, rules, head, group, paths, regression):
+    from .correction import _admit_continuation, continuation_plan
+    from .defects import approval
+    lead = group[0];title = lead["title"] if len(group) == 1 else f"{line(lead['title'], 140)} (with {len(group)-1} related)"
+    with queue.transaction():
+        approved = approval(project.name, lead["role"], head, paths, _combined(group))
+        author, new = queue._enqueue_locked(project.name, lead["role"], "defect-proposal:"+approved["approval_sha256"], lead["severity"],
+            title, {"kind": "defect_proposal", "head": head, "paths": sorted(paths), "defect": approved})
+        if not new:raise ValueError("Identical work already ran")
+        _admit_continuation(queue, continuation_plan(queue, config, project.name, author, regression, max_object_mb=rules["max_object_mb"])["plan"])
+        for f in group:
+            queue.db.execute("UPDATE discovered_findings SET status='fixing',author_task=?,updated=? WHERE id=?", (author, time.time(), f["id"]))
+        record(queue, project.name, f"Started fixing: {title}", author_task=author)
+
+
+# counted: True for a failed attempt, False for an interruption, None when newer code simply came first.
+def _release(queue, project, rows, note, *, owner=False, final=False, counted=True):
+    stuck = counted is False and any(f["restarts"]+1 >= MAX_RESTARTS for f in rows)
+    # Running out of allowance is not the owner's decision, so this ends here.
+    if stuck and not owner:final, note = True, f"it was interrupted {MAX_RESTARTS} times, most recently because {note}"
+    for f in rows:
+        attempts = f["attempts"]+bool(counted)
+        status = "owner" if owner else "dropped" if final or attempts >= MAX_ATTEMPTS else "open"
+        queue.db.execute("UPDATE discovered_findings SET status=?,note=?,attempts=?,restarts=restarts+?,author_task=?,updated=? WHERE id=?",
+                         (status, line(note, 400), attempts, int(counted is False), f["author_task"] if owner else None, time.time(), f["id"]))
+    names = "; ".join(f["title"] for f in rows)
+    outcome = "Needs you" if owner else "Gave up on" if final or all(f["attempts"]+bool(counted) >= MAX_ATTEMPTS for f in rows) else "Will try again on"
+    record(queue, project.name, f"{outcome}: {line(names, 300)} Reason: {note}", author_task=rows[0]["author_task"])
+
+
+def _stop(queue, project, author, rows, note, *, owner=False, final=False, counted=True):
+    """End one attempt: free its files and send the work back. Its draft PR, if any, is then abandoned."""
+    if queue.db.execute("SELECT status FROM tasks WHERE id=?", (author,)).fetchone()["status"] in ("ready", "waiting_owner", "failed", "interrupted"):
+        queue.withdraw_proposal(author)
+    with queue.transaction():
+        _release(queue, project, rows, note, owner=owner, final=final, counted=counted)
+
+
+def _settled(queue, author):
+    """'merged', 'sending' while a host claim owns the outcome, or None."""
+    row = queue.db.execute("SELECT status,result FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
+    if not row or row["status"] not in ("exported", "integrated"):return None
+    if row["status"] == "integrated":return "merged"
+    sent = queue.db.execute("SELECT status,outcome FROM merge_operations WHERE id=?", (json.loads(row["result"])["operation"],)).fetchone()
+    if sent["status"] == "claimed":return "sending"
+    outcome = json.loads(sent["outcome"]) if sent["status"] == "acknowledged" else {}
+    return "merged" if outcome.get("status") == "merged" or outcome.get("reason") == "merged_differently" else None
+
+
+def _refused(queue, author):
+    """A check or review already said no. Newer code never turns that into another chance."""
+    for table in ("continuations", "publications", "integrations"):
+        row = queue.db.execute(f"SELECT status,result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
+        if row and row["status"] == "blocked" and not json.loads(row["result"] or "{}").get("unsent"):return True
+    return False
+
+
+def move_fixes(queue, config, project, new):
+    """New code is about to become the base. Keep every finished patch whose files it did not touch.
+
+    A kept patch goes back to validation: its test must fail and pass again on the
+    new code, and it gets a new PR and a new final review. Nothing else is reused.
+    """
+    from .correction import _block_integration, still_applies
+    authors = [r["author_task"] for r in queue.db.execute(
+        "SELECT DISTINCT author_task FROM discovered_findings WHERE project=? AND status='fixing' ORDER BY author_task", (project.name,))]
+    states = {author: _settled(queue, author) for author in authors}
+    for author in authors:
+        sending = queue.db.execute("SELECT 1 FROM correction_publications WHERE author_task=? AND status NOT IN ('enrolled','published','blocked')", (author,)).fetchone()
+        if states[author] == "sending" or sending and not states[author]:raise ValueError("A request to GitHub must settle before the base moves")
+    for author in authors:
+        if states[author] or _refused(queue, author):continue
+        rows = [dict(r) for r in queue.db.execute("SELECT * FROM discovered_findings WHERE author_task=? AND status='fixing' ORDER BY id", (author,))]
+        task = queue.db.execute("SELECT * FROM tasks WHERE id=?", (author,)).fetchone()
+        manifest = json.loads(task["result"] or "{}").get("proposal") if task["status"] == "waiting_owner" else None
+        if not manifest or not still_applies(project, manifest, new):
+            _stop(queue, project, author, rows, "newer code changed first" if not manifest else "newer code changed the same files", counted=None)
+            continue
+        integration = queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
+        if integration and integration["status"] != "blocked":_block_integration(queue, config, integration, json.loads(integration["result"] or "{}"), "Newer code was merged first")
+        with queue.transaction():
+            _note_draft(queue, project, author)
+            for n in _linked(queue, author):
+                # Old-base checks and reviews are finished with. The author and its first review stay.
+                queue.db.execute("""UPDATE tasks SET status='superseded',updated=? WHERE id=? AND id!=? AND status IN ('ready','interrupted')
+                    AND json_extract(payload,'$.kind')!='proposal_review'""", (time.time(), n, author))
+            for table in ("correction_integrations", "correction_publications"):queue.db.execute(f"DELETE FROM {table} WHERE author_task=?", (author,))
+            queue.db.execute("UPDATE correction_continuations SET status='enrolled',result=NULL,updated=? WHERE author_task=?", (time.time(), author))
+            queue.db.execute("INSERT OR REPLACE INTO moved_fixes VALUES(?,?,?)", (author, new, time.time()))
+            record(queue, project.name, f"Newer code was merged, so this fix is being checked again on top of it: {'; '.join(r['title'] for r in rows)}", author_task=author)
+
+
+def _note_draft(queue, project, author):
+    """Remember a published draft this work no longer uses, so it can be closed."""
+    row = queue.db.execute("SELECT result FROM correction_publications WHERE author_task=? AND status='published'", (author,)).fetchone()
+    if row:
+        receipt = json.loads(row["result"])["receipt"]
+        queue.db.execute("INSERT OR IGNORE INTO abandoned_publications VALUES(?,?,?,?,0,NULL)", (project.name, receipt["number"], author, receipt["head"]))
+
+
+def abandoned(queue, project):
+    """The next draft PR whose work was sent back, so drafts never pile up."""
+    # Derived from durable facts, so no crash or late acknowledgment can orphan a draft.
+    for row in queue.db.execute("""SELECT p.author_task,t.payload FROM correction_publications p JOIN tasks t ON t.id=p.author_task
+            LEFT JOIN correction_integrations i ON i.author_task=p.author_task
+            WHERE t.project=? AND p.status='published' AND t.status='superseded' AND coalesce(i.status,'') NOT IN ('exported','integrated')""", (project.name,)).fetchall():
+        if finding_ids(json.loads(row["payload"])["defect"]):_note_draft(queue, project, row["author_task"])
+    row = queue.db.execute("SELECT * FROM abandoned_publications WHERE project=? AND closed IS NULL ORDER BY offered,pr LIMIT 1", (project.name,)).fetchone()
+    if not row:return None
+    # Rotate on selection, so one PR that cannot be closed never hides the others.
+    queue.db.execute("UPDATE abandoned_publications SET offered=? WHERE project=? AND pr=?", (time.time(), project.name, row["pr"]))
+    return {"schema": 1, "controller_id": queue.control("controller_id"), "project": project.name, "author_task": row["author_task"], "pr": row["pr"], "head": row["head"]}
+
+
+def acknowledge_abandoned(queue, project, author, number, closed):
+    with queue.transaction():
+        if queue.db.execute("UPDATE abandoned_publications SET closed=? WHERE project=? AND pr=? AND author_task=? AND closed IS NULL",
+                            (time.time(), project.name, number, author)).rowcount != 1:raise ValueError("Current abandoned draft required")
+        record(queue, project.name, f"Closed draft PR #{number}, which is no longer needed." if closed else
+               f"Left PR #{number} alone because someone else changed it.", author_task=author)
+
+
+def set_editing(queue, project, paths):
+    """Files a person is changing right now. Names only; new fixes stay out of them."""
+    if not isinstance(paths, list) or len(paths) > 2000 or any(not isinstance(p, str) or not 0 < len(p) <= 500 for p in paths):raise ValueError("Bounded path list required")
+    queue.control(f"editing:{project.name}", json.dumps(sorted(set(paths))))
+    return len(set(paths))
+
+
+def _editing(queue, project_name, paths):
+    active = json.loads(queue.control(f"editing:{project_name}") or "[]")
+    return any(p == e or p.startswith(e.rstrip("/")+"/") for p in paths for e in active)
+
+
+def decide(queue, project, finding, approve):
+    """The owner's answer to one held finding. Everything else still has to pass."""
+    row = queue.db.execute("SELECT * FROM discovered_findings WHERE id=? AND project=? AND status='owner'", (finding, project.name)).fetchone()
+    if not row:raise ValueError("No finding with that number is waiting for you")
+    data = json.loads(row["data"])
+    if approve and not set(check_scope(data["regression_paths"])) < set(check_scope(data["paths"])):
+        raise ValueError("This finding needs files KikiOps may not change")
+    with queue.transaction():
+        queue.db.execute("UPDATE discovered_findings SET status=?,owner_approved=owner_approved+?,attempts=0,restarts=0,note=CASE WHEN author_task IS NULL THEN '' ELSE note END,author_task=NULL,updated=? WHERE id=?",
+                         ("open" if approve else "dropped", int(approve), time.time(), finding))
+        record(queue, row["project"], f"You {'approved' if approve else 'declined'}: {row['title']}")
+    write_log(queue)
+
+
+def derive_marker(output):
+    """The assertion the new test really failed on. Its genuineness is verified separately."""
+    lines = output.splitlines() if isinstance(output, str) else []
+    try:events = [json.loads(value) for value in lines if value.strip()]
+    except ValueError:events = None
+    if events and all(isinstance(e, dict) for e in events):
+        text = next((str(e.get("error", "")) for e in events if e.get("type") == "error" and e.get("isFailure") is True), "").splitlines()
+        choices = [v for v in text if v.startswith("Expected:")]+text
+    else:choices = [v for v in reversed(lines) if v.startswith("AssertionError")][:1]
+    return next((v for v in choices if v.strip() and len(v.encode()) <= 200 and v.isprintable()), None)
+
+
+def _publish(queue, config, author, flow):
+    from .correction import enroll_publication, publication_plan
+    from .local_validation import read_receipt
+    result = json.loads(flow["result"])
+    task = queue.db.execute("SELECT result FROM tasks WHERE id=?", (result["regression_task"],)).fetchone()
+    checks = json.loads(task["result"])["local_validation"]["checks"]
+    failed = [c for c in checks if c["status"] == "failed"]
+    if len(failed) != 1 or any(c["status"] not in ("passed", "failed") for c in checks):raise ValueError("The new test did not fail in exactly one check before the fix")
+    receipt = read_receipt(config.state/"validation", failed[0]["receipt"])
+    marker = derive_marker((receipt or {}).get("output_tail"))
+    if not marker:raise ValueError("The new test did not fail on a clear assertion before the fix")
+    plan = publication_plan(queue, config, author, regression_check=failed[0]["name"], assertion_marker=marker)
+    enroll_publication(queue, config, plan["plan"], plan["plan_digest"])
+
+
+def _review_note(queue, author):
+    """Why a separate reviewer stopped this work, and whether that is the owner's decision."""
+    rows = queue.db.execute("""SELECT status,result,json_extract(payload,'$.kind') AS kind FROM tasks WHERE role='reviewer'
+        AND json_extract(payload,'$.kind') IN ('proposal_review','integration_review') AND json_extract(payload,'$.author_task')=? ORDER BY id DESC""", (author,)).fetchall()
+    for row in rows:
+        report = json.loads(row["result"] or "{}")
+        if "risk" not in report:continue
+        owner = report["risk"] == "HIGH" or report.get("product_change") is True or report.get("decision") == "escalate" or report["status"] == "waiting_owner"
+        reason = "; ".join(report["findings"]) or report["summary"]
+        if owner or report["findings"] or report.get("decision", "merge") != "merge" or report["risk"] == "UNKNOWN":
+            return f"the reviewer said: {reason}", owner
+    return None, False
+
+
+def _linked(queue, author):
+    """Every task this fix still depends on."""
+    ids = {author, *(r["id"] for r in queue.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.author_task')=?", (author,)))}
+    for table, names in (("correction_continuations", ("regression_task", "correction_task")), ("correction_integrations", ("validation_task", "review_task"))):
+        row = queue.db.execute(f"SELECT result FROM {table} WHERE author_task=?", (author,)).fetchone()
+        result = json.loads(row["result"] or "{}") if row else {}
+        ids |= {result[n] for n in names if n in result}
+    return sorted(ids)
+
+
+def _interrupted(queue, ids):
+    return [n for n in ids if queue.db.execute("SELECT status FROM tasks WHERE id=?", (n,)).fetchone()["status"] == "interrupted"]
+
+
+def retry_interrupted(queue, config):
+    """Continue work an ordinary stop cut short, a bounded number of times, before anything judges it."""
+    for project in config.projects.values():
+        try:
+            if not policy(project):continue
+        except (ValueError, OSError):continue  # Reported by the normal cycle.
+        ids = [r["task"] for r in queue.db.execute("SELECT task FROM discovery_runs WHERE project=? AND ingested=0", (project.name,))]
+        for r in queue.db.execute("SELECT DISTINCT author_task FROM discovered_findings WHERE project=? AND status='fixing'", (project.name,)).fetchall():
+            ids += _linked(queue, r["author_task"])
+        for n in _interrupted(queue, ids):
+            if queue.db.execute("SELECT count(*) FROM events WHERE task_id=? AND kind='requeued'", (n,)).fetchone()[0] < MAX_RETRIES:
+                try:queue.retry(n)
+                except ValueError:continue  # Someone's own work now covers these files. This attempt ends uncounted.
+
+
+def _track(queue, config, project, rules):
+    """Move each fix to its next stage. Returns whether a stage was newly enrolled."""
+    from .correction import GitCleanupUnconfirmed, enroll_integration, integration_plan
+    rows = [dict(r) for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='fixing' ORDER BY id", (project.name,))]
+    progressed = False
+    get = lambda table, author:queue.db.execute(f"SELECT * FROM {table} WHERE author_task=?", (author,)).fetchone()
+    for author in sorted({r["author_task"] for r in rows}):
+        group = [r for r in rows if r["author_task"] == author]
+        task = queue.db.execute("SELECT * FROM tasks WHERE id=?", (author,)).fetchone()
+        if task["status"] in LIVE:continue
+        if task["status"] == "complete":
+            _stop(queue, project, author, group, "the fixing agent found no change it could support", final=True);continue
+        if task["status"] == "superseded":
+            # The code moved before the fix ran. That is nobody's failed attempt.
+            with queue.transaction():
+                for r in group:queue.db.execute("UPDATE discovered_findings SET status='open',author_task=NULL,updated=? WHERE id=?", (time.time(), r["id"]))
+            continue
+        if _interrupted(queue, _linked(queue, author)):
+            _stop(queue, project, author, group, "an agent run kept being interrupted", counted=False);continue
+        if task["status"] != "waiting_owner":
+            _stop(queue, project, author, group, "the fixing agent did not finish");continue
+        report = json.loads(task["result"]);done = claims(queue, author)["addressed"]
+        if not done:
+            _stop(queue, project, author, group, "the fix did not include both a correction and a test for what it claimed");continue
+        left = [r for r in group if r["id"] not in done]
+        if left:
+            # Left for later by the author, or claimed without its own fix and test. They stay queued.
+            with queue.transaction():
+                for r in left:queue.db.execute("UPDATE discovered_findings SET status='open',author_task=NULL,updated=? WHERE id=?", (time.time(), r["id"]))
+            group = [r for r in group if r not in left]
+        flow, publication, integration = (get("correction_"+t, author) for t in ("continuations", "publications", "integrations"))
+        try:
+            blocked = [t for t in (flow, publication, integration) if t and t["status"] == "blocked"]
+            if integration and json.loads(integration["result"] or "{}").get("merged_differently"):
+                number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)
+                with queue.transaction():
+                    for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='merged differently',updated=? WHERE id=?", (time.time(), r["id"]))
+                    record(queue, project.name, f"PR #{number} is merged, but not exactly as KikiOps checked it. Someone merged it by hand, or merged other code at the same "
+                           f"moment. That combination was not tested. It covers: {line(names, 300)}", author_task=author)
+            elif blocked:
+                note, owner = _review_note(queue, author)
+                reason = json.loads(blocked[-1]["result"] or "{}")
+                _stop(queue, project, author, group, note or line(reason.get("summary", "a check did not pass"), 300), owner=owner, counted=None if reason.get("moved") else not reason.get("unsent"))
+            elif integration and integration["status"] == "integrated":
+                number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)
+                with queue.transaction():
+                    for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='',updated=? WHERE id=?", (time.time(), r["id"]))
+                    record(queue, project.name, f"Merged PR #{number}. Fixed: {line(names, 300)} What changed: {line(report['summary'], 200)} "
+                           "A new test failed before the fix and passes now, and two separate reviews agreed.", author_task=author)
+            elif not publication and any(not r["owner_approved"] and _owned(rules, json.loads(r["data"])["paths"]) for r in group):
+                _stop(queue, project, author, group, OWNED, owner=True)
+            elif flow["status"] == "validation_finished" and not publication:_publish(queue, config, author, flow);progressed = True
+            elif publication and not integration:
+                plan = integration_plan(queue, config, author, priority=task["severity"])
+                enroll_integration(queue, config, plan["plan"], plan["plan_digest"]);progressed = True
+        except GitCleanupUnconfirmed:raise
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            _stop(queue, project, author, group, line(error, 200))
+    return progressed
+
+
+def _workflows_current(project, head):
+    """Hosted workflows can spend money, so a changed one must be looked at first."""
+    from .integration import project_policy, tree_entries, workflow_digest
+    if workflow_digest(tree_entries(project, head)) != project_policy(project)["workflow_tree_digest"]:
+        raise ValueError("The GitHub workflows changed since their spending review")
+
+
+def resume_for_cycle(queue, config):
+    """Clear an ordinary stop, such as a usage limit, once per daily cycle.
+
+    A stop requested by a person, or one that may have left something running, stays.
+    """
+    if queue.control("paused") != "1" or "1" in (queue.control("recovery_pending"), queue.control("operator_paused")):return False
+    starts = [cycle_start(rules) for p in config.projects.values() for rules in [policy(p)] if rules]
+    if not starts or float(queue.control("autonomy_resumed") or 0) >= max(starts):return False
+    reason = queue.control("pause_reason") or "unknown"
+    queue.control("autonomy_resumed", str(max(starts)));queue.resume()
+    for project in config.projects.values():
+        if policy(project):record(queue, project.name, f"Started again after a stop: {line(reason, 200)}")
+    return True
+
+
+def advance_autonomy(queue, config):
+    """Controller-only: turn standing rules into bounded queued work. Never calls a model itself."""
+    from .correction import GitCleanupUnconfirmed
+    from .runner import current_base
+    if queue.control("paused") == "1" or not (config.live_proposals and config.local_validation_queue_enabled):return False
+    progressed = False
+    for project in config.projects.values():
+        try:
+            rules = policy(project)
+            if not rules:continue
+            progressed |= _track(queue, config, project, rules)
+            head = current_base(project)
+            _ingest(queue, config, project, rules)
+            _workflows_current(project, head)
+            _discover(queue, config, project, rules, head)
+            _start_fix(queue, config, project, rules, head)
+        except GitCleanupUnconfirmed:
+            queue.pause("Autonomy inspection cleanup requires verification", recovery=True)
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            # One project's bad policy or evidence never stops the others or the controller.
+            note = f"autonomy:{project.name}";text = line(f"{type(error).__name__}: {error}", 200)
+            if queue.control(note) != text:queue.control(note, text);record(queue, project.name, f"Paused looking for new work here: {text}")
+        else:queue.control(f"autonomy:{project.name}", "ok")
+        if queue.control("paused") == "1":break
+    write_log(queue)
+    return progressed

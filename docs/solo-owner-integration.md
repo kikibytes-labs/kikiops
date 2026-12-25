@@ -88,7 +88,7 @@ home, credential or state directory is shared with the VM.
 
 ```sh
 python3 -m kikiops integrate-host --broker-config /private/path/broker.json
-# Explicitly cancel only a confirmed claim that has never been sent:
+# Explicitly cancel only an operation that has never been sent:
 python3 -m kikiops integrate-host --broker-config /private/path/broker.json \
   --cancel OPERATION_UUID
 ```
@@ -96,6 +96,73 @@ python3 -m kikiops integrate-host --broker-config /private/path/broker.json \
 Each invocation processes one operation. It does not install a service, start a
 schedule or increase a model budget. Host GitHub CLI authentication stays on the
 Mac; provider and validation sandboxes receive no host write credentials.
+
+## Continue a published correction
+
+The commands above can also be approved once, in advance, for one
+[enrolled correction](publication-safety.md#enrolled-correction-publication):
+
+```sh
+python3 -m kikiops integration-continuation-plan AUTHOR_TASK --priority P1
+python3 -m kikiops enroll-integration-continuation AUTHOR_TASK --priority P1 \
+  --approve-digest EXACT_DIGEST
+```
+
+The digest binds the controller, project, publication approval, integration
+policy, validation plan, priority and acquisition limits. A publication receipt
+alone never starts this work, and enrollment never authorizes a merge.
+
+Each `integrate-host` run handles one step. With no operation waiting, it reads
+the enrolled PR and target branch, then hands the VM those facts and the exact
+head and test-merge commits, at most 4 KiB each. The VM needs no GitHub access.
+It accepts the commits only if their hashes, ordered parents and tree match the
+validated correction. The remaining objects come from the correction's private
+proof store, which is only read. Objects are added to the managed checkout's Git
+database; its refs, index and files do not change.
+
+The VM then queues a merge-train ticket and reserves the lane only when that
+ticket is first. It never reserves another PR's ticket. Once reserved, it queues
+full validation of the exact candidate, a separate final review, and one
+immutable operation. Validation and review run in ordinary controller sessions
+with their usual allowances, so run the host command between bounded sessions.
+
+A changed PR or base, a failed check, a declined review, a withdrawal or expired
+evidence blocks the work and frees its lane. Nothing retries automatically. Run
+the plan command to see the status. Approving the current digest again reopens
+blocked work, but completed validations and reviews are reused, not repeated. A
+moved base, a declined review or expired validation evidence therefore needs a
+new correction. An operation already claimed by the host keeps its lane until the
+host acknowledges an outcome.
+
+If the VM refuses a claim, for example after a withdrawal, the host keeps that
+operation until you run `--cancel OPERATION_UUID`. The error names it. The VM then
+makes the unsent export permanently unclaimable before the host frees its lane.
+
+### Move the reviewed draft to ready
+
+Publication creates a draft, and the broker always refuses to merge a draft. The
+refusal names the operation. To move that PR out of draft, run:
+
+```sh
+python3 -m kikiops integrate-host --broker-config /private/path/broker.json \
+  --mark-ready OPERATION_UUID
+```
+
+This needs `"ready_events": "push_pull_request_only"` in the private broker
+configuration. Add it only after checking that the pinned workflows start on
+`ready_for_review` solely through `pull_request`, which honors `[skip ci]`. Other
+triggers, such as `pull_request_target`, ignore that marker.
+
+The host first repeats every pre-merge gate, requires `[skip ci]` in the head
+commit title and confirms that GitHub Actions reports no run for the head. It
+journals the intent for that PR and head, sends one request, and reads the PR
+back. If the outcome is uncertain, running the command again only reads; it never
+resends, even under a new operation. If the PR is still a
+draft then, inspect it and mark it ready on GitHub yourself, or cancel the claim.
+Merging stays blocked until the transition is confirmed. Just before merging any
+head whose title has `[skip ci]`, the host checks again for GitHub Actions runs,
+however the PR left draft. This check does not prevent a run that starts later,
+and it does not cover other CI services.
 
 ## Crash and stale-operation behavior
 
@@ -119,21 +186,26 @@ terminal result before idempotent VM acknowledgment. Lost acknowledgments retry
 only the acknowledgment. An unresolved host lane survives a VM reset.
 
 A claim prevents manual VM rebind/release. Explicit cancellation is allowed only
-for a confirmed pre-send host claim; its compare-and-set competes atomically
+before sending, for a confirmed host claim or one the VM first makes unclaimable; its compare-and-set competes atomically
 with send intent. Sent or uncertain operations cannot be cancelled. A lost
 claim response or missing original VM may still require operator reconciliation;
 never delete journals or recreate controller identity to clear a pending lane.
 
 GitHub's API has no expected-base precondition. Serialization and final reads
 protect cooperating writers; they cannot atomically fence an outside writer.
-Post-merge verification detects changed parents/tree and retains the lane for
-escalation. Do not describe this as a repository-wide lock.
+Post-merge verification detects a changed tree on the reviewed parents and
+retains the lane for escalation. Different parents mean that other code landed
+first or a person merged the PR another way. The lane is then released as
+`merged_differently`, never as a reviewed merge. Do not describe this as a
+repository-wide lock.
 
 ## Cutover acceptance
 
-This feature is the candidate-review/merge handoff. It does not yet supply an
-autonomous audit-to-patch publication loop, install project toolchains, aggregate
-missing platform evidence or automatically rotate snapshot credential reviews.
+This feature is the candidate-review/merge handoff. Each correction still needs
+its own explicit approvals unless [standing autonomy](standing-autonomy.md) is
+configured. It does not install project toolchains, aggregate
+missing platform evidence or automatically rotate snapshot credential reviews, apart from the explicit
+byte-identical carry described in [standing autonomy](standing-autonomy.md).
 Offline tests exercise real disposable Git commits, an actual fixture regression,
 controller reviewer dispatch and both SQLite journals; GitHub/Lima/provider
 transports are simulated. They are not a live real-repository pilot.

@@ -81,3 +81,8 @@ docs/solo-owner-integration.md
 kikiops/correction.py
 tests/test_correction.py
 tests/test_correction_validation.py
+kikiops/autonomy.py
+tests/test_autonomy.py
+kikiops/autopilot.py
+tests/test_autopilot.py
+docs/standing-autonomy.md

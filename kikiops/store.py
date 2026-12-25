@@ -64,6 +64,11 @@ class Queue:
           author_task INTEGER PRIMARY KEY, approval TEXT NOT NULL, status TEXT NOT NULL,
           result TEXT, updated REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS finding_corrections (
+          source_task INTEGER NOT NULL, finding_digest TEXT NOT NULL, head TEXT NOT NULL,
+          approval TEXT NOT NULL, author_task INTEGER NOT NULL UNIQUE, created REAL NOT NULL,
+          PRIMARY KEY(source_task,finding_digest,head)
+        );
         CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS executions (
           id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, provider TEXT,
@@ -71,6 +76,29 @@ class Queue:
         );
         CREATE UNIQUE INDEX IF NOT EXISTS execution_one_running
           ON executions(task_id) WHERE status='running';
+        CREATE TABLE IF NOT EXISTS discovery_runs (
+          task INTEGER PRIMARY KEY, project TEXT NOT NULL, area TEXT NOT NULL, role TEXT NOT NULL,
+          head TEXT NOT NULL, created REAL NOT NULL, ingested INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS discovered_findings (
+          id INTEGER PRIMARY KEY, project TEXT NOT NULL, source_task INTEGER NOT NULL, role TEXT NOT NULL,
+          digest TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL, data TEXT NOT NULL,
+          status TEXT NOT NULL, note TEXT NOT NULL, attempts INTEGER NOT NULL, author_task INTEGER,
+          owner_approved INTEGER NOT NULL DEFAULT 0, restarts INTEGER NOT NULL DEFAULT 0,
+          created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project,digest)
+        );
+        CREATE TABLE IF NOT EXISTS abandoned_publications (
+          project TEXT NOT NULL, pr INTEGER NOT NULL, author_task INTEGER NOT NULL, head TEXT NOT NULL,
+          offered REAL NOT NULL, closed REAL, PRIMARY KEY(project,pr)
+        );
+        CREATE TABLE IF NOT EXISTS moved_fixes (author_task INTEGER PRIMARY KEY, base TEXT NOT NULL, moved REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS change_log (
+          id INTEGER PRIMARY KEY, project TEXT NOT NULL, created REAL NOT NULL, text TEXT NOT NULL, author_task INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS correction_integrations (
+          author_task INTEGER PRIMARY KEY, approval TEXT NOT NULL, status TEXT NOT NULL,
+          result TEXT, updated REAL NOT NULL
+        );
         """)
         os.chmod(state / "queue.sqlite", 0o600)
         with self.transaction():
@@ -109,31 +137,35 @@ class Queue:
                 raise ValueError(f"Overlapping unresolved proposal task #{row['id']}; review or withdraw it first")
 
     def enqueue(self, project, role, key, severity, title, payload, *, revive_unstarted=False):
+        with self.transaction():
+            return self._enqueue_locked(project,role,key,severity,title,payload,revive_unstarted=revive_unstarted)
+
+    def _enqueue_locked(self, project, role, key, severity, title, payload, *, revive_unstarted=False):
+        # The caller holds one transaction, so related admissions commit together.
         if severity not in SEVERITY or not key or not title:
             raise ValueError("Invalid task")
         now = time.time()
-        with self.transaction():
-            if not self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?",(project,key)).fetchone():
-                self._check_proposal_overlap(project,payload)
-            cur = self.db.execute("""INSERT OR IGNORE INTO tasks(project,role,dedupe,severity,rank,title,payload,status,created,updated)
-                VALUES(?,?,?,?,?,?,?,'ready',?,?)""",
-                (project, role, key, severity, SEVERITY[severity], title, json.dumps(payload), now, now))
-            row = self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?", (project,key)).fetchone()
-            if cur.rowcount:
-                self.event("queued", title, row["id"])
-                return row["id"], True
-            if revive_unstarted:
-                # Only rediscovered evidence that never began dispatch may be revived.
-                # Completed, failed, interrupted and previously reviewed jobs stay deduped.
-                revived=self.db.execute("""UPDATE tasks SET status='ready',updated=?,
-                    role=?,severity=?,rank=?,title=?,payload=?
-                    WHERE id=? AND status='superseded' AND result IS NULL
-                    AND NOT EXISTS(SELECT 1 FROM events WHERE task_id=tasks.id AND kind='started')""",
-                    (now,role,severity,SEVERITY[severity],title,json.dumps(payload),row["id"]))
-                if revived.rowcount:
-                    self.event("requeued","Previously unstarted evidence is current again",row["id"])
-                    return row["id"],True
-            return row["id"],False
+        if not self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?",(project,key)).fetchone():
+            self._check_proposal_overlap(project,payload)
+        cur = self.db.execute("""INSERT OR IGNORE INTO tasks(project,role,dedupe,severity,rank,title,payload,status,created,updated)
+            VALUES(?,?,?,?,?,?,?,'ready',?,?)""",
+            (project, role, key, severity, SEVERITY[severity], title, json.dumps(payload), now, now))
+        row = self.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=?", (project,key)).fetchone()
+        if cur.rowcount:
+            self.event("queued", title, row["id"])
+            return row["id"], True
+        if revive_unstarted:
+            # Only rediscovered evidence that never began dispatch may be revived.
+            # Completed, failed, interrupted and previously reviewed jobs stay deduped.
+            revived=self.db.execute("""UPDATE tasks SET status='ready',updated=?,
+                role=?,severity=?,rank=?,title=?,payload=?
+                WHERE id=? AND status='superseded' AND result IS NULL
+                AND NOT EXISTS(SELECT 1 FROM events WHERE task_id=tasks.id AND kind='started')""",
+                (now,role,severity,SEVERITY[severity],title,json.dumps(payload),row["id"]))
+            if revived.rowcount:
+                self.event("requeued","Previously unstarted evidence is current again",row["id"])
+                return row["id"],True
+        return row["id"],False
 
     def control(self, key, value=None):
         if value is not None:
@@ -142,8 +174,10 @@ class Queue:
         row = self.db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
-    def pause(self, reason, *, recovery=False):
+    def pause(self, reason, *, recovery=False, operator=False):
         with self.transaction():
+            # A person's pause outlives any later automatic one; only resume clears it.
+            if operator:self.control("operator_paused","1")
             self._pause_locked(reason,recovery=recovery)
 
     def _pause_locked(self, reason, *, recovery=False):
@@ -176,7 +210,16 @@ class Queue:
                     self.db.execute("UPDATE correction_publications SET status=?,result=?,updated=? WHERE author_task=?",
                                     (status,json.dumps(result),time.time(),row["author_task"]))
                     self.event("correction_publication","Inspection cleanup acknowledged; recheck publication evidence",row["author_task"])
+                rows=self.db.execute("SELECT author_task,result FROM correction_integrations WHERE status='inspection_interrupted'").fetchall()
+                for row in rows:
+                    result=json.loads(row["result"]);status=result.pop("resume_status")
+                    if status not in ("enrolled","waiting_lane","validating","reviewing"):
+                        raise ValueError("Invalid interrupted integration inspection")
+                    self.db.execute("UPDATE correction_integrations SET status=?,result=?,updated=? WHERE author_task=?",
+                                    (status,json.dumps(result),time.time(),row["author_task"]))
+                    self.event("correction_integration","Inspection cleanup acknowledged; recheck exact candidate",row["author_task"])
             self.control("recovery_pending","0")
+            self.control("operator_paused","0")
             self.control("pause_reason","")
             self.control("paused","0")
 

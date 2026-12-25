@@ -509,6 +509,21 @@ class NoHostedCIPublicationTests(PublisherFixture):
         self.assertEqual(self.go(api)["number"],12)
         self.assertEqual([p for m,p,_ in api.calls if m=="POST"],before)
 
+    def test_newer_base_never_strands_a_requested_pr(self):
+        api=NoHostedCIFake(lose="pr")
+        with self.assertRaises(RuntimeError):self.go(api)
+        api.stale=True;real=api.pr
+        # GitHub may already report the newer base on the PR itself.
+        api.pr=lambda:{**real(),"base":{**real()["base"],"sha":"e"*40}}
+        before=len(api.calls);self.assertEqual((self.go(api)["number"],self.go(api)["base"]),(12,BASE))
+        self.assertTrue(all(method=="GET" for method,_,_ in api.calls[before:]))
+
+    def test_requested_pr_with_other_contents_is_never_adopted(self):
+        api=NoHostedCIFake(lose="pr")
+        with self.assertRaises(RuntimeError):self.go(api)
+        real=api.pr;api.pr=lambda:{**real(),"head":{**real()["head"],"sha":"e"*40}}
+        with self.assertRaises(ValueError):self.go(api)
+
     def test_recovery_cannot_change_workflow_policy(self):
         api=NoHostedCIFake(lose="ref")
         with self.assertRaises(RuntimeError):self.go(api)

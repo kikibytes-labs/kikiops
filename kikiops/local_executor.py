@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -19,10 +20,13 @@ import threading
 
 from .config import MAX_SNAPSHOT_FILES
 from .host_security import private_metadata, storage_preflight
-from .validation_snapshot import safe_path, validate_commit_evidence
+from .validation_snapshot import (safe_path, validate_commit_evidence, validate_history_limits, pack_header,
+                                  HISTORY_SUMMARY)
 from .github import SHA
 
 TAIL_BYTES=32*1024
+HISTORY_NAME=".kikiops-history.pack"
+SHA256=re.compile(r"^[0-9a-f]{64}$")
 
 
 class LocalDocker:
@@ -72,7 +76,24 @@ class LocalDocker:
                 "uid":os.getuid(),"gid":os.getgid(),"workspace_exec":self.plan.get("workspace_exec") is True,
                 "git_index":self.plan.get("git_index") is True}
         if self.plan.get("git_commit") is True:result["git_commit"]=True
+        if "git_history" in self.plan:result["git_history"]=validate_history_limits(self.plan["git_history"])
         return result
+
+    def _history_data(self, index):
+        """Validated history metadata, or None when the policy is not enabled."""
+        if "git_history" not in self.plan:return None
+        limits=validate_history_limits(self.plan["git_history"]);history=index["history"]
+        if (self.plan.get("git_commit") is not True or not isinstance(history,dict)
+                or set(history)!={"path",*HISTORY_SUMMARY} or not isinstance(history["path"],Path)
+                or any(type(history[k]) is not int for k in ("objects","unpacked_bytes","pack_bytes"))
+                or not 1<=history["objects"]<=limits["max_objects"]
+                or not 1<=history["unpacked_bytes"]<=limits["max_unpacked_mb"]*1024*1024
+                or not 32<history["pack_bytes"]<=limits["max_pack_mb"]*1024*1024
+                or not isinstance(history["pack_checksum"],str) or not SHA.fullmatch(history["pack_checksum"])
+                or any(not isinstance(history[k],str) or not SHA256.fullmatch(history[k])
+                       for k in ("pack_sha256","inventory_digest"))):
+            raise ValueError("Exact bounded history evidence and approved policy required")
+        return history
 
     def _index_data(self, index):
         enabled=self.plan.get("git_index") is True
@@ -80,13 +101,14 @@ class LocalDocker:
         if type(commit) is not bool or (commit and not enabled):
             raise ValueError("Commit evidence requires approved index policy")
         if not enabled and index is None:return {},b""
-        keys={"candidate","tree","entries"}|({"commit"} if commit else set())
+        keys={"candidate","tree","entries"}|({"commit"} if commit else set())|({"history"} if "git_history" in self.plan else set())
         if (not enabled or not isinstance(index,dict) or set(index)!=keys
                 or any(not isinstance(index[k],str) or not SHA.fullmatch(index[k]) for k in ("candidate","tree"))
                 or not isinstance(index["entries"],list) or not 1<=len(index["entries"])<=MAX_SNAPSHOT_FILES):
             raise ValueError("Exact controller index evidence and approved policy required")
         if commit:validate_commit_evidence(index["commit"],index["candidate"],index["tree"])
-        reserved={".kikiops-index"}|({".kikiops-commit"} if commit else set())
+        history=self._history_data(index)
+        reserved={".kikiops-index"}|({".kikiops-commit"} if commit else set())|({HISTORY_NAME} if history else set())
         expected={};data=bytearray()
         for entry in index["entries"]:
             if not isinstance(entry,list) or len(entry)!=3 or any(not isinstance(v,str) for v in entry):
@@ -111,6 +133,8 @@ class LocalDocker:
              "GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "
              "GIT_NO_REPLACE_OBJECTS=1 /usr/bin/git -c core.hooksPath=/dev/null "
              "-c core.fsmonitor=false ")
+        history=self._history_data(index)
+        if history is not None:return self._history_setup(index,history,git)
         commit=""
         if self.plan.get("git_commit") is True:
             commit=('[ "$('+git+'hash-object -w -t commit --stdin < .kikiops-commit)" = "'+index["candidate"]+'" ] && '
@@ -122,6 +146,26 @@ class LocalDocker:
                 '[ "$('+git+'write-tree --missing-ok)" = "'+index["tree"]+'" ] && '
                 'printf "%s\n" "'+index["candidate"]+'" "'+index["tree"]+'" > .git/kikiops-index-only && '
                 +commit+'/bin/rm -- .kikiops-index && ')
+
+    def _history_setup(self, index, history, git):
+        # A strict import checks every object ID and link in the exact pack. The
+        # traversal then proves the candidate reaches precisely that many objects
+        # without shallow, missing or additional objects. No index-only marker is
+        # written. Any failure is blocked evidence (125), never a check result.
+        pack=".git/objects/pack/pack-"+history["pack_checksum"]+".pack"
+        candidate,tree=index["candidate"],index["tree"]
+        steps=['[ ! -e .git ]','[ ! -L .git ]',git+'init --quiet --object-format=sha1 --template=',
+               '/bin/mv -- '+HISTORY_NAME+' '+pack,
+               '[ "$('+git+'index-pack --strict '+pack+')" = "'+history["pack_checksum"]+'" ]',
+               '[ "$('+git+'hash-object -t commit --stdin < .kikiops-commit)" = "'+candidate+'" ]',
+               git+'update-ref --no-deref HEAD '+candidate,
+               '[ "$('+git+'rev-parse --verify HEAD^{tree})" = "'+tree+'" ]',
+               '[ "$('+git+'rev-parse --is-shallow-repository)" = false ]',
+               '[ "$('+git+'rev-list --objects --no-object-names HEAD -- | /usr/bin/wc -l)" -eq '+str(history["objects"])+' ]',
+               git+'update-index -z --index-info < .kikiops-index',
+               '[ "$('+git+'write-tree)" = "'+tree+'" ]',
+               '/bin/rm -- .kikiops-index .kikiops-commit']
+        return '{ '+' && '.join(steps)+'; } || exit 125; '
 
     def _archive(self, source, stream, *, index=None):
         # Source is already an exact materialized Git tree. Recheck the transport
@@ -139,9 +183,19 @@ class LocalDocker:
                 member=tarfile.TarInfo(name);member.mode=0o600;member.size=len(data)
                 metadata.append((member,data))
         reserved={member.name.casefold() for member,_ in metadata}
+        # The pack has its own approved byte limit, separate from the snapshot's.
+        history=None if index is None else self._history_data(index);pack=None
+        if history is not None:
+            pack=tarfile.TarInfo(HISTORY_NAME);pack.mode=0o600;pack.size=history["pack_bytes"]
+            pack_info=history["path"].lstat();reserved.add(HISTORY_NAME)
+            if (private_metadata(history["path"],"file")!="private" or pack_info.st_nlink!=1
+                    or pack_info.st_size!=pack.size):
+                raise ValueError("Private exact history pack required")
         entries=[];files=set();total=sum(member.size for member,_ in metadata);archive_bytes=2*tarfile.BLOCKSIZE
         for member,_ in metadata:
             archive_bytes+=len(member.tobuf(format=tarfile.PAX_FORMAT))+(member.size+511)//512*512
+        if pack is not None:
+            archive_bytes+=len(pack.tobuf(format=tarfile.PAX_FORMAT))+(pack.size+511)//512*512
         for path in source.rglob("*"):
             info=path.lstat();relative=safe_path(path.relative_to(source).as_posix().encode()).as_posix()
             directory=stat.S_ISDIR(info.st_mode)
@@ -163,7 +217,7 @@ class LocalDocker:
             member.size=0 if directory else info.st_size
             total+=member.size
             entries.append((path,info,member))
-            if len(entries)+len(metadata)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
+            if len(entries)+len(metadata)+(pack is not None)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
                 raise ValueError("Snapshot transport exceeds bounded size/count")
             archive_bytes+=len(member.tobuf(format=tarfile.PAX_FORMAT))+(member.size+511)//512*512
         if not entries:raise ValueError("Empty snapshot transport")
@@ -186,6 +240,17 @@ class LocalDocker:
                     if identity(os.fstat(source_file.fileno()))!=identity(info):
                         raise ValueError("Snapshot changed during transfer")
             for member,data in metadata:archive.addfile(member,io.BytesIO(data))
+            if pack is not None:
+                with os.fdopen(os.open(history["path"],os.O_RDONLY|os.O_NOFOLLOW),"rb") as source_file:
+                    if (identity(os.fstat(source_file.fileno()))!=identity(pack_info)
+                            or source_file.read(12)!=pack_header(history["objects"])):
+                        raise ValueError("History pack changed before transfer")
+                    source_file.seek(0)
+                    if hashlib.file_digest(source_file,"sha256").hexdigest()!=history["pack_sha256"]:
+                        raise ValueError("History pack bytes differ from approved evidence")
+                    source_file.seek(0);archive.addfile(pack,source_file)
+                    if identity(os.fstat(source_file.fileno()))!=identity(pack_info):
+                        raise ValueError("History pack changed during transfer")
         if stream.tell()>archive_bytes:raise ValueError("Snapshot archive exceeded capacity budget")
         stream.seek(0)
 

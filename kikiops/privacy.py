@@ -60,6 +60,14 @@ def require_snapshot_review(project,report):
     try:review=json.loads(read_private(path,MAX_REVIEW_BYTES))
     except (ValueError,OSError):raise ValueError("Invalid private credential review; model snapshot blocked") from None
     binding=("schema","project","repository","head","scanner_digest")
+    carry=isinstance(review,dict) and review.pop("carry",None)
+    if carry=="unchanged_files" and isinstance(review.get("findings"),list):
+        # Explicit opt-in: a reviewed match stays reviewed only in the byte-identical
+        # file at the same path. Anything new or edited still blocks.
+        same=lambda row:tuple(row.get(k) for k in rows[0]) if rows and isinstance(row,dict) else None
+        reviewed={same(row):row for row in review["findings"]}
+        review={**review,"head":report["head"],"findings":[reviewed.get(same(row)) for row in rows]}
+    elif carry not in (None,False):raise ValueError("Credential review does not match exact snapshot and scanner")
     if (not isinstance(review,dict) or set(review)!=set(binding)|{"findings"}
             or type(review.get("schema")) is not int
             or any(review.get(key)!=report[key] for key in binding)

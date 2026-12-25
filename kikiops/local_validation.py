@@ -8,19 +8,23 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tempfile
 import time
 import uuid
 from . import __version__
 
 from .config import NAME, integer
+from .host_security import private_metadata
 from .local_executor import LocalDocker
 from .store import private_state
 from .privacy import findings
-from .validation_snapshot import candidate_paths, materialize, index_evidence
+from .validation_snapshot import (candidate_paths, materialize, index_evidence, history_evidence,
+                                  validate_history_limits, HISTORY_SUMMARY)
 
 SCHEMA=1
 IMAGE=re.compile(r"^sha256:[0-9a-f]{64}$")
+WORKSPACE_CLAIM="workspace.json"
 BAD_STATUSES={"failed","blocked","timeout","interrupted","running"}
 
 
@@ -64,7 +68,7 @@ def paths(value):
 def validate_plan(raw, project):
     required={"schema","enabled","isolated_host_acknowledged","project","docker_socket","image_id",
               "environment_epoch","cache_hours","max_snapshot_mb","resources","full_paths","checks"}
-    optional={"workspace_exec","git_index","git_commit"}
+    optional={"workspace_exec","git_index","git_commit","git_history"}
     if (not isinstance(raw,dict) or not required<=set(raw) or set(raw)-required-optional
             or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA):
         raise ValueError("Invalid local validation plan schema")
@@ -83,6 +87,9 @@ def validate_plan(raw, project):
     raw={k:v for k,v in raw.items() if k!="git_commit"}
     raw={**raw,"workspace_exec":raw.get("workspace_exec",False),"git_index":raw.get("git_index",False)}
     if commit:raw["git_commit"]=True
+    if "git_history" in raw:
+        if not commit:raise ValueError("Complete history requires explicit git_index and git_commit policies")
+        raw["git_history"]=validate_history_limits(raw["git_history"])
     socket=raw["docker_socket"]
     if not isinstance(socket,str) or not Path(socket).expanduser().is_absolute() or "://" in socket:
         raise ValueError("Only an explicitly configured local Unix socket is supported")
@@ -101,6 +108,8 @@ def validate_plan(raw, project):
     integer(limits["workspace_mb"],64,8192,"workspace_mb")
     if raw["max_snapshot_mb"]>=limits["workspace_mb"] or limits["workspace_mb"]>=limits["memory_mb"]:
         raise ValueError("Snapshot limit must be below workspace limit, which must be below memory limit")
+    if "git_history" in raw and raw["max_snapshot_mb"]+raw["git_history"]["max_pack_mb"]>=limits["workspace_mb"]:
+        raise ValueError("Snapshot and history pack limits together must be below workspace limit")
     raw={**raw,"full_paths":paths(raw["full_paths"])}
     checks=raw["checks"]
     if not isinstance(checks,list) or not 1<=len(checks)<=20:
@@ -173,6 +182,34 @@ def assert_no_active(folder):
         raise ValueError("Previous local container cleanup is unconfirmed; inspect private validation/active.json before resuming")
 
 
+def workspace_claim(name):
+    return canonical({"schema":1,"kind":"history-validation-workspace","name":name})
+
+
+def discard_stale_runs(folder, current):
+    """Remove only history workspaces abandoned by a killed controller.
+
+    Callers hold the exclusive validation lock and have confirmed no active run.
+    A directory must carry the claim written at its creation, naming itself;
+    its name alone proves nothing, so saved or renamed evidence is left alone.
+    """
+    try:
+        for path in folder.iterdir():
+            claim=path/WORKSPACE_CLAIM
+            if (path.name==current.name or private_metadata(path,"directory")!="private"
+                    or private_metadata(claim,"file")!="private"
+                    or claim.stat().st_size>1000 or claim.read_bytes()!=workspace_claim(path.name)):continue
+            # The claim goes last, so an interrupted removal can be resumed.
+            for child in path.iterdir():
+                if child.name==WORKSPACE_CLAIM:continue
+                if child.is_dir() and not child.is_symlink():shutil.rmtree(child)
+                else:child.unlink()
+            claim.unlink();path.rmdir()
+    except OSError:
+        # Snapshot pathnames may contain a credential; never surface them.
+        raise ValueError("Abandoned validation workspace could not be removed; inspect private state") from None
+
+
 def sync_directory(folder):
     fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY)
     try:
@@ -190,6 +227,20 @@ def mark_active(folder, key, name):
         f.flush();os.fsync(f.fileno())
     sync_directory(folder)
     return path
+
+
+def prepare_history(folder, key, project, candidate, destination, limits):
+    from .correction import GitCleanupUnconfirmed
+    # A killed controller or an unconfirmed Git process keeps this marker, so no
+    # later run can start before the operator inspects it.
+    active=mark_active(folder,key,"history-preparation")
+    try:return history_evidence(project,candidate,destination,limits)
+    except GitCleanupUnconfirmed:
+        active=None
+        raise
+    finally:
+        if active is not None:
+            active.unlink();sync_directory(folder)
 
 
 def read_receipt(folder, key):
@@ -237,6 +288,10 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
     with exclusive(state) as folder, tempfile.TemporaryDirectory(prefix="validation-",dir=folder) as temp:
         assert_no_active(folder)
         root=Path(temp)
+        if execute and "git_history" in plan:
+            fd=os.open(root/WORKSPACE_CLAIM,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,"wb") as claim:claim.write(workspace_claim(root.name))
+            discard_stale_runs(folder,root)
         executor=executor_factory(plan,root)
         environment=executor.fingerprint()
         context={"schema":SCHEMA,"validator_version":__version__,"project":project.name,"repository":project.repository,
@@ -269,7 +324,11 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
                 snapshot=root/"source"
                 materialize(project,candidate,snapshot,max_bytes=plan["max_snapshot_mb"]*1024*1024)
                 if plan["git_index"]:index=index_evidence(project,candidate,include_commit=plan.get("git_commit",False))
+                if "git_history" in plan:
+                    index["history"]=prepare_history(folder,key,project,candidate,root/"history.pack",plan["git_history"])
             record={"key":key,**context,"check":check["name"],"status":"running","started_at":when,"finished_at":None}
+            if index is not None and "history" in index:
+                record["history"]={k:index["history"][k] for k in HISTORY_SUMMARY}
             save_receipt(folder,key,record)
             name="kikiops-validation-"+uuid.uuid4().hex
             active=mark_active(folder,key,name)

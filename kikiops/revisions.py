@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import os
+import resource
 import signal
 from pathlib import Path
 import subprocess
@@ -69,7 +70,28 @@ def local_objects(project, revisions, *, complete_history=False):
     return True
 
 
-def fetch_exact(directory, repository, revisions):
+MAX_COMMIT_PACK = 4*1024*1024
+
+
+def _commit_limit():
+    resource.setrlimit(resource.RLIMIT_FSIZE,(MAX_COMMIT_PACK,MAX_COMMIT_PACK))
+
+
+def fetch_commits(folder, repository, revisions, *, limit):
+    """Read exact raw commits only: no trees, files or history, in disposable storage."""
+    with tempfile.TemporaryDirectory(prefix="commits-",dir=folder) as tmp:
+        path=Path(tmp)/"objects.git"
+        fetch_exact(path,repository,revisions,commits_only=True)
+        found=[]
+        for sha in revisions:
+            p=subprocess.run(["git","-C",str(path),"cat-file","commit",sha],capture_output=True,timeout=30,
+                             check=False,env=local_git_env())
+            if p.returncode or not 0<len(p.stdout)<=limit:raise ValueError("Exact bounded commit unavailable")
+            found.append(p.stdout)
+        return found
+
+
+def fetch_exact(directory, repository, revisions, *, commits_only=False, borrow=None):
     """No managed checkout writes, local/global credential config or remote ref writes."""
     if not REPO.fullmatch(repository) or not revisions or any(not SHA.fullmatch(s) for s in revisions):
         raise ValueError("Exact allowlisted owner/repo and commit SHAs required")
@@ -82,11 +104,18 @@ def fetch_exact(directory, repository, revisions):
     commands=[[*common,"init","--bare","--template=",str(directory)],
               [*common,"-C",str(directory),"fetch","--no-tags","--no-write-fetch-head",
                "--no-recurse-submodules","--no-auto-maintenance","--quiet",
+               *(["--depth=1","--filter=tree:0"] if commits_only else []),
                "https://github.com/"+repository+".git",*revisions]]
-    for command in commands:
+    for index,command in enumerate(commands):
+        if index and borrow is not None:
+            # Read-only object lending avoids downloading history that is already here.
+            lent=subprocess.run(["git","-C",str(borrow),"rev-parse","--path-format=absolute","--git-path","objects"],
+                                capture_output=True,timeout=30,check=True,env=local_git_env()).stdout
+            (Path(directory)/"objects"/"info"/"alternates").write_bytes(lent)
         try:
             with subprocess.Popen(command,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE,start_new_session=True) as p:
+                                  stderr=subprocess.PIPE,start_new_session=True,
+                                  preexec_fn=_commit_limit if commits_only else None) as p:
                 try:
                     _,stderr=p.communicate(timeout=120)
                 except BaseException:

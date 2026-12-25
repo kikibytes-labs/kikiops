@@ -143,6 +143,8 @@ commits, and queues both existing local-validation jobs. Changed source, scope,
 review or plan blocks continuation. Each actual test dispatch uses the existing
 local allowance; no model unit is reserved by continuation. Demo mode is inert.
 Pending continuations rotate through a bounded scan so unrelated work can proceed.
+A separately enrolled [integration continuation](solo-owner-integration.md#continue-a-published-correction)
+carries a published correction through final validation, review and export.
 
 Inspection intent precedes every controller Git inspection. An interrupted
 inspection requires verified cleanup and the existing explicit recovery

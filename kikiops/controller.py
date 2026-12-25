@@ -61,9 +61,6 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
             while background or processed<config.max_jobs:
                 if queue.control("paused")=="1":
                     return stop("paused")
-                if background and queue.usage_count() >= config.daily_max_jobs:
-                    queue.pause("Rolling 24-hour dispatch cap reached")
-                    return stop("paused")
                 if intake and time.monotonic() >= next_sync:
                     queue.heartbeat("intake")
                     try:
@@ -81,10 +78,13 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         return stop("local queue capped" if queue.local_ready_count() else "local queue exhausted")
                     if sources and sources<=blocked:
                         return stop("all intake sources blocked")
-                    if queue.local_ready_count() and not sources:
+                    model_capped=live and queue.usage_count()>=config.daily_max_jobs
+                    if model_capped and not watch:
+                        return stop("model allowance exhausted")
+                    if queue.local_ready_count() and not sources and not model_capped:
                         return stop("local validation pending approval or capacity")
                     if watch:
-                        queue.heartbeat("idle")
+                        queue.heartbeat("budget_wait" if model_capped else "idle")
                         sleep(config.poll_seconds)
                         continue
                     return stop("queue exhausted")

@@ -122,17 +122,25 @@ class IntakeTest(unittest.TestCase):
         sleeps=[]
         def arrive(seconds):
             sleeps.append(seconds)
-            self.assertEqual(self.q.snapshot()["controller_state"],"idle")
-            self.add("three")
-            self.add("four")
+            if len(sleeps)==1:
+                self.assertEqual(self.q.snapshot()["controller_state"],"idle")
+                self.add("three")
+                self.add("four")
+            else:
+                self.assertEqual(self.q.snapshot()["controller_state"],"budget_wait")
+                self.assertFalse(self.q.snapshot()["paused"])
+                self.q.pause("Operator stopped acceptance")
         self.assertEqual(drain(self.q,self.cfg,demo_runner,live=True,watch=True,background=True,sleep=arrive),(3,"paused"))
-        self.assertEqual(sleeps,[5])
+        self.assertEqual(sleeps,[5,5])
         self.assertEqual(self.q.snapshot()["counts"],{"complete":1,"ready":1,"waiting_ci":1,"waiting_owner":1})
         self.assertEqual(self.q.snapshot()["controller_state"],"stopped")
         self.q.close()
         self.q=Queue(self.cfg.state)
-        self.q.control("paused","0")
-        self.assertEqual(drain(self.q,self.cfg,lambda t:self.fail("budget reset"),live=True,watch=True,background=True),(0,"paused"))
+        self.q.resume()
+        self.assertEqual(drain(self.q,self.cfg,lambda t:self.fail("budget reset"),live=True),
+                         (0,"model allowance exhausted"))
+        self.assertEqual(self.q.usage_count(),3)
+        self.assertFalse(self.q.snapshot()["paused"])
 
     def test_background_requires_opt_in(self):
         self.add("pending")

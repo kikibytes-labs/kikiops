@@ -171,13 +171,14 @@ class Queue:
             if self.control("paused") == "1":
                 return None
             local_allowed=local_limit is not None and self.local_usage_count()<local_limit
+            # A configured model allowance gates only model reservations. Filter
+            # before priority selection so a capped high-priority author cannot
+            # hold independently approved local validation work.
+            model_allowed=model_allowed and (daily_limit is None or self.usage_count()<daily_limit)
             row = self.db.execute("""SELECT * FROM tasks WHERE status='ready' AND
                     ((COALESCE(json_extract(payload,'$.kind'),'')='local_validation' AND ?)
                      OR (COALESCE(json_extract(payload,'$.kind'),'')!='local_validation' AND ?))
                     ORDER BY rank,id LIMIT 1""",(local_allowed,model_allowed)).fetchone()
-            if row and daily_limit is not None and self.usage_count() >= daily_limit:
-                self._pause_locked("Rolling 24-hour dispatch cap reached")
-                return None
             if row:
                 self.db.execute("UPDATE tasks SET status='running',updated=? WHERE id=?", (time.time(),row["id"]))
                 payload=json.loads(row["payload"])

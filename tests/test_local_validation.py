@@ -281,6 +281,61 @@ class LocalValidationTest(unittest.TestCase):
         with self.assertRaises(ValueError):validate_plan({**self.plan,"image_id":"python:latest"},self.project)
         with self.assertRaises(ValueError):validate_plan({**self.plan,"docker_socket":"tcp://example.invalid"},self.project)
 
+    def docker_fixture(self):
+        local=object.__new__(LocalDocker)
+        local.plan=self.plan;local.root=self.root;local.env={}
+        local.prefix=[sys.executable,str(self.root/"fake_docker.py")]
+        return local
+
+    def private_source(self):
+        source=self.root/"snapshot"
+        materialize(self.project,self.head,source,max_bytes=32*1024*1024)
+        return source
+
+    def test_executor_transfers_private_bytes_and_modes_without_host_bind(self):
+        source=self.private_source()
+        stub=self.root/"fake_docker.py"
+        stub.write_text("import json,sys,tarfile\n"
+                        "if sys.argv[1]=='run':\n"
+                        " assert '--mount' not in sys.argv and '--interactive' in sys.argv\n"
+                        " with tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as archive:\n"
+                        "  entries=[(m.name,m.mode,m.uid,m.gid,archive.extractfile(m).read().decode() if m.isfile() else None) for m in archive]\n"
+                        " print(json.dumps(entries))\n")
+        before={str(p.relative_to(source)):(p.stat().st_mode,p.read_bytes()) for p in source.rglob('*') if p.is_file()}
+        result=self.docker_fixture().run(source,self.plan["checks"][0],name="fixture")
+        self.assertEqual(result["status"],"passed",result)
+        entries={row[0]:row[1:] for row in json.loads(result["output_tail"])}
+        self.assertEqual(entries["included.txt"],[0o600,0,0,"committed fixture\n"])
+        self.assertEqual(entries["run.sh"],[0o700,0,0,"#!/bin/sh\n"])
+        self.assertEqual(entries["docs"],[0o700,0,0,None])
+        self.assertEqual(before,{str(p.relative_to(source)):(p.stat().st_mode,p.read_bytes()) for p in source.rglob('*') if p.is_file()})
+
+    def test_executor_refuses_unsafe_or_oversized_source_before_start(self):
+        source=self.private_source();local=self.docker_fixture()
+        bad=source/"unsafe"
+        for kind in ("symlink","hardlink","public","oversized"):
+            with self.subTest(kind=kind):
+                if kind=="symlink":bad.symlink_to(source/"included.txt")
+                elif kind=="hardlink":os.link(source/"included.txt",bad)
+                else:
+                    bad.write_bytes(b"x"*(1024*1024+1) if kind=="oversized" else b"x")
+                    bad.chmod(0o644 if kind=="public" else 0o600)
+                local.plan={**self.plan,"max_snapshot_mb":1}
+                with patch("kikiops.local_executor.subprocess.Popen",side_effect=AssertionError("must not execute")) as start:
+                    result=local.run(source,self.plan["checks"][0],name="fixture")
+                self.assertEqual(result["status"],"blocked")
+                self.assertTrue(result["cleanup_confirmed"])
+                start.assert_not_called();bad.unlink()
+
+    def test_archive_capacity_and_file_limit_block_before_start(self):
+        source=self.private_source();local=self.docker_fixture()
+        for failure in (patch("kikiops.host_security.shutil.disk_usage",return_value=SimpleNamespace(free=0)),
+                        patch("kikiops.local_executor.MAX_SNAPSHOT_FILES",1)):
+            with failure,patch("kikiops.local_executor.subprocess.Popen",side_effect=AssertionError("must not execute")) as start:
+                result=local.run(source,self.plan["checks"][0],name="fixture")
+            self.assertEqual(result["status"],"blocked")
+            start.assert_not_called()
+
     def test_docker_command_only_readonly_source_local_image_and_no_network(self):
         local=object.__new__(LocalDocker)
         local.plan=self.plan;local.prefix=["/usr/bin/docker","--config","/tmp/fixture","--host","unix:///fixture"]
@@ -288,7 +343,8 @@ class LocalValidationTest(unittest.TestCase):
         command=local.command("fixture",self.repo,check)
         for flag in ("--pull=never","--network=none","--read-only","--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none"):
             self.assertIn(flag,command)
-        self.assertIn(f"type=bind,source={self.repo.resolve()},target=/input,readonly",command)
+        self.assertNotIn("--mount",command)
+        self.assertNotIn(str(self.repo.resolve()),command)
         self.assertIn(self.plan["image_id"],command)
         self.assertEqual(command[-len(check["argv"]):],check["argv"])
         self.assertNotIn("--privileged",command)
@@ -298,10 +354,10 @@ class LocalValidationTest(unittest.TestCase):
         stub=self.root/"fake_docker.py"
         stub.write_text("import sys\nif sys.argv[1]=='run': print('x'*100000)\n")
         local=object.__new__(LocalDocker)
-        local.plan=self.plan
+        local.plan=self.plan;local.root=self.root
         local.prefix=[sys.executable,str(stub)]
         local.env={}
-        result=local.run(self.repo,self.plan["checks"][0],name="fixture")
+        result=local.run(self.private_source(),self.plan["checks"][0],name="fixture")
         self.assertEqual(result["status"],"passed")
         self.assertTrue(result["cleanup_confirmed"])
         self.assertLessEqual(len(result["output_tail"]),32*1024)
@@ -310,13 +366,62 @@ class LocalValidationTest(unittest.TestCase):
         stub=self.root/"fake_docker.py"
         stub.write_text("import sys,time\nif sys.argv[1]=='run': time.sleep(10)\n")
         local=object.__new__(LocalDocker)
-        local.plan=self.plan;local.prefix=[sys.executable,str(stub)]
+        local.plan=self.plan;local.root=self.root;local.prefix=[sys.executable,str(stub)]
         local.env={}
         check={**self.plan["checks"][0],"timeout_seconds":1}
         with patch.object(local,"cleanup",return_value=True) as cleanup:
-            result=local.run(self.repo,check,name="fixture")
+            result=local.run(self.private_source(),check,name="fixture")
         self.assertEqual(result["status"],"timeout")
         cleanup.assert_called_once_with("fixture")
+
+    def test_stalled_archive_consumer_times_out_and_private_archive_closes(self):
+        stub=self.root/"fake_docker.py"
+        stub.write_text("import sys,time\nif sys.argv[1]=='run': sys.stdin.buffer.read(1);time.sleep(10)\n")
+        source=self.private_source()
+        (source/"larger").write_bytes(b"x"*(1024*1024));(source/"larger").chmod(0o600)
+        local=self.docker_fixture();archives=[]
+        create=tempfile.TemporaryFile
+        def temporary(**kw):
+            stream=create(**kw);archives.append(stream);return stream
+        with patch("kikiops.local_executor.tempfile.TemporaryFile",side_effect=temporary),patch.object(local,"cleanup",return_value=True) as cleanup:
+            result=local.run(source,{**self.plan["checks"][0],"timeout_seconds":1},name="stalled")
+        self.assertEqual(result["status"],"timeout")
+        self.assertTrue(all(f.closed for f in archives));cleanup.assert_called_once_with("stalled")
+
+    def test_archive_close_error_after_spawn_requires_process_and_container_cleanup(self):
+        import signal
+        stub=self.root/"fake_docker.py"
+        stub.write_text("import sys,time\nif sys.argv[1]=='run': time.sleep(10)\n")
+        source=self.private_source();local=self.docker_fixture();processes=[]
+        create=tempfile.TemporaryFile;spawn=subprocess.Popen
+        class CloseError:
+            def __init__(self,**kw):self.file=create(**kw)
+            def __enter__(self):return self.file
+            def __exit__(self,*args):self.file.close();raise OSError("synthetic close failure")
+        def start(*args,**kwargs):
+            child=spawn(*args,**kwargs);processes.append(child);return child
+        try:
+            with patch("kikiops.local_executor.tempfile.TemporaryFile",side_effect=CloseError),patch("kikiops.local_executor.subprocess.Popen",side_effect=start),patch.object(local,"cleanup",return_value=True) as cleanup:
+                result=local.run(source,self.plan["checks"][0],name="close-failure")
+            self.assertEqual(result["status"],"blocked")
+            cleanup.assert_called_once_with("close-failure")
+            self.assertIsNotNone(processes[0].poll())
+        finally:
+            for child in processes:
+                if child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.wait(timeout=3)
+                if child.stdout:child.stdout.close()
+
+    def test_archive_space_includes_long_paths_and_padding(self):
+        import tarfile
+        source=self.private_source()
+        long=source/("n"*180);long.write_bytes(b"x");long.chmod(0o600)
+        local=self.docker_fixture()
+        with tempfile.TemporaryFile(dir=self.root) as stream,patch("kikiops.local_executor.storage_preflight") as capacity:
+            local._archive(source,stream)
+            actual=os.fstat(stream.fileno()).st_size
+            self.assertLessEqual(actual,capacity.call_args.kwargs["required_bytes"])
+            with tarfile.open(fileobj=stream) as archive:
+                self.assertEqual(archive.extractfile("n"*180).read(),b"x")
 
     def test_cli_preview_uses_private_plan_without_docker(self):
         config=self.root/"config.json"
@@ -331,9 +436,31 @@ class LocalValidationTest(unittest.TestCase):
         self.assertEqual(report["mode"],"targeted")
         self.assertFalse(self.state.exists())
 
+    def test_archive_capacity_includes_two_end_blocks_before_rounding(self):
+        source=self.root/"boundary";source.mkdir(mode=0o700)
+        target=source/"fixture.txt";target.write_bytes(b"x"*9216);target.chmod(0o600)
+        local=self.docker_fixture()
+        with tempfile.TemporaryFile(dir=self.root) as stream,patch("kikiops.local_executor.storage_preflight") as capacity:
+            local._archive(source,stream)
+            self.assertLessEqual(os.fstat(stream.fileno()).st_size,capacity.call_args.kwargs["required_bytes"])
+
+    def engine_metadata(self):
+        return {"ID":"engine","ServerVersion":"version","OSType":"linux","Architecture":"arm64","KernelVersion":"kernel",
+                "CgroupDriver":"systemd","CgroupVersion":"2","SecurityOptions":["name=rootless","name=seccomp,profile=builtin","name=cgroupns"],
+                "MemoryLimit":True,"SwapLimit":True,"PidsLimit":True,"CPUCfsQuota":True,"CPUCfsPeriod":True}
+
+    def test_engine_without_required_enforcement_is_rejected(self):
+        local=self.docker_fixture()
+        for key,value in (("CgroupDriver","none"),("CgroupVersion","1"),("MemoryLimit",False),
+                          ("SwapLimit",False),("PidsLimit",False),("CPUCfsQuota",False),("CPUCfsPeriod",False),
+                          ("SecurityOptions",["name=rootless"])):
+            with self.subTest(key=key),patch.object(local,"read",side_effect=[self.plan["image_id"]+"|linux|arm64|null",
+                    json.dumps({**self.engine_metadata(),key:value})]):
+                with self.assertRaises(ValueError):local.fingerprint()
+
     def test_docker_fingerprint_uses_minimal_metadata_and_rejects_volumes(self):
         local=object.__new__(LocalDocker);local.plan=self.plan
-        with patch.object(local,"read",side_effect=[self.plan["image_id"]+"|linux|amd64|null","engine|version|linux|amd64|kernel"]) as read:
+        with patch.object(local,"read",side_effect=[self.plan["image_id"]+"|linux|amd64|null",json.dumps(self.engine_metadata())]) as read:
             self.assertEqual(local.fingerprint()["image"],self.plan["image_id"])
             self.assertNotIn("{{json .}}",read.call_args_list[0].args[0])
         with patch.object(local,"read",return_value=self.plan["image_id"]+'|linux|amd64|{"/data":{}}'):

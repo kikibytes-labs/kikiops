@@ -24,7 +24,7 @@ class CandidateTests(unittest.TestCase):
         self.q=Queue(self.root/'state');self.addCleanup(self.q.close)
         self.project=Project('fixture',self.repo,'example/example','main',ROLES)
         self.config=Config(self.q.state,{'fixture':self.project},10,60,60,True)
-        self.plan={'schema':1,'enabled':True,'isolated_host_acknowledged':True,'project':'fixture',
+        self.plan={'schema':1,'enabled':True,'isolated_host_acknowledged':True,'workspace_exec':False,'project':'fixture',
                    'docker_socket':'/fixture/docker.sock','image_id':'sha256:'+'1'*64,
                    'environment_epoch':'fixture','cache_hours':24,'max_snapshot_mb':16,
                    'resources':{'cpus':1,'memory_mb':1024,'workspace_mb':512,'pids':128},

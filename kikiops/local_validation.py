@@ -64,12 +64,16 @@ def paths(value):
 def validate_plan(raw, project):
     required={"schema","enabled","isolated_host_acknowledged","project","docker_socket","image_id",
               "environment_epoch","cache_hours","max_snapshot_mb","resources","full_paths","checks"}
-    if not isinstance(raw,dict) or set(raw)!=required or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA:
+    if (not isinstance(raw,dict) or set(raw) not in (required,required|{"workspace_exec"})
+            or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA):
         raise ValueError("Invalid local validation plan schema")
     if raw["project"]!=project.name:
         raise ValueError("Validation plan project mismatch")
     if any(type(raw[key]) is not bool for key in ("enabled","isolated_host_acknowledged")):
         raise ValueError("Validation flags must be booleans")
+    if type(raw.get("workspace_exec",False)) is not bool:
+        raise ValueError("Workspace execution requires an explicit boolean policy")
+    raw={**raw,"workspace_exec":raw.get("workspace_exec",False)}
     socket=raw["docker_socket"]
     if not isinstance(socket,str) or not Path(socket).expanduser().is_absolute() or "://" in socket:
         raise ValueError("Only an explicitly configured local Unix socket is supported")

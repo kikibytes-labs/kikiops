@@ -85,6 +85,57 @@ class LocalValidationTest(unittest.TestCase):
         plan=opts.pop("plan",self.plan)
         return run_local(self.project,self.state,plan,**opts)
 
+    def test_workspace_execution_is_explicit_boolean_and_defaults_denied(self):
+        self.assertIs(validate_plan(self.plan,self.project)["workspace_exec"],False)
+        self.assertIs(validate_plan({**self.plan,"workspace_exec":True},self.project)["workspace_exec"],True)
+        for value in (1,0,"true",None,[]):
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                validate_plan({**self.plan,"workspace_exec":value},self.project)
+
+    def test_workspace_execution_policy_invalidates_test_evidence(self):
+        self.run_plan()
+        report=self.run_plan(plan={**self.plan,"workspace_exec":True})
+        self.assertEqual(len(self.calls),6)
+        self.assertFalse(any(c["cached"] for c in report["checks"]))
+        cached=self.run_plan(plan={**self.plan,"workspace_exec":True})
+        self.assertTrue(all(c["cached"] for c in cached["checks"]))
+
+    def test_mount_guard_blocks_mismatched_missing_and_duplicate_mounts(self):
+        local=self.docker_fixture()
+        mounts=self.root/"mountinfo"
+        def line(target,options):
+            return f"20 1 0:20 / {target} {options} - tmpfs tmpfs rw\n"
+        for executable in (False,True):
+            local.plan={**self.plan,"workspace_exec":executable}
+            workspace="rw,nosuid,nodev"+("" if executable else ",noexec")
+            good=line("/tmp","rw,nosuid,nodev,noexec")+line("/workspace",workspace)
+            cases=[(good,0),(line("/workspace",workspace),125),
+                   (good+line("/workspace",workspace),125),
+                   (good.replace("/tmp rw,nosuid,nodev,noexec","/tmp rw,nosuid,nodev"),125),
+                   (good.replace("/workspace "+workspace,"/workspace ro,nosuid,nodev,noexec"),125),
+                   (good.replace("/workspace "+workspace,"/workspace "+("rw,nosuid,nodev,noexec" if executable else "rw,nosuid,nodev")),125),
+                   (good.replace("nodev","dev"),125)]
+            for contents,expected in cases:
+                with self.subTest(executable=executable,contents=contents):
+                    mounts.write_text(contents)
+                    guard=local._mount_guard().replace("/proc/self/mountinfo",str(mounts))
+                    result=subprocess.run(["/bin/sh","-c",guard+"printf permitted"],capture_output=True)
+                    self.assertEqual(result.returncode,expected,result.stderr)
+                    self.assertEqual(result.stdout,b"permitted" if expected==0 else b"")
+
+    def test_command_preserves_noexec_tmp_and_scopes_execution_to_workspace(self):
+        local=self.docker_fixture()
+        for executable in (False,True):
+            local.plan={**self.plan,"workspace_exec":executable}
+            command=local.command("fixture",self.repo,self.plan["checks"][0])
+            mounts=[command[i+1] for i,value in enumerate(command[:-1]) if value=="--tmpfs"]
+            self.assertIn("/tmp:rw,nosuid,nodev,noexec,size=256m",mounts)
+            workspace=next(x for x in mounts if x.startswith("/workspace:"))
+            self.assertIn(",exec," if executable else ",noexec,",workspace)
+            self.assertIn("TMPDIR=/workspace/.kikiops-test-tmp" if executable else "TMPDIR=/tmp",command)
+            for flag in ("--read-only","--cap-drop=ALL","--security-opt=no-new-privileges","--network=none"):
+                self.assertIn(flag,command)
+
     def test_preview_disabled_never_executes_or_creates_state(self):
         report=self.run_plan(plan={**self.plan,"enabled":False},execute=False,targeted=True,
                              executor_factory=lambda *a:self.fail("unexpected executor"))

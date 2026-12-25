@@ -2,6 +2,7 @@
   "schema": 1,
   "enabled": false,
   "isolated_host_acknowledged": false,
+  "workspace_exec": false,
   "project": "example",
   "docker_socket": "/var/run/docker.sock",
   "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",

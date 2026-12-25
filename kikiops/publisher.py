@@ -64,7 +64,8 @@ def materialize_replacements(originals,patch):
             raise ValueError("Patch is not the canonical scoped replacement diff")
         return changes
 
-def prepare_bundle(queue,config,task_id,now=None):
+def prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False):
+    if type(no_hosted_ci) is not bool:raise ValueError("Explicit publication mode required")
     row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
     if not row or row["status"]!="waiting_owner" or row["role"]=="reviewer" or not row["result"]:
         raise ValueError("Author task has no waiting proposal")
@@ -99,6 +100,9 @@ def prepare_bundle(queue,config,task_id,now=None):
           "author_task":task_id,"review_task":reviewer["id"],"review_digest":digest(canonical(report)),
           "risk":"LOW","branch":f"kikiops/proposal-{task_id}-{manifest['digest'][:16]}",
           "files":changes,"expires_at":int(time.time() if now is None else now)+86400}
+    if no_hosted_ci:
+        from .integration import tree_entries, workflow_digest
+        plan.update(format=2, workflow_tree_digest=workflow_digest(tree_entries(project,manifest["head"])))
     return {"plan":plan,"plan_sha256":digest(canonical(plan))}
 
 def save_bundle(state,bundle):
@@ -128,8 +132,13 @@ def _verified_bundle_identity(bundle,approved):
         raise ValueError("Invalid draft bundle envelope")
     plan=bundle["plan"]
     fields={"format","repository","base_branch","base_sha","scope","proposal_digest","patch","author_task","review_task","review_digest","risk","branch","files","expires_at"}
-    if not isinstance(plan,dict) or set(plan)!=fields or plan["format"]!=1:
+    if not isinstance(plan,dict) or type(plan.get("format")) is not int or plan["format"] not in (1,2):
         raise ValueError("Invalid draft plan")
+    if plan["format"]==2:fields.add("workflow_tree_digest")
+    if set(plan)!=fields:
+        raise ValueError("Invalid draft plan")
+    if plan["format"]==2 and (not isinstance(plan["workflow_tree_digest"],str) or not HEX64.fullmatch(plan["workflow_tree_digest"])):
+        raise ValueError("Exact reviewed workflow tree required")
     if not isinstance(approved,str) or not HEX64.fullmatch(approved) or approved!=bundle["plan_sha256"] or approved!=digest(canonical(plan)):
         raise ValueError("Explicit exact plan digest approval required")
     if not isinstance(plan["repository"],str) or not REPO.fullmatch(plan["repository"]):
@@ -281,14 +290,19 @@ def _save_receipt(folder,approved,receipt):
         _save_journal(path,receipt)
 
 
-def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None):
+def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None,no_hosted_ci_digest=None):
     """Owner-approved draft; uncertain steps reconcile without repeating their POST."""
-    if not allow_ci or type(repo_id) is not int or repo_id<1:
-        raise ValueError("Explicit CI-cost acknowledgment and stable private repo ID required")
+    if type(allow_ci) is not bool or type(repo_id) is not int or repo_id<1:
+        raise ValueError("Explicit spending mode and stable private repo ID required")
     # Identity validation never extends send authorization. Existing claims may
     # reconcile already-attempted work with GETs after expiry; every new POST
     # independently requires a live approval immediately before transport.
     plan=_verified_bundle_identity(bundle,approved)
+    if plan["format"]==2:
+        if allow_ci or no_hosted_ci_digest!=plan["workflow_tree_digest"]:
+            raise ValueError("Exact operator-reviewed no-hosted-CI workflow policy required")
+    elif not allow_ci or no_hosted_ci_digest is not None:
+        raise ValueError("Legacy publication requires explicit CI-cost acknowledgment")
     folder=private_directory(state)
     lane=digest(canonical({"repository_id":repo_id,"repository":plan["repository"].lower(),"branch":plan["branch"]}))
     with _publication_lock(folder/(lane+".lock")):
@@ -320,7 +334,16 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
     repo=api("GET","")
     if repo.get("id")!=repo_id or repo.get("full_name")!=plan["repository"] or repo.get("private") is not True or repo.get("archived") is not False:
         raise ValueError("Target must be the exact allowlisted, non-archived private repository")
+    no_ci=plan["format"]==2
+    if no_ci and repo.get("default_branch")!=plan["base_branch"]:
+        raise ValueError("No-hosted-CI policy requires the reviewed default branch as target")
     def check_base():
+        if no_ci:
+            current_repo=api("GET","")
+            if (current_repo.get("id")!=repo_id or current_repo.get("full_name")!=plan["repository"]
+                    or current_repo.get("private") is not True or current_repo.get("archived") is not False
+                    or current_repo.get("default_branch")!=plan["base_branch"]):
+                raise ValueError("Repository or reviewed default branch changed before publication")
         ref=api("GET","/git/ref/heads/"+quote(plan["base_branch"],safe="/"))
         if ref.get("object",{}).get("sha")!=plan["base_sha"]:
             raise ValueError("Remote base changed; new owner review required")
@@ -330,6 +353,12 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
         raise ValueError("Remote base commit mismatch")
     tree_sha=base["tree"]["sha"]
     old=leaves(api("GET","/git/trees/"+tree_sha+"?recursive=1"))
+    if no_ci:
+        from .integration import workflow_digest
+        if workflow_digest(old)!=plan["workflow_tree_digest"]:
+            raise ValueError("Remote workflow tree differs from the operator-reviewed spending policy")
+        if any(path.startswith(".github/workflows/") for path in plan["scope"]):
+            raise ValueError("No-hosted-CI publication cannot change workflow configuration")
     import base64
     originals={}
     for path in plan["scope"]:
@@ -397,12 +426,15 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
     if new!=desired:raise ValueError("New tree contains unexpected differences")
     verified(tree_step,new_tree)
 
-    commit_step=send("commit","/git/commits",{"message":f"KikiOps scoped proposal #{plan['author_task']}","tree":new_tree,"parents":[plan["base_sha"]]})
+    message=f"KikiOps scoped proposal #{plan['author_task']}"+(" [skip ci]" if no_ci else "")
+    commit_step=send("commit","/git/commits",{"message":message,"tree":new_tree,"parents":[plan["base_sha"]]})
     head=commit_step["identity"]
     if head is None:raise ValueError("Unconfirmed commit identity; inspect without replay")
     commit=api("GET","/git/commits/"+head)
     if commit.get("sha")!=head or commit.get("tree",{}).get("sha")!=new_tree or [p.get("sha") for p in commit.get("parents",[])]!=[plan["base_sha"]]:
         raise ValueError("New commit verification failed")
+    if no_ci and commit.get("message")!=message:
+        raise ValueError("Skip instruction missing or changed in published commit")
     verified(commit_step,head)
 
     ref_step=send("ref","/git/refs",{"ref":"refs/heads/"+plan["branch"],"sha":head})
@@ -435,7 +467,7 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
     _save_receipt(folder,approved,receipt)
     return receipt
 
-def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=None):
+def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=None,*,no_hosted_ci=False):
     """Operator entry point, with opt-in and allowlist in a separate private config."""
     def read_private(path,limit):
         path=path.expanduser()
@@ -445,10 +477,19 @@ def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=N
     raw=read_private(config_path,32_000)
     if not isinstance(raw,dict) or raw.get("enabled") is not True:
         raise ValueError("Draft publishing is disabled in separate operator config")
-    if not allow_ci:
-        raise ValueError("Confirm applicable CI is covered by existing allowance and explicitly acknowledge trigger")
+    if type(no_hosted_ci) is not bool or type(allow_ci) is not bool or no_hosted_ci==allow_ci:
+        raise ValueError("Select exactly one reviewed publication spending mode")
     bundle=read_private(bundle_path,MAX_BUNDLE)
     plan=_verified_bundle_identity(bundle,approved)
+    workflow_digest=None
+    if no_hosted_ci:
+        policies=raw.get("no_hosted_ci_workflows",{})
+        policy=policies.get(plan["repository"]) if isinstance(policies,dict) else None
+        if (not isinstance(policy,dict) or set(policy)!={"workflow_tree_digest","publication_events"}
+                or policy["publication_events"]!="push_pull_request_only"
+                or plan["format"]!=2 or policy["workflow_tree_digest"]!=plan["workflow_tree_digest"]):
+            raise ValueError("Operator must review exact workflows and all publication-triggered events")
+        workflow_digest=policy["workflow_tree_digest"]
     allowed=raw.get("allowed_repositories",{})
     if not isinstance(allowed,dict) or type(allowed.get(plan["repository"])) is not int:
         raise ValueError("Draft repo and stable ID are not allowlisted")
@@ -457,4 +498,4 @@ def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=N
     if state==source or source in state.parents or state==bundle_path.expanduser().resolve().parent:
         raise ValueError("Publisher state must be outside public source and draft input directory")
     return publish(bundle,approved,repo_id=allowed[plan["repository"]],state=state,
-                   transport=transport or GhTransport(),allow_ci=allow_ci)
+                   transport=transport or GhTransport(),allow_ci=allow_ci,no_hosted_ci_digest=workflow_digest)

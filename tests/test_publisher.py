@@ -435,3 +435,125 @@ class PublicationRecoveryTests(PublisherFixture):
 
 
 if __name__=="__main__":unittest.main()
+
+
+class NoHostedCIFake(RecoverableFake):
+    workflow_oid = "6"*40
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.commit_message = None
+        self.bad_message = False
+        self.default_branch = "main"
+
+    def request(self, method, path, data=None):
+        if method == "POST" and path.endswith("/git/commits"):
+            self.commit_message = data["message"]
+        result = super().request(method, path, data)
+        if method == "GET" and path == "repos/"+REPO:
+            result["default_branch"] = self.default_branch
+        if method == "GET" and "/git/trees/" in path:
+            result["tree"].append({"path":".github/workflows/check.yml", "mode":"100644",
+                                   "type":"blob", "sha":self.workflow_oid})
+        if method == "GET" and path.endswith("/git/commits/"+HEAD):
+            result["message"] = "changed message" if self.bad_message else self.commit_message
+        return result
+
+
+class NoHostedCIPublicationTests(PublisherFixture):
+    def setUp(self):
+        super().setUp()
+        from kikiops.integration import workflow_digest
+        self.workflow_digest = workflow_digest({".github/workflows/check.yml":["100644","blob","6"*40]})
+        self.b["plan"].update(format=2, workflow_tree_digest=self.workflow_digest)
+        self.b["plan_sha256"] = digest(canonical(self.b["plan"]))
+
+    def go(self, api, **kwargs):
+        return publish(self.b, self.b["plan_sha256"], repo_id=42, state=self.state,
+                       transport=api, allow_ci=kwargs.get("allow_ci",False), now=1000,
+                       no_hosted_ci_digest=kwargs.get("no_hosted_ci_digest",self.workflow_digest))
+
+    def test_reviewed_exact_workflows_publish_skip_commit_and_durable_receipt(self):
+        api=NoHostedCIFake()
+        result=self.go(api)
+        self.assertEqual(result["state"],"draft_created")
+        self.assertEqual(api.commit_message,"KikiOps scoped proposal #1 [skip ci]")
+        before=list(api.calls)
+        self.assertEqual(self.go(api),result)
+        self.assertEqual(api.calls,before)
+        self.assertFalse(any("actions" in path or method in ("PUT","PATCH","DELETE") for method,path,_ in api.calls))
+
+    def test_policy_missing_changed_or_ci_acknowledgment_blocks_without_network(self):
+        for options in ({"no_hosted_ci_digest":None},{"no_hosted_ci_digest":"7"*64},{"allow_ci":True}):
+            with self.subTest(options=options):
+                api=NoHostedCIFake()
+                with self.assertRaises(ValueError):self.go(api,**options)
+                self.assertFalse(api.calls)
+
+    def test_changed_workflow_or_different_default_branch_blocks_before_writes(self):
+        for field,value in (("workflow_oid","8"*40),("default_branch","other")):
+            with self.subTest(field=field):
+                api=NoHostedCIFake();setattr(api,field,value)
+                with self.assertRaises(ValueError):self.go(api)
+                self.assertFalse(any(m=="POST" for m,_,_ in api.calls))
+
+    def test_commit_message_is_verified_before_creating_branch(self):
+        api=NoHostedCIFake();api.bad_message=True
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertEqual([p.rsplit("/",1)[-1] for m,p,_ in api.calls if m=="POST"],["trees","commits"])
+
+    def test_lost_pr_response_reconciles_without_republishing(self):
+        api=NoHostedCIFake(lose="pr")
+        with self.assertRaises(RuntimeError):self.go(api)
+        before=[p for m,p,_ in api.calls if m=="POST"]
+        self.assertEqual(self.go(api)["number"],12)
+        self.assertEqual([p for m,p,_ in api.calls if m=="POST"],before)
+
+    def test_recovery_cannot_change_workflow_policy(self):
+        api=NoHostedCIFake(lose="ref")
+        with self.assertRaises(RuntimeError):self.go(api)
+        before=[p for m,p,_ in api.calls if m=="POST"]
+        api.workflow_oid="8"*40
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertEqual([p for m,p,_ in api.calls if m=="POST"],before)
+
+    def test_default_branch_change_between_writes_stops_publication(self):
+        api=NoHostedCIFake()
+        def change(step):
+            if step=="tree":api.default_branch="other"
+        api.before_post=change
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertEqual([p.rsplit("/",1)[-1] for m,p,_ in api.calls if m=="POST"],["trees"])
+
+    def test_private_config_requires_matching_event_policy_and_explicit_mode(self):
+        config=Path(self.tmp.name)/"publisher.json";source=Path(self.tmp.name)/"bundle.json"
+        source.write_bytes(canonical(self.b));source.chmod(0o600)
+        raw={"enabled":True,"state":str(self.state),"allowed_repositories":{REPO:42},
+             "no_hosted_ci_workflows":{REPO:{"workflow_tree_digest":self.workflow_digest,
+                                            "publication_events":"push_pull_request_only"}}}
+        def write():
+            config.write_text(json.dumps(raw));config.chmod(0o600)
+        write()
+        for options in ({"allow_ci":False},{"allow_ci":True,"no_hosted_ci":True}):
+            api=NoHostedCIFake()
+            with self.assertRaises(ValueError):
+                publish_from_files(config,source,self.b["plan_sha256"],transport=api,**options)
+            self.assertFalse(api.calls)
+        for policy in ({},{"workflow_tree_digest":self.workflow_digest,"publication_events":"pull_request_target"},
+                       {"workflow_tree_digest":"8"*64,"publication_events":"push_pull_request_only"}):
+            raw["no_hosted_ci_workflows"][REPO]=policy;write();api=NoHostedCIFake()
+            with self.assertRaises(ValueError):
+                publish_from_files(config,source,self.b["plan_sha256"],False,api,no_hosted_ci=True)
+            self.assertFalse(api.calls)
+        raw["no_hosted_ci_workflows"][REPO]={"workflow_tree_digest":self.workflow_digest,
+                                           "publication_events":"push_pull_request_only"};write()
+        api=NoHostedCIFake()
+        with patch("kikiops.publisher.time.time",return_value=1000):
+            result=publish_from_files(config,source,self.b["plan_sha256"],False,api,no_hosted_ci=True)
+        self.assertEqual(result["state"],"draft_created")
+        self.assertIn("[skip ci]",api.commit_message)
+
+    def test_legacy_bundle_cannot_use_no_ci_authority(self):
+        self.b=bundle();api=NoHostedCIFake()
+        with self.assertRaises(ValueError):self.go(api)
+        self.assertFalse(api.calls)

@@ -488,6 +488,30 @@ python3 -m kikiops publish-draft /private/path/bundle.json \
   --approve-digest EXACT_PLAN_SHA256 --acknowledge-ci-cost
 ```
 
+For a repository where hosted CI is prohibited, prepare the alternative plan with
+`draft-plan 1 --no-hosted-ci`. It binds the exact workflow tree into the approved
+bundle. In the separate private publisher config, add a `no_hosted_ci_workflows`
+entry for the same repository with `workflow_tree_digest` from that plan and
+`publication_events: "push_pull_request_only"`. This is an operator attestation:
+review the actual workflows and integrations first; a digest alone does not
+establish their behavior. Only enroll when every workflow that branch or PR
+creation can trigger is covered by GitHub's supported skip instructions.
+Manual-only and reusable workflows do not create publication triggers by
+themselves. Unknown or unsupported triggers, such as `pull_request_target` or
+`create`, must remain unenrolled.
+
+Then use `publish-draft ... --approve-digest EXACT_PLAN_SHA256 --no-hosted-ci`
+instead of acknowledging CI cost. The publisher requires matching policy and
+bundle digests, the reviewed default branch as target, and an unchanged remote
+workflow tree. It verifies the commit's `[skip ci]` message before creating a
+branch. Base/default-branch changes stop subsequent writes. The spending mode
+cannot change during recovery. This does not disable workflows, dispatch jobs,
+alter rules, fabricate checks or permit merging past required checks. Skipped
+required checks can remain pending and block integration. See GitHub's
+[skip-instruction limits](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs).
+The mode remains an owner-gated draft operation; defect publication and the
+full autonomous correction loop are still outside this adapter.
+
 Publication records a durable branch claim and each send intent before a GitHub write. Repeating the same approved operation first reconciles attempted steps with exact read requests; it never repeats an uncertain POST. A known tree or commit must verify, and an uncertain branch or PR must resolve to one exact identity. Missing tree/commit identities, foreign branches, ambiguous results and old journal formats remain blocked for private inspection. A refreshed approval cannot take over an unresolved branch claim.
 
 The original completed receipt survives restart. An expired approval permits only read-only reconciliation of an existing exact claim and replay of its local receipt; starting an operation or sending any new write still requires an unexpired approval. Keep the original bundle and private publisher state for recovery. Do not delete a journal to force a retry.

@@ -94,6 +94,41 @@ class ProposalTest(unittest.TestCase):
         path=save_bundle(self.q.state,b)
         self.assertTrue(path.is_file());self.assertEqual(path.stat().st_mode&0o077,0)
         self.assertEqual(git(self.repo,"status","--porcelain"),b"")
+    def test_no_hosted_ci_plan_binds_exact_committed_workflows(self):
+        from dataclasses import replace
+        from kikiops.publisher import prepare_bundle,verify_bundle
+        from kikiops.integration import tree_entries,workflow_digest
+        folder=self.repo/".github/workflows";folder.mkdir(parents=True)
+        workflow=folder/"check.yml";workflow.write_text("name: Fixture\non: pull_request\n")
+        git(self.repo,"add",".")
+        git(self.repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","workflow")
+        self.head=git(self.repo,"rev-parse","HEAD").decode().strip()
+        project=replace(self.project,repository="example/private-fixture")
+        cfg=replace(self.cfg,projects={"fixture":project})
+        task_id=self.queue_proposal("alpha.py","Improve alpha")
+        outcome=run_analysis(self.q.claim(),cfg)
+        self.q.finish_proposal(task_id,outcome.report,outcome.manifest)
+        reviewer=self.q.claim()
+        self.q.finish(reviewer["id"],"complete",{"summary":"Synthetic fixture review","risk":"LOW","status":"complete",
+                                              "findings":[],"evidence":[],"next_step":"Owner decision"})
+        expected=workflow_digest(tree_entries(project,self.head))
+        workflow.write_text("name: Uncommitted and not approved\non: create\n")
+        bundle=prepare_bundle(self.q,cfg,task_id,now=1000,no_hosted_ci=True)
+        plan=verify_bundle(bundle,bundle["plan_sha256"],now=1000)
+        self.assertEqual(plan["format"],2)
+        self.assertEqual(plan["workflow_tree_digest"],expected)
+        self.assertEqual(plan["base_sha"],self.head)
+        self.assertEqual(plan["review_task"],reviewer["id"])
+        self.assertEqual(workflow.read_text(),"name: Uncommitted and not approved\non: create\n")
+        legacy=prepare_bundle(self.q,cfg,task_id,now=1000)
+        self.assertEqual(legacy["plan"]["format"],1)
+        self.assertNotIn("workflow_tree_digest",legacy["plan"])
+        self.assertNotEqual(legacy["plan_sha256"],bundle["plan_sha256"])
+        git(self.repo,"add",".")
+        git(self.repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","changed workflow")
+        with self.assertRaisesRegex(ValueError,"Local base changed"):
+            prepare_bundle(self.q,cfg,task_id,now=1000,no_hosted_ci=True)
+
     def test_protected_outside_and_digest_paths(self):
         old={"alpha.py":"x\n"}
         def response(path,digest):

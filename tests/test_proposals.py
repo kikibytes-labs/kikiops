@@ -124,10 +124,10 @@ class ProposalTest(unittest.TestCase):
         cfg=replace(self.cfg,daily_max_jobs=1)
         for n in (1,2):
             self.q.enqueue("fixture","reviewer",str(n),"P2",f"Analysis {n}",{"kind":"manual","head":self.head})
-        self.assertEqual(drain(self.q,cfg,lambda t:run_analysis(t,cfg),live=True),(1,"paused"))
+        self.assertEqual(drain(self.q,cfg,lambda t:run_analysis(t,cfg),live=True),(1,"model allowance exhausted"))
+        self.assertFalse(self.q.snapshot()["paused"])
         self.q.close();self.q=Queue(cfg.state)
-        self.q.control("paused","0")
-        self.assertEqual(drain(self.q,cfg,lambda t:run_analysis(t,cfg),live=True),(0,"paused"))
+        self.assertEqual(drain(self.q,cfg,lambda t:run_analysis(t,cfg),live=True),(0,"model allowance exhausted"))
         self.assertEqual(self.q.snapshot()["dispatches_last_24h"],1)
     def test_no_optin_never_invokes(self):
         from dataclasses import replace

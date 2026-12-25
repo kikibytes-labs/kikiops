@@ -143,6 +143,128 @@ class ValidationQueueTest(unittest.TestCase):
         self.q.close();self.q=Queue(self.state)
         self.assertEqual(drain(self.q,cfg,self.model,live=True,local_runner=self.execute)[0],0)
 
+    def test_model_cap_keeps_local_work_eligible_across_restart(self):
+        prior=self.pr()
+        pending,_=self.q.enqueue("sample","correctness","pending-model","P0","Pending",{"kind":"demo"})
+        val,_=self.enqueue()
+        cfg=replace(self.cfg,daily_max_jobs=1)
+        self.q.close();self.q=Queue(self.state)
+        self.assertEqual(drain(self.q,cfg,self.model,live=True,local_runner=self.execute),
+                         (1,"model allowance exhausted"))
+        self.assertEqual(self.row(val)["status"],"complete")
+        self.assertEqual(self.row(pending)["status"],"ready")
+        self.assertEqual(self.models,[])
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(self.q.local_usage_count(),1)
+        self.assertFalse(self.q.snapshot()["paused"])
+        self.q.close();self.q=Queue(self.state)
+        self.assertEqual(drain(self.q,cfg,self.model,live=True,local_runner=self.execute),
+                         (0,"model allowance exhausted"))
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM usage").fetchone()[0],1)
+
+    def test_background_budget_wait_accepts_later_local_work(self):
+        self.pr()
+        pending,_=self.q.enqueue("sample","correctness","pending-model","P0","Pending",{"kind":"demo"})
+        cfg=replace(self.cfg,daily_max_jobs=1,background_enabled=True)
+        sleeps=[];local=[]
+        def arrive(seconds):
+            sleeps.append(seconds)
+            self.assertEqual(self.q.snapshot()["controller_state"],"budget_wait")
+            if len(sleeps)==1:local.append(self.enqueue()[0])
+            else:self.q.pause("Operator stopped acceptance")
+        self.assertEqual(drain(self.q,cfg,self.model,live=True,watch=True,background=True,
+                               local_runner=self.execute,sleep=arrive),(1,"paused"))
+        self.assertEqual(sleeps,[5,5])
+        self.assertEqual(self.row(local[0])["status"],"complete")
+        self.assertEqual(self.row(pending)["status"],"ready")
+        self.assertEqual(self.models,[])
+        self.assertEqual(self.q.usage_count(),1)
+
+    def test_budget_expiry_uses_original_reservations_without_refund(self):
+        with patch("kikiops.store.time.time",return_value=1_000_000):self.pr()
+        self.q.enqueue("sample","correctness","pending-model","P0","Pending",{"kind":"demo"})
+        cfg=replace(self.cfg,daily_max_jobs=1)
+        with patch("kikiops.store.time.time",return_value=1_086_399):
+            self.assertEqual(drain(self.q,cfg,self.model,live=True),(0,"model allowance exhausted"))
+        with patch("kikiops.store.time.time",return_value=1_086_401):
+            self.assertEqual(drain(self.q,cfg,self.model,live=True),(1,"model allowance exhausted"))
+            self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(len(self.models),1)
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM usage").fetchone()[0],2)
+
+    def test_explicit_and_recovery_pauses_still_block_both_lanes(self):
+        self.pr();val,_=self.enqueue()
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery):
+                self.q.pause("Operator pause",recovery=recovery)
+                self.assertEqual(drain(self.q,replace(self.cfg,daily_max_jobs=1),self.model,
+                                       live=True,local_runner=self.execute),(0,"paused"))
+                self.assertEqual(self.row(val)["status"],"ready")
+                self.assertEqual(self.executions,[])
+                self.assertEqual(self.q.local_usage_count(),0)
+
+    def test_legacy_budget_pause_is_never_automatically_cleared(self):
+        with patch("kikiops.store.time.time",return_value=1_000_000):self.pr()
+        val,_=self.enqueue()
+        self.q.pause("Rolling 24-hour dispatch cap reached")
+        self.q.close();self.q=Queue(self.state)
+        with patch("kikiops.store.time.time",return_value=1_086_401):
+            self.assertEqual(drain(self.q,self.cfg,None,local_runner=self.execute,local_only=True),(0,"paused"))
+            self.assertEqual(self.row(val)["status"],"ready")
+            self.assertEqual(self.q.usage_count(),0)
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM usage").fetchone()[0],1)
+        self.q.resume()
+        self.assertFalse(self.q.snapshot()["paused"])
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM usage").fetchone()[0],1)
+
+    def test_running_watcher_dispatches_only_newly_available_model_capacity(self):
+        clock=[1_000_000]
+        cfg=replace(self.cfg,daily_max_jobs=1,background_enabled=True)
+        with patch("kikiops.store.time.time",side_effect=lambda:clock[0]):
+            self.pr()
+            for i in range(2):self.q.enqueue("sample","correctness",str(i),"P0","Pending",{"kind":"demo"})
+            sleeps=[]
+            def advance(seconds):
+                sleeps.append(seconds)
+                self.assertEqual(self.q.snapshot()["controller_state"],"budget_wait")
+                if len(sleeps)==1:clock[0]+=86401
+                else:self.q.pause("Operator stopped acceptance")
+            self.assertEqual(drain(self.q,cfg,self.model,live=True,watch=True,background=True,sleep=advance),(1,"paused"))
+            self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(sleeps,[5,5])
+        self.assertEqual(len(self.models),1)
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM usage").fetchone()[0],2)
+
+    def test_provider_quota_failure_still_holds_pending_local_work(self):
+        from kikiops.runner import Pause
+        self.q.enqueue("sample","correctness","provider-quota","P0","Quota",{"kind":"demo"})
+        val,_=self.enqueue()
+        def quota(task):raise Pause("Provider quota reached")
+        self.assertEqual(drain(self.q,self.cfg,quota,live=True,local_runner=self.execute),(1,"paused"))
+        self.assertEqual(self.row(val)["status"],"ready")
+        self.assertEqual(self.executions,[])
+        self.assertEqual(self.q.local_usage_count(),0)
+        self.assertEqual(self.q.usage_count(),1)
+
+    def test_both_allowances_exhausted_wait_without_dispatch_or_spin(self):
+        self.pr();self.enqueue()
+        cfg=replace(self.cfg,daily_max_jobs=1,daily_max_local_jobs=1,background_enabled=True)
+        self.assertEqual(drain(self.q,cfg,None,local_runner=self.execute,local_only=True),(1,"local queue exhausted"))
+        second,_=self.enqueue(targeted=True)
+        self.q.enqueue("sample","correctness","pending","P0","Pending",{"kind":"demo"})
+        sleeps=[]
+        def stop(seconds):
+            sleeps.append(seconds)
+            self.assertEqual(self.q.snapshot()["controller_state"],"budget_wait")
+            self.q.pause("Operator stopped acceptance")
+        self.assertEqual(drain(self.q,cfg,self.model,live=True,watch=True,background=True,
+                               local_runner=self.execute,sleep=stop),(0,"paused"))
+        self.assertEqual(sleeps,[5])
+        self.assertEqual(self.row(second)["status"],"ready")
+        self.assertEqual(self.models,[])
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(self.q.local_usage_count(),1)
+
     def test_local_only_has_no_model_or_remote_intake(self):
         val,_=self.enqueue()
         pr=self.pr(waiting=False)

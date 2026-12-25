@@ -10,8 +10,10 @@ from .github import SHA
 from .revisions import local_git_env, local_objects
 from .config import MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_MB, integer
 from .host_security import storage_preflight
+from .privacy import require_clear
 
 MAX_FILES=MAX_SNAPSHOT_FILES
+MAX_COMMIT_BYTES=65536
 
 
 def git_read(project, args, *, data=None, stdout=subprocess.PIPE, timeout=60):
@@ -132,11 +134,31 @@ def tree_entries(project, candidate, *, max_files=MAX_FILES):
     return entries,prefixes
 
 
-def index_evidence(project, candidate):
+def validate_commit_evidence(raw, candidate, tree):
+    """Bound and screen an exact commit object before crossing the sandbox boundary."""
+    if (not isinstance(raw,bytes) or not 1<=len(raw)<=MAX_COMMIT_BYTES
+            or not raw.startswith(b"tree "+tree.encode("ascii")+b"\n")
+            or hashlib.sha1(b"commit "+str(len(raw)).encode("ascii")+b"\0"+raw,
+                            usedforsecurity=False).hexdigest()!=candidate):
+        raise ValueError("Exact bounded commit evidence required")
+    require_clear(raw)
+    return raw
+
+
+def index_evidence(project, candidate, *, include_commit=False):
     """Controller-created index input; never copy a checkout's Git metadata."""
+    if type(include_commit) is not bool:raise ValueError("Explicit commit evidence policy required")
     if not SHA.fullmatch(candidate) or not local_objects(project,[candidate]):
         raise ValueError("Exact local index candidate required")
     entries,_=tree_entries(project,candidate)
     tree=git_read(project,["rev-parse","--verify",candidate+"^{tree}"]).decode("ascii").strip()
     if not SHA.fullmatch(tree):raise ValueError("Exact candidate tree required")
-    return {"candidate":candidate,"tree":tree,"entries":[[str(path),mode,oid] for path,mode,oid in entries]}
+    evidence={"candidate":candidate,"tree":tree,"entries":[[str(path),mode,oid] for path,mode,oid in entries]}
+    if include_commit:
+        size=git_read(project,["cat-file","-s",candidate]).strip()
+        if not size.isdigit() or not 1<=int(size)<=MAX_COMMIT_BYTES:
+            raise ValueError("Commit evidence exceeds bounded size")
+        raw=git_read(project,["cat-file","commit",candidate])
+        if len(raw)!=int(size):raise ValueError("Commit evidence size changed")
+        evidence["commit"]=validate_commit_evidence(raw,candidate,tree)
+    return evidence

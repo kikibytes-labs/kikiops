@@ -9,8 +9,15 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
+import tarfile
+import tempfile
 import subprocess
 import threading
+
+from .config import MAX_SNAPSHOT_FILES
+from .host_security import private_metadata, storage_preflight
+from .validation_snapshot import safe_path
 
 TAIL_BYTES=32*1024
 
@@ -39,36 +46,86 @@ class LocalDocker:
         return p.stdout.decode("utf-8").strip()
 
     def fingerprint(self):
-        raw=self.read(["image","inspect","--format","{{.Id}}|{{.Os}}|{{.Architecture}}|{{json .Config.Volumes}}",self.plan["image_id"]])
+        raw=self.read(["image","inspect","--format",'{{.Id}}|{{.Os}}|{{.Architecture}}|{{json (index .Config "Volumes")}}',self.plan["image_id"]])
         fields=raw.split("|",3)
         if len(fields)!=4 or fields[0]!=self.plan["image_id"] or fields[1]!="linux":
             raise ValueError("Exact local Linux image ID required")
         # Only request needed metadata, not image environment/config or credentials.
         if json.loads(fields[3]):
             raise ValueError("Use an approved validation image without declared volumes")
-        identity=self.read(["info","--format","{{.ID}}|{{.ServerVersion}}|{{.OSType}}|{{.Architecture}}|{{.KernelVersion}}"])
-        if len(identity.split("|"))!=5 or not identity.split("|")[0]:
-            raise ValueError("Local engine identity unavailable")
-        return {"engine":identity,"image":fields[0],"architecture":fields[2],
+        keys=("ID","ServerVersion","OSType","Architecture","KernelVersion","CgroupDriver","CgroupVersion",
+              "SecurityOptions","MemoryLimit","SwapLimit","PidsLimit","CPUCfsQuota","CPUCfsPeriod")
+        template="{"+",".join('"'+k+'":{{json .'+k+'}}' for k in keys)+"}"
+        identity=json.loads(self.read(["info","--format",template]))
+        if (not isinstance(identity,dict) or set(identity)!=set(keys)
+                or any(not isinstance(identity[k],str) or not identity[k] for k in keys[:7])
+                or identity["OSType"]!="linux" or identity["CgroupDriver"]!="systemd" or identity["CgroupVersion"]!="2"
+                or any(identity[k] is not True for k in keys[8:])
+                or not isinstance(identity["SecurityOptions"],list)
+                or any(not isinstance(x,str) for x in identity["SecurityOptions"])
+                or not {"name=rootless","name=seccomp,profile=builtin","name=cgroupns"}.issubset(identity["SecurityOptions"])):
+            raise ValueError("Rootless engine with seccomp and delegated cgroup v2 resource controls required")
+        return {"engine":identity,"image":fields[0],"architecture":fields[2],"transfer":"private-tar-v1",
                 "uid":os.getuid(),"gid":os.getgid()}
 
+    def _archive(self, source, stream):
+        # Source is already an exact materialized Git tree. Recheck the transport
+        # boundary without following links or exporting host ownership/metadata.
+        if private_metadata(source,"directory")!="private":
+            raise ValueError("Private snapshot required")
+        def identity(info):
+            return tuple(getattr(info,k) for k in ("st_dev","st_ino","st_mode","st_uid","st_gid","st_nlink","st_size","st_mtime_ns","st_ctime_ns"))
+        entries=[];total=0;archive_bytes=2*tarfile.BLOCKSIZE
+        for path in source.rglob("*"):
+            info=path.lstat();relative=safe_path(path.relative_to(source).as_posix().encode()).as_posix()
+            directory=stat.S_ISDIR(info.st_mode)
+            if (info.st_uid!=os.getuid() or info.st_mode&0o077
+                    or not (directory or stat.S_ISREG(info.st_mode))
+                    or (not directory and info.st_nlink!=1)):
+                raise ValueError("Unsafe snapshot transport entry")
+            member=tarfile.TarInfo(relative)
+            member.type=tarfile.DIRTYPE if directory else tarfile.REGTYPE
+            member.mode=0o700 if directory or info.st_mode&0o100 else 0o600
+            member.size=0 if directory else info.st_size
+            total+=member.size
+            entries.append((path,info,member))
+            if len(entries)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
+                raise ValueError("Snapshot transport exceeds bounded size/count")
+            archive_bytes+=len(member.tobuf(format=tarfile.PAX_FORMAT))+(member.size+511)//512*512
+        if not entries:raise ValueError("Empty snapshot transport")
+        archive_bytes=((archive_bytes+tarfile.RECORDSIZE-1)//tarfile.RECORDSIZE)*tarfile.RECORDSIZE
+        storage_preflight(self.root,required_bytes=archive_bytes,allocation_units=1)
+        with tarfile.open(fileobj=stream,mode="w",format=tarfile.PAX_FORMAT) as archive:
+            for path,info,member in entries:
+                if member.isdir():archive.addfile(member);continue
+                with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),"rb") as source_file:
+                    if identity(os.fstat(source_file.fileno()))!=identity(info):
+                        raise ValueError("Snapshot changed before transfer")
+                    archive.addfile(member,source_file)
+                    if identity(os.fstat(source_file.fileno()))!=identity(info):
+                        raise ValueError("Snapshot changed during transfer")
+        if stream.tell()>archive_bytes:raise ValueError("Snapshot archive exceeded capacity budget")
+        stream.seek(0)
+
     def command(self, name, source, check):
-        source=str(source.resolve())
-        if "," in source or "\n" in source:
-            raise ValueError("Unsupported temporary bind path")
         limits=self.plan["resources"]
-        return [*self.prefix,"run","--name",name,"--rm","--pull=never","--network=none",
+        # Check actual container limits before extracting or executing source.
+        # An engine claiming support while ignoring flags must also fail closed.
+        expected={"memory.max":str(limits["memory_mb"]*1024*1024),"memory.swap.max":"0",
+                  "pids.max":str(limits["pids"]),"cpu.max":str(limits["cpus"]*100000)+" 100000"}
+        guard="".join('IFS= read -r value < /sys/fs/cgroup/'+key+' && [ "$value" = "'+value+'" ] || exit 125; '
+                      for key,value in expected.items())
+        return [*self.prefix,"run","--interactive","--name",name,"--rm","--pull=never","--network=none",
                 "--read-only","--cap-drop=ALL","--security-opt=no-new-privileges",
                 "--no-healthcheck","--init","--log-driver=none","--ipc=private",
-                "--pids-limit",str(limits["pids"]),"--cpus",str(limits["cpus"]),
+                "--pids-limit",str(limits["pids"]),"--cpu-quota",str(limits["cpus"]*100000),"--cpu-period","100000",
                 "--memory",str(limits["memory_mb"])+"m","--memory-swap",str(limits["memory_mb"])+"m",
                 "--user",f"{os.getuid()}:{os.getgid()}",
                 "--tmpfs","/tmp:rw,nosuid,nodev,size=256m","--env","HOME=/tmp",
-                "--env","TMPDIR=/tmp","--env","CI=true",
-                "--mount",f"type=bind,source={source},target=/input,readonly",
+                "--env","TMPDIR=/tmp","--env","CI=true","--env","TAR_OPTIONS=",
                 "--tmpfs",f"/workspace:rw,nosuid,nodev,size={limits['workspace_mb']}m,uid={os.getuid()},gid={os.getgid()},mode=0700",
                 "--workdir","/workspace","--entrypoint","/bin/sh",
-                self.plan["image_id"],"-c",'/bin/cp -R -p /input/. /workspace/ && exec "$@"',
+                self.plan["image_id"],"-c",guard+'umask 077; /bin/tar --extract --file=- --no-same-owner --no-same-permissions && exec "$@" < /dev/null',
                 "kikiops-check",*check["argv"]]
 
     def cleanup(self,name):
@@ -79,13 +136,32 @@ class LocalDocker:
         except (OSError,subprocess.TimeoutExpired):
             return False
 
-    def run(self, source, check, *, name):
-        tail=bytearray()
+    def _stop(self, process, name):
+        stopped=False
         try:
-            p=subprocess.Popen(self.command(name,source,check),env=self.env,stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
-        except OSError:
-            return {"status":"blocked","exit_code":None,"output_tail":"","detail":"Local executor could not start","cleanup_confirmed":True}
+            try:os.killpg(process.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            process.wait(timeout=3)
+            stopped=True
+        except (OSError,subprocess.TimeoutExpired):pass
+        removed=self.cleanup(name)
+        return stopped and removed
+
+    def run(self, source, check, *, name):
+        tail=bytearray();p=None
+        try:
+            # A private regular file avoids blocking controller writes to a pipe
+            # before the process timeout begins. Docker owns the inherited fd.
+            with tempfile.TemporaryFile(dir=self.root) as archive:
+                self._archive(source,archive)
+                p=subprocess.Popen(self.command(name,source,check),env=self.env,stdin=archive,
+                                   stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+        except (OSError,ValueError,tarfile.TarError):
+            # Even closing the archive can fail after a successful spawn.
+            # Never report cleanup merely because startup did not complete.
+            cleaned=True if p is None else self._stop(p,name)
+            if p is not None and p.stdout is not None:p.stdout.close()
+            return {"status":"blocked","exit_code":None,"output_tail":"","detail":"Private snapshot transfer or local executor unavailable","cleanup_confirmed":cleaned}
         def drain():
             with p.stdout:
                 while True:
@@ -97,10 +173,7 @@ class LocalDocker:
         try:
             code=p.wait(timeout=check["timeout_seconds"])
         except BaseException as exc:
-            try:os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError:pass
-            p.wait()
-            cleaned=self.cleanup(name)
+            cleaned=self._stop(p,name)
             thread.join(timeout=2)
             if isinstance(exc,subprocess.TimeoutExpired):
                 return {"status":"timeout" if cleaned else "blocked","exit_code":None,

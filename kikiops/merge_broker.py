@@ -151,9 +151,11 @@ class Broker:
             # Also resolves lost response UUIDs. An open PR is not proof of failure.
             if self.row(op)['status']=='sent':
                 outcome=self.merged(envelope)
+                pr=None if outcome else self.api(envelope,f"/pulls/{envelope['evidence']['pr']}")
                 # A person closing the PR is definitive: GitHub cannot merge a closed one.
-                if not outcome and self.api(envelope,f"/pulls/{envelope['evidence']['pr']}").get('state')=='closed':
-                    outcome=self.merged(envelope) or {'status':'refused','reason':'closed_unmerged'}
+                if pr and pr.get('state')=='closed':outcome=self.merged(envelope) or {'status':'refused','reason':'closed_unmerged'}
+                # Nor can it merge the requested head once someone has pushed another one.
+                elif pr and not self.unchanged(pr,envelope):outcome=self.merged(envelope) or {'status':'refused','reason':'taken_over'}
                 if outcome:self.terminal(op,outcome)
             row=self.row(op)
         if row['status']=='terminal':
@@ -324,10 +326,12 @@ class Broker:
             raise ValueError('Target advanced; rebuild and revalidate the candidate')
         if self.api(envelope,f'/pulls/{number}')!=pr:raise ValueError('PR changed during final validation')
 
-    def pr_identity(self,pr,envelope):
+    def unchanged(self,pr,envelope):
+        return pr.get('head',{}).get('sha')==envelope['evidence']['head'] and pr.get('base',{}).get('ref')==envelope['target']
+
+    def pr_identity(self,pr,envelope,*,exact=True):
         e=envelope['evidence'];p=self.enrollment['policy']
-        if (pr.get('number')!=e['pr'] or pr.get('head',{}).get('sha')!=e['head']
-                or pr.get('base',{}).get('ref')!=envelope['target']
+        if (pr.get('number')!=e['pr'] or (exact and not self.unchanged(pr,envelope))
                 or pr.get('head',{}).get('repo',{}).get('id')!=p['repository_id']
                 or pr.get('base',{}).get('repo',{}).get('id')!=p['repository_id']
                 or pr.get('user',{}).get('id')!=p['account_id']):
@@ -358,8 +362,9 @@ class Broker:
 
     def merged(self,envelope):
         e=envelope['evidence'];pr=self.api(envelope,f"/pulls/{e['pr']}")
-        self.pr_identity(pr,envelope)
+        self.pr_identity(pr,envelope,exact=False)
         if pr.get('merged') is not True:return None
+        if not self.unchanged(pr,envelope):return {'status':'refused','reason':'merged_differently'}
         sha=pr.get('merge_commit_sha')
         if not isinstance(sha,str) or not SHA.fullmatch(sha):raise ValueError('Merged commit unavailable')
         commit=self.api(envelope,'/git/commits/'+sha)
@@ -509,6 +514,10 @@ def bridge_request(queue,config,project,request):
     if action=='publication_unsent' and set(request)=={'action','author_task','approval_digest'}:
         from .correction import block_unsent
         block_unsent(queue,project,integer(request['author_task'],1,2**63-1,'author_task'),request['approval_digest'])
+        return {'author_task':request['author_task'],'status':'blocked'}
+    if action=='publication_taken' and set(request)=={'action','author_task','approval_digest','pr'}:
+        from .correction import block_taken
+        block_taken(queue,project,integer(request['author_task'],1,2**63-1,'author_task'),request['approval_digest'],request['pr'])
         return {'author_task':request['author_task'],'status':'blocked'}
     if action=='editing' and set(request)=={'action','paths'}:
         from .autonomy import set_editing

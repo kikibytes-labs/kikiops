@@ -344,7 +344,7 @@ def ack_operation(queue,project,operation_id,claim_id,outcome):
     if outcome['status']=='merged':
         if set(outcome)!={'status','commit','tree'} or any(not isinstance(outcome[k],str) or not SHA.fullmatch(outcome[k]) for k in ('commit','tree')):
             raise ValueError('Verified merge identity required')
-    elif set(outcome)!={'status','reason'} or outcome['reason'] not in ('server_refused','cancelled_before_send','closed_unmerged','merged_differently'):
+    elif set(outcome)!={'status','reason'} or outcome['reason'] not in ('server_refused','cancelled_before_send','closed_unmerged','merged_differently','taken_over'):
         raise ValueError('Explicit definitive refusal required')
     encoded=json.dumps(outcome,sort_keys=True)
     with queue.transaction():

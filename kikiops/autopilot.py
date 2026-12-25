@@ -156,7 +156,9 @@ def close_abandoned(broker):
         raise ValueError("Allowlisted repository or account mismatch")
     pr = broker.api(envelope, f"/pulls/{request['pr']}")
     # Someone who pushed to, retargeted, closed or merged this PR has taken it over.
-    try:broker.pr_identity(pr, envelope);ours = pr.get("merged") is not True and pr.get("state") == "open"
+    try:
+        broker.pr_identity(pr, envelope)
+        ours = pr.get("merged") is not True and pr.get("state") == "open" and (pr.get("draft") is True or broker.marked(envelope) is not None)
     except ValueError:ours = False
     if ours:
         broker.api(envelope, f"/pulls/{request['pr']}", "PATCH", {"state": "closed"})
@@ -177,7 +179,7 @@ def publish(bridge, enrollment, folder, transport, moved=lambda: False):
 
 
 def _publish_one(bridge, enrollment, folder, transport, request, moved):
-    from .publisher import never_requested, publish_next
+    from .publisher import TakenOver, never_requested, publish_next
     if set(request) != {"author_task", "approval_digest", "withdrawn"} or type(request["withdrawn"]) is not bool:raise ValueError("Exact publication request required")
     policy = enrollment["policy"];withdrawn = request.pop("withdrawn") or moved()
     exact = {"schema": 1, "controller_id": enrollment["controller_id"], "project": enrollment["project"], **request,
@@ -187,6 +189,9 @@ def _publish_one(bridge, enrollment, folder, transport, request, moved):
         if not withdrawn or not never_requested(exact, folder, withdrawn=True, transport=transport):
             publish_next(bridge, exact, folder, transport)
             return True
+    except TakenOver as taken:
+        bridge.call({"action": "publication_taken", **request, "pr": taken.number})
+        return True
     except ERRORS:
         if not never_requested(exact, folder, withdrawn=withdrawn, transport=transport):raise
     bridge.call({"action": "publication_unsent", **request})
@@ -195,7 +200,7 @@ def _publish_one(bridge, enrollment, folder, transport, request, moved):
 
 def sync_base(broker, checkout, folder, send):
     """Bring newly merged code to the VM, whoever merged it. Fixes in progress move with it."""
-    from .correction import _git
+    from .correction import GitCleanupUnconfirmed, _git
     from .revisions import fetch_exact
     current = broker.vm.call({"action": "observe"})
     if current["running"]:return False
@@ -206,6 +211,9 @@ def sync_base(broker, checkout, folder, send):
         path = Path(tmp)/"objects.git"
         # The checkout only lends existing objects. Its refs, index and files are never written.
         fetch_exact(path, policy["repository"], [new], borrow=checkout)
+        try:_git(path, "merge-base", "--is-ancestor", old, new)
+        except GitCleanupUnconfirmed:raise
+        except ValueError:raise ValueError(f"{policy['base']} was rewritten on GitHub, so KikiOps cannot follow it. Someone must reset its copy") from None
         with open(Path(tmp)/"base.pack", "w+b") as pack:
             _git(path, "pack-objects", "--revs", "--thin", "--stdout", "-q", data=f"{new}\n^{old}\n".encode(), output=pack, limit=MAX_BASE_PACK)
             pack.flush();pack.seek(0)
@@ -224,10 +232,14 @@ def report_editing(bridge, checkout, base):
     # Committed here but not merged yet. Until this checkout has fetched the base, unpushed commits stand in.
     try:paths |= names("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
     except ValueError:paths |= names("log", "--name-only", "--no-renames", "--format=", "-z", "HEAD", "--not", "--remotes")
+    def short(path):
+        while len(path) > 500 and "/" in path:path = path.rsplit("/", 1)[0]
+        return path
+    paths = {short(p) for p in paths}
     # Too many to list exactly means whole folders are being worked on.
     while len(json.dumps(sorted(paths))) > 15_000 or len(paths) > 2000:
         depth = max(p.count("/") for p in paths)
-        if not depth:paths = set(sorted(paths)[:100]);break
+        if not depth:raise ValueError("Too many files are being edited to keep track of")
         paths = {p.rsplit("/", 1)[0] if p.count("/") == depth else p for p in paths}
     bridge.call({"action": "editing", "paths": sorted(paths)})
     return False
@@ -290,11 +302,15 @@ def run(path, *, approve=None, decline=None):
                 broker = Broker(queue, settings["enrollment"], bridge, GhMergeTransport())
                 fetch = lambda repository, revisions:fetch_commits(state, repository, revisions, limit=MAX_COMMIT_BYTES)
                 checkout = Path(raw["checkout"]);vm_base = lambda:bridge.call({"action": "observe"})["base"]
+                def agents():
+                    # Fixing against outdated code only wastes agent runs. The update step says what is wrong.
+                    if remote_base(broker) != vm_base():raise ValueError("No agent ran, because newer code could not be brought in yet")
+                    return session(bridge, bridge.start_session)
                 cycle([("merge", lambda:integrate(broker, events)),
                        ("publish", lambda:publish(bridge, settings["enrollment"], folder, GhTransport(), lambda:remote_base(broker) != vm_base())),
                        ("update", lambda:sync_base(broker, checkout, folder, bridge.accept_base)), ("tidy", lambda:close_abandoned(broker)),
                        ("check", lambda:observe_candidate(broker, fetch)), ("editing", lambda:report_editing(bridge, checkout, vm_base()))],
-                      lambda:session(bridge, bridge.start_session), notes.append)
+                      agents, notes.append)
             text = bridge.call({"action": "changes"})["text"]
             unique = list(dict.fromkeys(line(n, 300) for n in notes))
             if unique:text = text.replace("\n## Changes\n", "\n## Problems in the last run\n\n"+"".join(f"- {n}\n" for n in unique)+"\n## Changes\n", 1)

@@ -162,10 +162,14 @@ def still_applies(project, manifest, base):
 
 
 def base_allowed(queue, project, author_task, manifest, base):
-    """The author's exact base, or the one newer base this controller moved the unchanged patch to."""
+    """The author's exact base, or a newer one after this controller moved the unchanged patch.
+
+    Every candidate, receipt and publication still binds its own exact base. An interrupted
+    move leaves the previous base current for a while, and the patch fits that one too.
+    """
     if base==manifest["head"]:return True
-    row=queue.db.execute("SELECT base FROM moved_fixes WHERE author_task=?",(author_task,)).fetchone()
-    return bool(row) and row["base"]==base and still_applies(project,manifest,base)
+    moved=queue.db.execute("SELECT 1 FROM moved_fixes WHERE author_task=?",(author_task,)).fetchone()
+    return bool(moved) and still_applies(project,manifest,base)
 
 
 def _evidence(queue, config, project, author_task, regression_paths):
@@ -910,6 +914,16 @@ def block_unsent(queue,project,author_task,approval_digest):
     _publication_state(queue,author_task,"blocked",{"summary":"It could not be sent to GitHub in time","unsent":True})
 
 
+def block_taken(queue,project,author_task,approval_digest,number):
+    """The host found this PR in a person's hands, so KikiOps stops here and leaves it alone."""
+    integer(number,1,2**63-1,"pr")
+    row=queue.db.execute("SELECT * FROM correction_publications WHERE author_task=?",(author_task,)).fetchone()
+    if (not row or json.loads(row["approval"])["project"]!=project.name or proposal.digest(canonical(json.loads(row["approval"])))!=approval_digest
+            or row["status"] not in ("ready","blocked")):
+        raise ValueError("Exact unsettled publication required")
+    if row["status"]=="ready":_publication_state(queue,author_task,"blocked",{"summary":"Someone took over its PR","taken":number})
+
+
 # Two commits cross from the host. Everything else in the published tree already
 # exists locally, because it is byte-identical to the validated correction.
 MAX_COMMIT_BYTES = 4096
@@ -1085,8 +1099,9 @@ def accept_candidate(queue,config,project,request):
     if publication["status"]!="published":raise ValueError("Verified publication receipt required")
     outbox=json.loads(publication["result"]);receipt=outbox["receipt"];result=json.loads(row["result"] or "{}")
     if observed["state"]!="OPEN" or any(observed[k]!=receipt[k] for k in ("head","base")):
-        moved=observed["state"]=="OPEN" and observed["head"]==receipt["head"]
-        return _block_integration(queue,config,row,{**result,"moved":moved},"Published PR or its base changed; a new correction is required")
+        same=observed["state"]=="OPEN" and observed["head"]==receipt["head"]
+        why={"moved":True} if same else {"taken":receipt["number"]}
+        return _block_integration(queue,config,row,{**result,**why},"Published PR or its base changed; a new correction is required")
     _integration_state(queue,row["author_task"],"inspecting",{**result,"resume_status":row["status"]})
     try:
         if _current_integration(queue,config,approved)!=project:raise ValueError("Allowlisted project changed")
@@ -1143,13 +1158,17 @@ def advance_integrations(queue,config):
                 if operation["status"]=="acknowledged":
                     if json.loads(operation["outcome"])["status"]=="merged":_integration_state(queue,author_task,"integrated",result)
                     else:
-                        if json.loads(operation["outcome"])["reason"]=="merged_differently":result={**result,"merged_differently":True}
+                        reason=json.loads(operation["outcome"])["reason"]
+                        number=json.loads(operation["envelope"])["evidence"]["pr"]
+                        # None of these is a verdict on the fix itself.
+                        result={**result,**({"merged_differently":True} if reason=="merged_differently" else
+                            {"taken":number} if reason in ("closed_unmerged","taken_over") else {"unsent":True})}
                         _block_integration(queue,config,row,result,"Host integration was refused, cancelled before sending or merged differently")
                 elif operation["status"]=="retired":
-                    _block_integration(queue,config,row,result,"Host cancelled the unsent integration before claiming it")
+                    _block_integration(queue,config,row,{**result,"unsent":True},"Host cancelled the unsent integration before claiming it")
                 elif operation["status"]=="ready" and (author["status"]!="waiting_owner"
                         or time.time()>=json.loads(operation["envelope"])["evidence"]["expires_at"]):
-                    _block_integration(queue,config,row,result,"Unsent integration was withdrawn or its evidence expired")
+                    _block_integration(queue,config,row,{**result,"unsent":True},"Unsent integration was withdrawn or its evidence expired")
                 continue
             if author["status"]!="waiting_owner":raise ValueError("Author proposal withdrawn or stale")
             while status in ("validating","reviewing"):

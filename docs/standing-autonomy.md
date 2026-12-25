@@ -54,7 +54,13 @@ Only code merged to the base branch affects a fix in progress:
 - **The same files changed.** The newer code wins. The fix is dropped, and the
   finding returns to the queue for a later cycle.
 
-Neither counts as a failed attempt or a restart. A fix that a check or reviewer
+A KikiOps PR that a person closes, pushes to or retargets is theirs. KikiOps
+stops working on it and leaves it alone. Marking its draft ready is fine.
+
+If the base branch is rewritten, KikiOps cannot follow it. No agent runs until
+someone resets its copy, and every run says so.
+
+Newer code never counts as a failed attempt or a restart. A fix that a check or reviewer
 already refused gets no second chance this way. The base waits only while a
 publication or merge request is unsettled at GitHub.
 

@@ -385,21 +385,50 @@ def _stop(queue, project, author, rows, note, *, owner=False, final=False, count
 
 
 def _settled(queue, author):
-    """'merged', 'sending' while a host claim owns the outcome, or None."""
+    """'done' once its PR is finished, 'sending' while a host claim owns the outcome, or None."""
     row = queue.db.execute("SELECT status,result FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
     if not row or row["status"] not in ("exported", "integrated"):return None
-    if row["status"] == "integrated":return "merged"
+    if row["status"] == "integrated":return "done"
     sent = queue.db.execute("SELECT status,outcome FROM merge_operations WHERE id=?", (json.loads(row["result"])["operation"],)).fetchone()
     if sent["status"] == "claimed":return "sending"
     outcome = json.loads(sent["outcome"]) if sent["status"] == "acknowledged" else {}
-    return "merged" if outcome.get("status") == "merged" or outcome.get("reason") == "merged_differently" else None
+    return "done" if outcome.get("status") == "merged" or outcome.get("reason") in ("merged_differently", "closed_unmerged", "taken_over") else None
+
+
+def _contains(project, base, head):
+    from .correction import GitCleanupUnconfirmed, _git
+    try:_git(project.path, "merge-base", "--is-ancestor", head, base)
+    except GitCleanupUnconfirmed:raise
+    except ValueError:return False
+    return True
+
+
+def _merged_otherwise(queue, project, author, group):
+    """The fix is in, but not through KikiOps' own checked merge. Say exactly that."""
+    number = json.loads(queue.db.execute("SELECT result FROM correction_publications WHERE author_task=?", (author,)).fetchone()["result"])["receipt"]["number"]
+    with queue.transaction():
+        for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='merged differently',updated=? WHERE id=?", (time.time(), r["id"]))
+        record(queue, project.name, f"PR #{number} is merged, but not exactly as KikiOps checked it. Someone merged it by hand, or merged other code at the same "
+               f"moment. That combination was not tested. It covers: {line('; '.join(r['title'] for r in group), 300)}", author_task=author)
 
 
 def _refused(queue, author):
     """A check or review already said no. Newer code never turns that into another chance."""
+    # The answer may be recorded on its own task before an interrupted session acted on it.
+    for row in queue.db.execute("""SELECT status,result FROM tasks WHERE role='reviewer' AND result IS NOT NULL
+            AND json_extract(payload,'$.kind') IN ('proposal_review','integration_review') AND json_extract(payload,'$.author_task')=?""", (author,)):
+        report = json.loads(row["result"])
+        # A final reviewer may add remarks to an approval. Remarks on the patch itself always stop it.
+        remarks = report.get("blocking_findings") is not False if "decision" in report else bool(report.get("findings"))
+        if "risk" in report and (row["status"] != "complete" or report["risk"] not in ("LOW", "MEDIUM") or report.get("product_change") or report.get("decision", "merge") != "merge" or remarks):return True
+    for table, key in (("continuations", "correction_task"), ("integrations", "validation_task")):
+        row = queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
+        task = json.loads(row["result"] or "{}").get(key) if row else None
+        if task and queue.db.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()["status"] in ("waiting_owner", "failed"):return True
     for table in ("continuations", "publications", "integrations"):
         row = queue.db.execute(f"SELECT status,result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
-        if row and row["status"] == "blocked" and not json.loads(row["result"] or "{}").get("unsent"):return True
+        reason = json.loads(row["result"] or "{}") if row else {}
+        if row and row["status"] == "blocked" and not (reason.get("unsent") or reason.get("moved")):return True
     return False
 
 
@@ -421,11 +450,15 @@ def move_fixes(queue, config, project, new):
         rows = [dict(r) for r in queue.db.execute("SELECT * FROM discovered_findings WHERE author_task=? AND status='fixing' ORDER BY id", (author,))]
         task = queue.db.execute("SELECT * FROM tasks WHERE id=?", (author,)).fetchone()
         manifest = json.loads(task["result"] or "{}").get("proposal") if task["status"] == "waiting_owner" else None
+        published = queue.db.execute("SELECT result FROM correction_publications WHERE author_task=? AND status='published'", (author,)).fetchone()
+        if published and _contains(project, new, json.loads(published["result"])["receipt"]["head"]):
+            _merged_otherwise(queue, project, author, rows);continue
         if not manifest or not still_applies(project, manifest, new):
             _stop(queue, project, author, rows, "newer code changed first" if not manifest else "newer code changed the same files", counted=None)
             continue
         integration = queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
-        if integration and integration["status"] != "blocked":_block_integration(queue, config, integration, json.loads(integration["result"] or "{}"), "Newer code was merged first")
+        if integration and integration["status"] != "blocked":_block_integration(
+            queue, config, integration, {**json.loads(integration["result"] or "{}"), "moved": True}, "Newer code was merged first")
         with queue.transaction():
             _note_draft(queue, project, author)
             for n in _linked(queue, author):
@@ -598,14 +631,12 @@ def _track(queue, config, project, rules):
         try:
             blocked = [t for t in (flow, publication, integration) if t and t["status"] == "blocked"]
             if integration and json.loads(integration["result"] or "{}").get("merged_differently"):
-                number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)
-                with queue.transaction():
-                    for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='merged differently',updated=? WHERE id=?", (time.time(), r["id"]))
-                    record(queue, project.name, f"PR #{number} is merged, but not exactly as KikiOps checked it. Someone merged it by hand, or merged other code at the same "
-                           f"moment. That combination was not tested. It covers: {line(names, 300)}", author_task=author)
+                _merged_otherwise(queue, project, author, group)
             elif blocked:
                 note, owner = _review_note(queue, author)
                 reason = json.loads(blocked[-1]["result"] or "{}")
+                if reason.get("taken") and not owner:
+                    _stop(queue, project, author, group, f"someone closed or changed PR #{reason['taken']}, so it is theirs now", final=True, counted=None);continue
                 _stop(queue, project, author, group, note or line(reason.get("summary", "a check did not pass"), 300), owner=owner, counted=None if reason.get("moved") else not reason.get("unsent"))
             elif integration and integration["status"] == "integrated":
                 number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)

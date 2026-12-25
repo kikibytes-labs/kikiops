@@ -125,6 +125,130 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         with patch('kikiops.correction._git', side_effect=crash), self.assertRaises(KeyboardInterrupt):self.sync()
         self.assertTrue(self.sync());self.work();self.finish();self.assertEqual(self.calls.count('author'), 1)
 
+    def test_crash_halfway_through_a_move_never_costs_an_attempt(self):
+        """Stopped after the lane was freed but before the fix was moved."""
+        self.work();self.publish();self.assertTrue(autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW));self.remote_base = self.commit()
+        with patch.object(autonomy, '_note_draft', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):self.sync()
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_integrations').fetchone()[0], 'blocked')
+        self.assertTrue(self.sync());self.work();self.finish();self.assertEqual(self.calls.count('author'), 1)
+
+    def test_session_between_two_halves_of_a_second_move_keeps_the_fix(self):
+        self.work();self.publish();self.moved('one.txt');self.remote_base = self.commit('two.txt');real = correction._git
+        def crash(path, *args, **options):
+            if args[0] == 'update-ref' and str(path) == str(self.project.path):raise KeyboardInterrupt
+            return real(path, *args, **options)
+        with patch('kikiops.correction._git', side_effect=crash), self.assertRaises(KeyboardInterrupt):self.sync()
+        self.work();self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
+        row = self.q.db.execute("SELECT author_task,approval FROM correction_publications WHERE status='ready'").fetchone()
+        correction.block_unsent(self.q, self.project, row[0], correction.proposal.digest(correction.canonical(json.loads(row[1]))))
+        self.assertTrue(self.sync());self.work();self.finish();self.assertEqual(self.calls.count('author'), 1)
+
+    def test_patch_is_accepted_only_on_its_own_base_or_after_a_move_that_fits(self):
+        self.work();author = self.findings()[0]['author_task'];manifest = json.loads(self.q.db.execute('SELECT result FROM tasks WHERE id=?', (author,)).fetchone()[0])['proposal']
+        allowed = lambda base:correction.base_allowed(self.q, self.project, author, manifest, base)
+        old = manifest['head'];fits = self.commit();self.git('fetch', '-q', str(self.upstream), 'HEAD')
+        self.assertTrue(allowed(old));self.assertFalse(allowed(fits))
+        self.q.db.execute('INSERT INTO moved_fixes VALUES(?,?,0)', (author, fits));self.assertTrue(allowed(fits))
+        changed = self.commit('core.py');self.git('fetch', '-q', str(self.upstream), 'HEAD');self.assertFalse(allowed(changed))
+        unrelated = self.git('commit-tree', self.git('rev-parse', old+'^{tree}'), '-m', 'Rewritten');self.assertFalse(allowed(unrelated))
+
+    def command(self, sessions):
+        """Every step wired together, with only GitHub, the VM connection and agent runs simulated."""
+        from kikiops import merge_broker, publisher
+        test = self
+        private = self.root/'private';private.mkdir(mode=0o700);state = self.root/'broker';folder = self.root/'pubs'
+        for path in (state, folder):path.mkdir(mode=0o700)
+        def save(name, value):
+            path = private/name;path.write_text(json.dumps(value));path.chmod(0o600);return path
+        broker = save('broker.json', {'schema': 1, 'state': str(state), 'limactl': '/usr/bin/limactl', 'vm': 'fixture', 'source': '/home/x/kikiops', 'config': '/home/x/config.json',
+                                      'project': 'fixture', 'enrollment': self.enrollment, 'ready_events': 'push_pull_request_only'})
+        main = save('autopilot.json', {'schema': 1, 'broker_config': str(broker), 'publication_state': str(folder), 'checkout': str(self.repo), 'log': str(self.root/'out.md')})
+        bridge = self.bridge();bridge.start_session = lambda:sessions.append(1) or {'started': False}
+        bridge.accept_base = lambda old, new, pack:autopilot.accept_base(test.q, test.cfg, test.project, old, new, io.BytesIO(pack.read()))
+        self.head = self.candidate = None;github = fixtures.continuation.RepositoryRemote(self);github.base = self.remote_base
+        with patch.object(merge_broker, 'LimaBridge', return_value=bridge), patch.object(merge_broker, 'GhMergeTransport', return_value=github), \
+                patch.object(publisher, 'GhTransport', return_value=github), patch('kikiops.revisions.fetch_exact', side_effect=self.upstream_fetch):
+            return autopilot.run(main), github
+
+    def test_whole_mac_command_follows_newer_code_and_writes_the_log(self):
+        self.work();self.remote_base = self.commit();sessions = [];result, github = self.command(sessions)
+        self.assertEqual((result['status'], result['problems'], github.writes), ('finished', [], []));self.assertTrue(sessions)
+        self.assertEqual(self.git('rev-parse', 'refs/heads/main'), self.remote_base);self.assertIn('checked again on top of it', (self.root/'out.md').read_text())
+        self.assertEqual(self.q.db.execute('SELECT count(*) FROM correction_publications').fetchone()[0], 0);self.assertIsNotNone(self.q.control('editing:fixture'))
+        self.work();self.finish();self.assertEqual(self.calls.count('author'), 1)
+
+    def test_moved_fix_is_a_separate_publication_with_its_own_branch_and_approval(self):
+        def outbox():
+            row = self.q.db.execute("SELECT approval,result FROM correction_publications").fetchone();plan = json.loads(row['result'])['bundle']['plan']
+            return row['approval'], plan['branch'], plan['base_sha']
+        self.work();first = outbox();self.publish();self.moved();self.work();second = outbox()
+        self.assertEqual(second[1], f'{first[1]}-{self.remote_base[:12]}');self.assertEqual(second[2], self.remote_base)
+        self.assertNotEqual(json.loads(first[0])['base'], json.loads(second[0])['base'])
+
+    def test_candidate_for_an_older_base_waits_for_the_move(self):
+        self.work();self.publish();self.github.base = self.commit();real = self.broker();seen = []
+        with patch.object(type(real), 'candidate', side_effect=lambda *a:seen.append(a)):self.assertFalse(autopilot.observe_candidate(real, self.fetch, sleep=NOW))
+        self.assertEqual((seen, self.q.db.execute('SELECT status FROM correction_integrations').fetchone()[0]), ([], 'enrolled'))
+
+    def test_final_no_that_was_not_acted_on_yet_survives_newer_code(self):
+        """The session dies right after the reviewer answered. Newer code must not buy a second opinion."""
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);real = correction.advance_integrations
+        self.final = {'decision': 'escalate', 'risk': 'HIGH', 'product_change': True, 'findings': ['Changes what customers pay']}
+        def killed(queue, config):
+            if self.q.db.execute("SELECT 1 FROM tasks WHERE json_extract(payload,'$.kind')='integration_review' AND status NOT IN ('ready','running')").fetchone():raise KeyboardInterrupt
+            return real(queue, config)
+        with patch('kikiops.correction.advance_integrations', side_effect=killed), self.assertRaises(KeyboardInterrupt):self.work()
+        self.final = {};self.moved();self.work();self.assertEqual((self.findings()[0]['status'], self.calls.count('final')), ('owner', 1))
+        self.assertIn('Changes what customers pay', self.log()[0])
+
+    def test_remarks_on_an_approval_are_not_a_refusal(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.final = {'findings': ['Nice to have: a comment']};self.work()
+        if self.q.db.execute('SELECT status FROM correction_integrations').fetchone()[0] == 'exported':
+            self.assertFalse(autonomy._refused(self.q, self.findings()[0]['author_task']))
+
+    def test_reviewed_fix_whose_approval_expires_is_not_a_failed_attempt(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();real = time.time
+        with patch('time.time', side_effect=lambda:real()+2*86400), patch.object(autonomy, '_start_fix'):self.work()
+        self.assertEqual([(f['attempts'], f['restarts']) for f in self.findings()], [(0, 1)])
+
+    def test_pr_a_person_closes_or_pushes_to_is_left_to_them(self):
+        self.work();self.publish();self.github.head = 'c'*40;self.assertTrue(autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW));self.work()
+        self.assertEqual(self.findings()[0]['status'], 'dropped');self.assertIn('it is theirs now', self.log()[0]);self.closable()
+        autopilot.close_abandoned(self.broker());self.assertEqual(self.github.writes, [])
+
+    def test_unconfirmed_publication_a_person_took_over_ends_without_blocking_the_base(self):
+        from kikiops.publisher import TakenOver
+        self.work();folder = self.root/'publications';folder.mkdir(mode=0o700)
+        with patch('kikiops.publisher.publish_next', side_effect=TakenOver(12)):self.assertTrue(autopilot.publish(self.bridge(), self.enrollment, folder, None))
+        self.moved();self.work();self.assertEqual(self.findings()[0]['status'], 'dropped');self.assertIn('PR #12', self.log()[0])
+
+    def test_push_to_a_pr_with_an_unconfirmed_merge_frees_the_lane(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();real = self.github.request
+        def dropped(method, path, payload=None):
+            if method == 'PUT':self.github.writes.append('PUT');raise RuntimeError('Outcome uncertain')
+            return real(method, path, payload)
+        self.github.request = dropped
+        with self.assertRaises(RuntimeError):autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW)
+        self.github.head = 'c'*40;self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW))
+        self.assertEqual(self.github.writes.count('PUT'), 1);self.moved();self.work();self.assertEqual(self.findings()[0]['status'], 'dropped')
+
+    def test_draft_a_person_merged_by_hand_is_recorded_as_merged(self):
+        self.work();self.publish();self.commit()
+        self.remote('update-ref', 'refs/heads/hand', self.candidate)
+        self.git('fetch', '-q', str(self.remote_repo), 'hand', cwd=self.upstream);self.git('reset', '-q', '--hard', 'FETCH_HEAD', cwd=self.upstream)
+        self.remote_base = self.candidate;self.assertTrue(self.sync());self.assertEqual(self.findings()[0]['status'], 'merged')
+        self.assertIn('Someone merged it by hand', self.log()[0]);self.work();self.assertEqual(self.calls.count('author'), 1)
+
+    def test_very_long_path_never_hides_other_edited_files(self):
+        folder = self.repo/('a'*200)/('b'*200)/('c'*200);folder.mkdir(parents=True);(folder/'x').write_text('1');(self.repo/'core.py').write_text('edited\n')
+        autopilot.report_editing(self.bridge(), self.repo, self.git('rev-parse', 'HEAD'))
+        self.assertEqual(json.loads(self.q.control('editing:fixture')), ['a'*200+'/'+'b'*200, 'core.py'])
+
+    def test_rewritten_base_stops_agent_runs_and_says_why(self):
+        self.commit();rewritten = self.git('commit-tree', self.git('rev-parse', 'HEAD^{tree}', cwd=self.upstream), '-m', 'Rewritten', cwd=self.upstream)
+        self.git('update-ref', 'refs/heads/main', rewritten, cwd=self.upstream);self.remote_base = rewritten;sessions = [];result, _ = self.command(sessions)
+        self.assertEqual((sessions, result['status']), ([], 'attention'));self.assertIn('was rewritten on GitHub', (self.root/'out.md').read_text())
+
     def test_base_waits_while_a_merge_or_publication_is_with_github(self):
         self.work();before = self.git('rev-parse', 'refs/heads/main');self.remote_base = self.commit()
         with self.assertRaisesRegex(ValueError, 'must settle'):self.sync()
@@ -202,7 +326,9 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         for _ in range(3):
             with self.assertRaises(RuntimeError):autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW)
         self.assertEqual(self.github.writes.count('PUT'), 1);self.github.closed = True
-        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work();self.assertEqual(self.findings()[0]['status'], 'open')
+        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work()
+        # Closing it was that person's answer, so it is not proposed again.
+        self.assertEqual(self.findings()[0]['status'], 'dropped')
 
     def test_merge_overtaken_by_other_work_is_cancelled_at_once_and_continues(self):
         self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();self.remote_base = self.commit()

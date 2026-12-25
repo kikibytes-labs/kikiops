@@ -504,6 +504,13 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
     return _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=plan["base_sha"])
 
 
+class TakenOver(ValueError):
+    """A person closed, merged, retargeted or pushed to this PR. It is theirs now."""
+    def __init__(self,number):
+        super().__init__(f"PR #{number} was changed by someone else")
+        self.number=number
+
+
 def _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=None):
     """Find and verify the one requested PR. Reads GitHub only."""
     steps=record["steps"];pr_step=steps["pr"]
@@ -512,15 +519,18 @@ def _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=None):
     head=steps["commit"]["identity"]
     def pr_identity(pr):
         if (not isinstance(pr,dict) or type(pr.get("number")) is not int or pr["number"]<1
-                or pr.get("state")!="open" or pr.get("draft") is not True
-                or pr.get("head",{}).get("sha")!=head or pr.get("head",{}).get("ref")!=plan["branch"]
-                or (base is not None and pr.get("base",{}).get("sha")!=base) or pr.get("base",{}).get("ref")!=plan["base_branch"]
+                or pr.get("head",{}).get("ref")!=plan["branch"]
                 or any(pr.get(side,{}).get("repo",{}).get("id")!=repo_id for side in ("head","base"))):
+            raise ValueError("Draft PR identity uncertain; inspect without retry")
+        exact=(pr.get("state")=="open" and pr.get("head",{}).get("sha")==head and pr.get("base",{}).get("ref")==plan["base_branch"])
+        # Straight after sending, anything unexpected is an error. Later, a person may have acted.
+        if base is None and not exact:raise TakenOver(pr["number"])
+        if not exact or base is not None and (pr.get("draft") is not True or pr.get("base",{}).get("sha")!=base):
             raise ValueError("Draft PR identity uncertain; inspect without retry")
         return pr["number"]
     number=pr_step["identity"]
     if number is None:
-        query="/pulls?state=all&head="+quote(plan["repository"].split("/")[0]+":"+plan["branch"],safe="")+"&base="+quote(plan["base_branch"],safe="")+"&per_page=100"
+        query="/pulls?state=all&head="+quote(plan["repository"].split("/")[0]+":"+plan["branch"],safe="")+"&per_page=100"
         matches=api("GET",query)
         if not isinstance(matches,list) or len(matches)!=1:raise ValueError("PR lookup absent or ambiguous; retain send intent")
         number=pr_identity(matches[0])

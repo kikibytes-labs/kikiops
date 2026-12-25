@@ -263,8 +263,11 @@ class GhMergeTransport:
             raise ValueError('Repository rules must remain enforced')
         env={k:os.environ[k] for k in ('HOME','USER','LOGNAME','PATH','TMPDIR','LANG','LC_ALL') if k in os.environ}
         env['GH_PROMPT_DISABLED']='1'
+        # Ordinary PR metadata lost merge_commit_sha in the 2026 contract.
+        # Pin its established read schema; only async merge endpoints use 2026.
+        version='2026-03-10' if re.fullmatch(r'repos/[^/]+/[^/]+/pulls/[1-9][0-9]*/merge-async(?:/[0-9a-f-]+)?',path) else '2022-11-28'
         command=['gh','api','--hostname','github.com','--method',method,'-H','Accept: application/vnd.github+json',
-                 '-H','X-GitHub-Api-Version: 2026-03-10',path]
+                 '-H','X-GitHub-Api-Version: '+version,path]
         if payload is not None:command+=['--input','-']
         try:
             result=subprocess.run(command,input=json.dumps(payload).encode() if payload is not None else None,

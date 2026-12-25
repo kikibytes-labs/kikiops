@@ -169,4 +169,35 @@ class Remote:
         if suffix.endswith('/status'):return {'state':'pending','statuses':[],'total_count':0}
         raise AssertionError((method,path,payload))
 
+class VersionedTransportTests(unittest.TestCase):
+    def test_pull_metadata_keeps_merge_identity_and_async_uses_new_contract(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from kikiops.merge_broker import GhMergeTransport
+        calls=[]
+        def cli(command,**kwargs):
+            headers=[command[i+1] for i,arg in enumerate(command[:-1]) if arg=='-H']
+            version=next(v.split(': ',1)[1] for v in headers if v.startswith('X-GitHub-Api-Version:'))
+            endpoint=next(v for v in command if v.startswith('repos/'))
+            calls.append((endpoint,version))
+            if endpoint.endswith('/pulls/12'):
+                # GitHub deliberately removed this field from ordinary PR GET
+                # in 2026-03-10. It remains required for candidate/recovery proof.
+                value={'number':12,'merged':True}
+                if version=='2022-11-28':value['merge_commit_sha']='e'*40
+            else:
+                if version!='2026-03-10':return SimpleNamespace(returncode=1,stdout=b'{}')
+                value={'status':'pending','details':{'uuid':'00000000-0000-0000-0000-000000000001'}}
+            return SimpleNamespace(returncode=0,stdout=json.dumps(value).encode())
+        transport=GhMergeTransport()
+        with patch('subprocess.run',side_effect=cli):
+            self.assertEqual(transport.request('GET','repos/example/example/pulls/12').get('merge_commit_sha'),'e'*40)
+            result=transport.request('PUT','repos/example/example/pulls/12/merge-async',
+                    {'sha':'b'*40,'bypass_rules':False,'merge_action':'direct_merge','merge_method':'merge'})
+            self.assertEqual(result['status'],'pending')
+            result=transport.request('GET','repos/example/example/pulls/12/merge-async/00000000-0000-0000-0000-000000000001')
+            self.assertEqual(result['status'],'pending')
+        self.assertEqual([v for _,v in calls],['2022-11-28','2026-03-10','2026-03-10'])
+
 if __name__=='__main__':unittest.main()

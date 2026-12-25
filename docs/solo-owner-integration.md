@@ -102,6 +102,9 @@ Mac; provider and validation sandboxes receive no host write credentials.
 The host persists claim intent, confirms the exact VM claim, then persists send
 intent before one `PUT` to GitHub's versioned `merge-async` endpoint. The request
 uses the exact head, merge commits, direct integration and `bypass_rules:false`.
+Ordinary GitHub metadata reads retain the `2022-11-28` schema because its PR
+response includes the required merge-commit identity; asynchronous merge calls
+use `2026-03-10`. Losing either contract fails closed.
 No settings changes, synthesized check statuses, admin bypass, direct main push
 or hosted-test request exists. The merge commit includes `[skip ci]`; that marker
 is effective only for supported triggers, so the exact workflow policy must be

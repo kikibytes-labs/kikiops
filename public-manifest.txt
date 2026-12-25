@@ -70,3 +70,10 @@ tests/test_pilot.py
 kikiops/merge_train.py
 tests/test_merge_train.py
 docs/merge-train.md
+kikiops/integration.py
+kikiops/merge_broker.py
+tests/test_routine_integration.py
+tests/test_integration_candidate.py
+tests/test_merge_operations.py
+tests/test_merge_broker.py
+docs/solo-owner-integration.md

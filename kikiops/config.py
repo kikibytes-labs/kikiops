@@ -38,6 +38,7 @@ class Project:
     max_snapshot_mb: int = DEFAULT_SNAPSHOT_MB
     max_snapshot_files: int = MAX_SNAPSHOT_FILES
     credential_review: Path | None = None
+    integration_policy: Path | None = None
 
     def __post_init__(self):
         integer(self.max_snapshot_mb,1,MAX_SNAPSHOT_MB,"max_snapshot_mb")
@@ -203,10 +204,17 @@ def load(path: Path) -> Config:
                     or review_name==path.name):
                 raise ValueError("Credential review must be a named private sibling JSON file")
             review_path=config_dir/review_name
+        integration_name=item.get("integration_policy")
+        integration_path=None
+        if integration_name is not None:
+            if (not isinstance(integration_name,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\.json",integration_name)
+                    or integration_name in (path.name,plan_name,review_name) or plan_path is None or "reviewer" not in roles):
+                raise ValueError("Integration policy must be a distinct private sibling JSON file with validation configured")
+            integration_path=config_dir/integration_name
         projects[name] = Project(name, root, repo, base, roles, issue_label, issue_role, issue_priority, fetch_missing, plan_path,role_providers,defect_policy,
-                                 item.get("max_snapshot_mb",DEFAULT_SNAPSHOT_MB),item.get("max_snapshot_files",MAX_SNAPSHOT_FILES),review_path)
+                                 item.get("max_snapshot_mb",DEFAULT_SNAPSHOT_MB),item.get("max_snapshot_files",MAX_SNAPSHOT_FILES),review_path,integration_path)
     for project in projects.values():
-        for plan in (project.validation_plan,project.credential_review):
+        for plan in (project.validation_plan,project.credential_review,project.integration_policy):
             if plan is None:continue
             roots=[home,state,*(p.path for p in projects.values())]
             if plan.is_symlink() or any(root==plan.resolve() or root in plan.resolve().parents for root in roots):

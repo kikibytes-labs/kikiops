@@ -100,13 +100,16 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         if local_limit is None:raise ValueError("Local validation not enabled")
                         queue.finish_local_validation(task["id"],local_runner(task))
                         continue
-                    if live:queue.event("provider_selected",provider_for(config.projects[task["project"]],task["role"]),task["id"])
+                    if live:queue.record_provider(task,provider_for(config.projects[task["project"]],task["role"]))
                     report=runner(task)
                     if isinstance(report,ProposalOutcome):
                         queue.finish_proposal(task["id"],validate(report.report),report.manifest)
                     else:
                         if report.get("status")!="superseded":
-                            report=validate(report)
+                            if payload.get("kind")=="integration_review":
+                                from .integration import validate_review
+                                report=validate_review(report)
+                            else:report=validate(report)
                         queue.finish(task["id"],report["status"],report)
                 except (Pause,IntakeError,StorageUnavailable) as error:
                     if isinstance(error,IntakeError) and not error.quota:

@@ -217,6 +217,8 @@ def rebind(queue, project, ticket_id, revision, head, base, *,
     with queue.transaction():
         if ticket(queue,project,ticket_id) != first:
             raise ValueError("Reservation changed; inspect it again")
+        from .integration import unclaimed
+        unclaimed(queue,ticket_id)
         queue.db.execute("""UPDATE merge_train SET head=?,base=?,revision=revision+1,updated=?
                             WHERE id=?""", (head,base,time.time(),ticket_id))
         queue.event("integration_rebound", f"Ticket {ticket_id} rebound; revalidate applicable evidence")
@@ -237,6 +239,8 @@ def release(queue, project, ticket_id, revision, outcome, *, observer=observe):
     with queue.transaction():
         if ticket(queue,project,ticket_id) != first:
             raise ValueError("Integration ticket changed; inspect it again")
+        from .integration import unclaimed
+        unclaimed(queue,ticket_id)
         queue.db.execute("""UPDATE merge_train SET status='released',outcome=?,revision=revision+1,updated=?
                             WHERE id=?""", (outcome,time.time(),ticket_id))
         queue.event("integration_released",f"Ticket {ticket_id} released: {outcome}")

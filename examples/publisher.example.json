@@ -1,5 +1,6 @@
 {
   "enabled": false,
   "state": "~/.local/state/kikiops-publisher",
-  "allowed_repositories": {}
+  "allowed_repositories": {},
+  "no_hosted_ci_workflows": {}
 }

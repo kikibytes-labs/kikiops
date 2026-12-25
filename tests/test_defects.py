@@ -61,6 +61,8 @@ class DefectTest(unittest.TestCase):
         self.q.finish(reviewer["id"],"complete",report)
         with self.assertRaisesRegex(ValueError,"cannot enter"):
             prepare_bundle(self.q,self.enabled,task_id)
+        with self.assertRaisesRegex(ValueError,"cannot enter"):
+            prepare_bundle(self.q,self.enabled,task_id,no_hosted_ci=True)
         self.assertIn(b"return 2",load_verified(self.q.state,result.manifest,"fixture"))
         self.assertEqual(self.git("status","--porcelain"),"")
         self.assertEqual(self.git("rev-parse","HEAD"),self.head)

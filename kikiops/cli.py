@@ -107,10 +107,13 @@ def parser():
     show.add_argument("task",type=int)
     draft=sub.add_parser("draft-plan",help="Prepare a private local exact-diff draft plan; no remote writes")
     draft.add_argument("task",type=int)
+    draft.add_argument("--no-hosted-ci",action="store_true",help="Bind exact workflows for separately reviewed skip-CI publication")
     pub=sub.add_parser("publish-draft",help="Operator-only draft publication to an allowlisted private repo")
     pub.add_argument("bundle",type=Path);pub.add_argument("--publisher-config",type=Path,required=True)
     pub.add_argument("--approve-digest",required=True)
-    pub.add_argument("--acknowledge-ci-cost",action="store_true",required=True)
+    spending=pub.add_mutually_exclusive_group(required=True)
+    spending.add_argument("--acknowledge-ci-cost",action="store_true")
+    spending.add_argument("--no-hosted-ci",action="store_true")
     sub.add_parser("sync",help="Ingest current GitHub PR and opted-in issue evidence without mutations")
     sub.add_parser("service-plan",help="Generate (do not install or start) a macOS LaunchAgent")
     run=sub.add_parser("run",help="Run queued live analysis only when explicitly enabled")
@@ -257,7 +260,7 @@ def main(argv=None):
                                 source_root=Path(__file__).resolve().parent.parent)
             print(json.dumps(report,indent=2));return 0 if report["storage_permissions"]!="unsafe_private_storage" and not report["operator_config"].startswith("unsafe") else 1
         if a.command=="publish-draft":
-            receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost)
+            receipt=publish_from_files(a.publisher_config,a.bundle,a.approve_digest,a.acknowledge_ci_cost,no_hosted_ci=a.no_hosted_ci)
             print(json.dumps(receipt,indent=2));return 0
         cfg=load(Path(a.config).expanduser())
         if a.command=="screen-snapshot":
@@ -450,7 +453,7 @@ def main(argv=None):
                 sys.stdout.write(load_verified(cfg.state,manifest,row["project"]).decode())
             elif a.command=="draft-plan":
                 with controller_lock(cfg.state):
-                    bundle=prepare_bundle(q,cfg,a.task)
+                    bundle=prepare_bundle(q,cfg,a.task,no_hosted_ci=a.no_hosted_ci)
                     path=save_bundle(cfg.state,bundle)
                 plan=bundle["plan"]
                 print(json.dumps({"private_bundle":str(path),"plan_sha256":bundle["plan_sha256"],

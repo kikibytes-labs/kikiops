@@ -23,6 +23,7 @@ def local_git_env():
 
 
 def local_objects(project, revisions, *, complete_history=False):
+    if not revisions or any(not isinstance(sha,str) or not SHA.fullmatch(sha) for sha in revisions):return False
     if complete_history:
         try:
             shallow=subprocess.run(["git","-C",str(project.path),"rev-parse","--is-shallow-repository"],
@@ -39,6 +40,32 @@ def local_objects(project, revisions, *, complete_history=False):
             return False
         if p.returncode or p.stdout.decode(errors="replace").strip()!=sha:
             return False
+    if complete_history:
+        # Non-shallow alone does not establish a complete object graph. Reject
+        # mechanisms that can conceal missing objects, then traverse connectivity
+        # without reading blob contents, contacting remotes or logging paths.
+        try:
+            paths=subprocess.run(["git","-C",str(project.path),"rev-parse","--git-path","objects",
+                                  "--git-path","info/grafts","--git-path","kikiops-index-only"],
+                                 capture_output=True,timeout=30,check=False,env=local_git_env())
+            if paths.returncode:return False
+            locations=[Path(os.fsdecode(value)) for value in paths.stdout.splitlines()]
+            if len(locations)!=3:return False
+            objects,grafts,index=[p if p.is_absolute() else project.path/p for p in locations]
+            if (grafts.exists() or grafts.is_symlink() or index.exists() or index.is_symlink()
+                    or (objects/"info"/"alternates").exists() or any((objects/"pack").glob("*.promisor"))):
+                return False
+            config=subprocess.run(["git","-C",str(project.path),"config","--get-regexp",
+                                   r"^(extensions\.partialclone|remote\..*\.promisor)$"],
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                  timeout=30,check=False,env=local_git_env())
+            if config.returncode!=1:return False
+            connected=subprocess.run(["git","-C",str(project.path),"fsck","--full","--connectivity-only",
+                                      "--no-reflogs","--no-dangling",*revisions],
+                                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                     timeout=120,check=False,env=local_git_env())
+            if connected.returncode:return False
+        except (OSError,ValueError,subprocess.TimeoutExpired):return False
     return True
 
 

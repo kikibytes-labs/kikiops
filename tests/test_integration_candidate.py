@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from kikiops import integration, proposal
 from kikiops.config import Config, Project, ROLES
-from kikiops.local_validation import digest, run_local
+from kikiops.local_validation import digest, run_local, validate_plan
 from kikiops.store import Queue
 
 class CandidateTests(unittest.TestCase):
@@ -30,6 +30,7 @@ class CandidateTests(unittest.TestCase):
                    'resources':{'cpus':1,'memory_mb':1024,'workspace_mb':512,'pids':128},
                    'full_paths':[],'checks':[{'name':'regression','argv':['/usr/bin/python3','-c','assert __import__("core").value == 2'],
                                               'timeout_seconds':5,'paths':[]}]}
+        self.plan=validate_plan(self.plan,self.project)
         self.policy={'schema':2,'mode':'distinct_task_executions','enabled':True,'repository':self.project.repository,
                      'repository_id':100,'base':'main','account_id':101,'validation_plan_digest':digest(self.plan),
                      'workflow_tree_digest':digest([]),'review_hours':24}

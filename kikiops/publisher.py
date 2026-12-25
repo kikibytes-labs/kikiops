@@ -1,6 +1,9 @@
 """Explicit owner-gated private-repository draft publication, separate from workers."""
 from __future__ import annotations
 import hashlib
+import fcntl
+from contextlib import contextmanager
+import uuid
 import json
 import os
 from pathlib import Path
@@ -111,6 +114,16 @@ def save_bundle(state,bundle):
     return path
 
 def verify_bundle(bundle,approved,now=None):
+    plan=_verified_bundle_identity(bundle,approved)
+    _require_live_approval(plan,now)
+    return plan
+
+def _require_live_approval(plan,now=None):
+    now=time.time() if now is None else now
+    if not now<plan["expires_at"]<=now+86400:
+        raise ValueError("Draft approval expired before send; no new mutation")
+
+def _verified_bundle_identity(bundle,approved):
     if not isinstance(bundle,dict) or set(bundle)!={"plan","plan_sha256"}:
         raise ValueError("Invalid draft bundle envelope")
     plan=bundle["plan"]
@@ -132,9 +145,8 @@ def verify_bundle(bundle,approved,now=None):
         raise ValueError("Invalid task independence")
     if plan["risk"]!="LOW" or plan["branch"]!=f"kikiops/proposal-{plan['author_task']}-{plan['proposal_digest'][:16]}" or plan["branch"]==plan["base_branch"]:
         raise ValueError("Invalid branch or risk")
-    now=time.time() if now is None else now
-    if type(plan["expires_at"]) is not int or not now<plan["expires_at"]<=now+86400:
-        raise ValueError("Draft plan expired; prepare fresh evidence")
+    if type(plan["expires_at"]) is not int or plan["expires_at"]<=0:
+        raise ValueError("Invalid draft approval expiry")
     if not isinstance(plan["patch"],str) or len(plan["patch"].encode())>MAX_PATCH or digest(plan["patch"].encode())!=plan["proposal_digest"]:
         raise ValueError("Patch digest changed")
     require_clear(plan["patch"].encode())
@@ -181,15 +193,128 @@ def leaves(tree):
         result[path]=(item["mode"],item["type"],item["sha"])
     return result
 
+def _private_record(path):
+    info=path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1
+            or info.st_mode&0o077 or info.st_size>32_000):
+        raise ValueError("Publication journal must be a bounded private regular file")
+    return json.loads(path.read_bytes())
+
+
+def _sync_directory(path):
+    fd=os.open(path,os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def _save_journal(path,record):
+    # The operation lock covers replacement; readers never observe a partial step.
+    if path.exists() or path.is_symlink():_private_record(path)
+    fd,name=tempfile.mkstemp(prefix=".publication-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as handle:
+            handle.write(canonical(record));handle.flush();os.fsync(handle.fileno())
+        os.replace(name,path)
+        _sync_directory(path.parent)
+    finally:
+        if os.path.exists(name):os.unlink(name)
+
+
+@contextmanager
+def _publication_lock(path):
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                or info.st_nlink!=1 or info.st_mode&0o077):
+            raise ValueError("Unsafe publication lock")
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise RuntimeError("Another publisher owns this operation") from None
+        yield
+    finally:os.close(fd)
+
+
+def _journal(path,plan,approved,repo_id):
+    if not path.exists() and not path.is_symlink():return None
+    record=_private_record(path)
+    fixed={"schema":2,"plan_sha256":approved,"repository_id":repo_id,
+           "repository":plan["repository"],"base":plan["base_sha"],"branch":plan["branch"]}
+    if (not isinstance(record,dict) or set(record)!=set(fixed)|{"claim_id","steps","receipt"}
+            or any(type(record[k]) is not type(v) or record[k]!=v for k,v in fixed.items())):
+        raise ValueError("Legacy, changed or invalid publication journal; inspect without replay")
+    try:
+        if str(uuid.UUID(record["claim_id"]))!=record["claim_id"]:raise ValueError()
+    except (ValueError,TypeError,AttributeError):raise ValueError("Invalid publication claim") from None
+    steps=record["steps"];order=("tree","commit","ref","pr")
+    if not isinstance(steps,dict) or set(steps)!=set(order[:len(steps)]):
+        raise ValueError("Invalid publication step history")
+    for i,name in enumerate(order[:len(steps)]):
+        step=steps[name]
+        if (not isinstance(step,dict) or set(step)!={"state","request_digest","identity"}
+                or step["state"] not in ("intent","observed","verified")
+                or not isinstance(step["request_digest"],str) or not HEX64.fullmatch(step["request_digest"])
+                or (i<len(steps)-1 and step["state"]!="verified")):
+            raise ValueError("Invalid publication step")
+        value=step["identity"]
+        if step["state"]=="intent":valid=value is None
+        elif name=="pr":valid=type(value) is int and value>0
+        elif name=="ref":valid=(isinstance(value,dict) and set(value)=={"ref","sha"}
+                                and value["ref"]=="refs/heads/"+plan["branch"]
+                                and isinstance(value["sha"],str) and SHA.fullmatch(value["sha"]))
+        else:valid=isinstance(value,str) and SHA.fullmatch(value)
+        if not valid:raise ValueError("Invalid publication identity")
+    receipt=record["receipt"]
+    if receipt is not None:
+        expected={"state":"draft_created","plan_sha256":approved,"number":steps.get("pr",{}).get("identity"),
+                  "head":steps.get("commit",{}).get("identity"),"base":plan["base_sha"]}
+        if (receipt!=expected or len(steps)!=4 or any(s["state"]!="verified" for s in steps.values())
+                or type(receipt.get("number")) is not int):
+            raise ValueError("Publication receipt does not match verified history")
+    return record
+
+
+def _save_receipt(folder,approved,receipt):
+    path=folder/(approved+".receipt.json")
+    if path.exists() or path.is_symlink():
+        if _private_record(path)!=receipt:raise ValueError("Existing publication receipt changed")
+    else:
+        _save_journal(path,receipt)
+
+
 def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None):
-    """No automatic retries. The only mutation path requires explicit owner approval."""
+    """Owner-approved draft; uncertain steps reconcile without repeating their POST."""
     if not allow_ci or type(repo_id) is not int or repo_id<1:
         raise ValueError("Explicit CI-cost acknowledgment and stable private repo ID required")
-    plan=verify_bundle(bundle,approved,now)
+    # Identity validation never extends send authorization. Existing claims may
+    # reconcile already-attempted work with GETs after expiry; every new POST
+    # independently requires a live approval immediately before transport.
+    plan=_verified_bundle_identity(bundle,approved)
     folder=private_directory(state)
+    lane=digest(canonical({"repository_id":repo_id,"repository":plan["repository"].lower(),"branch":plan["branch"]}))
+    with _publication_lock(folder/(lane+".lock")):
+        return _publish_locked(plan,approved,repo_id,folder,transport,folder/(lane+".claim"),now)
+
+
+def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now):
     journal=folder/(approved+".json")
-    if journal.exists() or journal.is_symlink():
-        raise ValueError("Approval was already attempted; inspect private receipt and remote state")
+    record=_journal(journal,plan,approved,repo_id)
+    claim_binding={"schema":1,"plan_sha256":approved,"repository_id":repo_id,
+                   "repository":plan["repository"],"branch":plan["branch"]}
+    if claim_path.exists() or claim_path.is_symlink():
+        claim=_private_record(claim_path)
+        if (not isinstance(claim,dict) or set(claim)!=set(claim_binding)|{"claim_id"}
+                or any(type(claim[k]) is not type(v) or claim[k]!=v for k,v in claim_binding.items())
+                or record is None or claim["claim_id"]!=record["claim_id"]):
+            raise ValueError("Branch belongs to another or incomplete publication claim; inspect without replay")
+    elif record is not None:
+        raise ValueError("Publication claim missing; inspect without replay")
+    def check_expiry():
+        _require_live_approval(plan,now)
+    if record is None:
+        check_expiry()
+    if record is not None and record["receipt"] is not None:
+        _save_receipt(folder,approved,record["receipt"])
+        return record["receipt"]
     prefix="repos/"+plan["repository"]
     api=lambda method,suffix,data=None:transport.request(method,prefix+suffix,data)
     repo=api("GET","")
@@ -205,7 +330,6 @@ def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None):
         raise ValueError("Remote base commit mismatch")
     tree_sha=base["tree"]["sha"]
     old=leaves(api("GET","/git/trees/"+tree_sha+"?recursive=1"))
-    # Verify remote originals, including unchanged scoped files, against approved patch.
     import base64
     originals={}
     for path in plan["scope"]:
@@ -215,42 +339,100 @@ def publish(bundle,approved,*,repo_id,state,transport,allow_ci,now=None):
         blob=api("GET","/git/blobs/"+entry[2])
         if blob.get("encoding")!="base64" or blob.get("sha")!=entry[2]:
             raise ValueError("Remote blob mismatch")
-        data=base64.b64decode(blob["content"],validate=False)
-        text=checked_text(data)
-        if sha_blob(text)!=entry[2]:
-            raise ValueError("Remote blob integrity mismatch")
+        text=checked_text(base64.b64decode(blob["content"],validate=False))
+        if sha_blob(text)!=entry[2]:raise ValueError("Remote blob integrity mismatch")
         originals[path]=text
     expected=materialize_replacements(originals,plan["patch"].encode())
-    if expected!=plan["files"]:
-        raise ValueError("Approved patch and replacement bytes differ")
-    matches=api("GET","/git/matching-refs/heads/"+quote(plan["branch"],safe="/"))
-    if not isinstance(matches,list) or any(r.get("ref")=="refs/heads/"+plan["branch"] for r in matches):
-        raise ValueError("Draft branch already exists or ref lookup incomplete")
-    write_new(journal,canonical({"state":"started","plan_sha256":approved}))
-    # From this point any error leaves an unreplayed operation journal.
-    check_base()
-    tree=api("POST","/git/trees",{"base_tree":tree_sha,"tree":[{"path":f["path"],"mode":"100644","type":"blob","content":f["replacement"]} for f in expected]})
-    new_tree=tree.get("sha","")
-    if not SHA.fullmatch(new_tree):raise ValueError("New tree identity missing")
+    if expected!=plan["files"]:raise ValueError("Approved patch and replacement bytes differ")
+    if record is None:
+        matches=api("GET","/git/matching-refs/heads/"+quote(plan["branch"],safe="/"))
+        if not isinstance(matches,list) or any(r.get("ref")=="refs/heads/"+plan["branch"] for r in matches):
+            raise ValueError("Draft branch already exists or ref lookup incomplete")
+        check_expiry()
+        claim_id=str(uuid.uuid4())
+        write_new(claim_path,canonical({**claim_binding,"claim_id":claim_id}));_sync_directory(folder)
+        record={"schema":2,"plan_sha256":approved,"repository_id":repo_id,"repository":plan["repository"],
+                "base":plan["base_sha"],"branch":plan["branch"],"claim_id":claim_id,"steps":{},"receipt":None}
+        _save_journal(journal,record)
+
+    def send(name,suffix,payload):
+        request_digest=digest(canonical({"method":"POST","path":prefix+suffix,"payload":payload}))
+        step=record["steps"].get(name)
+        if step is not None:
+            if step["request_digest"]!=request_digest:raise ValueError("Publication request changed")
+            return step
+        check_base();check_expiry()
+        step={"state":"intent","request_digest":request_digest,"identity":None}
+        record["steps"][name]=step
+        _save_journal(journal,record)
+        check_expiry()
+        response=api("POST",suffix,payload)
+        if name in ("tree","commit"):
+            value=response.get("sha")
+            if not isinstance(value,str) or not SHA.fullmatch(value):raise ValueError("Object outcome unknown; retain send intent")
+        elif name=="ref":
+            value={"ref":response.get("ref"),"sha":response.get("object",{}).get("sha")}
+            if (not isinstance(value["ref"],str) or len(value["ref"])>256
+                    or not isinstance(value["sha"],str) or not SHA.fullmatch(value["sha"])):
+                raise ValueError("Ref outcome unknown; retain send intent")
+        else:
+            value=response.get("number")
+            if type(value) is not int or value<1:raise ValueError("PR outcome unknown; retain send intent")
+        step.update(state="observed",identity=value)
+        _save_journal(journal,record)
+        return step
+
+    def verified(step,value):
+        if step["state"]=="intent":
+            step.update(state="observed",identity=value);_save_journal(journal,record)
+        if step["identity"]!=value:raise ValueError("Publication identity changed during reconciliation")
+        step["state"]="verified";_save_journal(journal,record)
+
+    tree_step=send("tree","/git/trees",{"base_tree":tree_sha,"tree":[{"path":f["path"],"mode":"100644","type":"blob","content":f["replacement"]} for f in expected]})
+    new_tree=tree_step["identity"]
+    if new_tree is None:raise ValueError("Unconfirmed tree identity; inspect without replay")
     new=leaves(api("GET","/git/trees/"+new_tree+"?recursive=1"))
     desired=dict(old)
     for f in expected:desired[f["path"]]=("100644","blob",sha_blob(f["replacement"]))
     if new!=desired:raise ValueError("New tree contains unexpected differences")
-    commit=api("POST","/git/commits",{"message":f"KikiOps scoped proposal #{plan['author_task']}","tree":new_tree,"parents":[plan["base_sha"]]})
-    head=commit.get("sha","")
-    if not SHA.fullmatch(head) or commit.get("tree",{}).get("sha")!=new_tree or [p.get("sha") for p in commit.get("parents",[])]!=[plan["base_sha"]]:
+    verified(tree_step,new_tree)
+
+    commit_step=send("commit","/git/commits",{"message":f"KikiOps scoped proposal #{plan['author_task']}","tree":new_tree,"parents":[plan["base_sha"]]})
+    head=commit_step["identity"]
+    if head is None:raise ValueError("Unconfirmed commit identity; inspect without replay")
+    commit=api("GET","/git/commits/"+head)
+    if commit.get("sha")!=head or commit.get("tree",{}).get("sha")!=new_tree or [p.get("sha") for p in commit.get("parents",[])]!=[plan["base_sha"]]:
         raise ValueError("New commit verification failed")
-    check_base()
-    ref=api("POST","/git/refs",{"ref":"refs/heads/"+plan["branch"],"sha":head})
-    if ref.get("ref")!="refs/heads/"+plan["branch"] or ref.get("object",{}).get("sha")!=head:
+    verified(commit_step,head)
+
+    ref_step=send("ref","/git/refs",{"ref":"refs/heads/"+plan["branch"],"sha":head})
+    ref=api("GET","/git/ref/heads/"+quote(plan["branch"],safe="/"))
+    ref_identity={"ref":"refs/heads/"+plan["branch"],"sha":head}
+    if ref.get("ref")!=ref_identity["ref"] or ref.get("object",{}).get("sha")!=head:
         raise ValueError("Created branch outcome uncertain; stop without retry")
-    check_base()
-    pr=api("POST","/pulls",{"title":f"KikiOps scoped proposal #{plan['author_task']}","body":"Owner-approved draft only. No test, merge, or release certification. Review actual diff and required CI independently.","head":plan["branch"],"base":plan["base_branch"],"draft":True})
-    if pr.get("draft") is not True or pr.get("head",{}).get("sha")!=head or pr.get("base",{}).get("ref")!=plan["base_branch"] or type(pr.get("number")) is not int:
-        raise ValueError("Draft PR outcome uncertain; inspect remotely without retry")
-    receipt={"state":"draft_created","plan_sha256":approved,"number":pr["number"],"head":head,"base":plan["base_sha"]}
-    # Separate receipt with no private source or model text.
-    write_new(folder/(approved+".receipt.json"),canonical(receipt))
+    verified(ref_step,ref_identity)
+
+    pr_step=send("pr","/pulls",{"title":f"KikiOps scoped proposal #{plan['author_task']}","body":"Owner-approved draft only. No test, merge, or release certification. Review actual diff and required CI independently.","head":plan["branch"],"base":plan["base_branch"],"draft":True})
+    def pr_identity(pr):
+        if (not isinstance(pr,dict) or type(pr.get("number")) is not int or pr["number"]<1
+                or pr.get("state")!="open" or pr.get("draft") is not True
+                or pr.get("head",{}).get("sha")!=head or pr.get("head",{}).get("ref")!=plan["branch"]
+                or pr.get("base",{}).get("sha")!=plan["base_sha"] or pr.get("base",{}).get("ref")!=plan["base_branch"]
+                or any(pr.get(side,{}).get("repo",{}).get("id")!=repo_id for side in ("head","base"))):
+            raise ValueError("Draft PR identity uncertain; inspect without retry")
+        return pr["number"]
+    number=pr_step["identity"]
+    if number is None:
+        query="/pulls?state=all&head="+quote(plan["repository"].split("/")[0]+":"+plan["branch"],safe="")+"&base="+quote(plan["base_branch"],safe="")+"&per_page=100"
+        matches=api("GET",query)
+        if not isinstance(matches,list) or len(matches)!=1:raise ValueError("PR lookup absent or ambiguous; retain send intent")
+        number=pr_identity(matches[0])
+    pr=api("GET",f"/pulls/{number}")
+    if pr_identity(pr)!=number:raise ValueError("Draft PR number changed")
+    verified(pr_step,number)
+    receipt={"state":"draft_created","plan_sha256":approved,"number":number,"head":head,"base":plan["base_sha"]}
+    record["receipt"]=receipt;_save_journal(journal,record)
+    _save_receipt(folder,approved,receipt)
     return receipt
 
 def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=None):
@@ -266,7 +448,7 @@ def publish_from_files(config_path, bundle_path, approved, allow_ci, transport=N
     if not allow_ci:
         raise ValueError("Confirm applicable CI is covered by existing allowance and explicitly acknowledge trigger")
     bundle=read_private(bundle_path,MAX_BUNDLE)
-    plan=verify_bundle(bundle,approved)
+    plan=_verified_bundle_identity(bundle,approved)
     allowed=raw.get("allowed_repositories",{})
     if not isinstance(allowed,dict) or type(allowed.get(plan["repository"])) is not int:
         raise ValueError("Draft repo and stable ID are not allowlisted")

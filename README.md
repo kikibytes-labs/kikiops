@@ -436,6 +436,10 @@ python3 -m kikiops publish-draft /private/path/bundle.json \
   --approve-digest EXACT_PLAN_SHA256 --acknowledge-ci-cost
 ```
 
+Publication records a durable branch claim and each send intent before a GitHub write. Repeating the same approved operation first reconciles attempted steps with exact read requests; it never repeats an uncertain POST. A known tree or commit must verify, and an uncertain branch or PR must resolve to one exact identity. Missing tree/commit identities, foreign branches, ambiguous results and old journal formats remain blocked for private inspection. A refreshed approval cannot take over an unresolved branch claim.
+
+The original completed receipt survives restart. An expired approval permits only read-only reconciliation of an existing exact claim and replay of its local receipt; starting an operation or sending any new write still requires an unexpired approval. Keep the original bundle and private publisher state for recovery. Do not delete a journal to force a retry.
+
 A draft is not merge permission. This adapter has offline simulation coverage only; no external writes or CI were performed during tests.
 
 ## Public-source protection

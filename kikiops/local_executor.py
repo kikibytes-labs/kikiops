@@ -66,7 +66,7 @@ class LocalDocker:
                 or not {"name=rootless","name=seccomp,profile=builtin","name=cgroupns"}.issubset(identity["SecurityOptions"])):
             raise ValueError("Rootless engine with seccomp and delegated cgroup v2 resource controls required")
         return {"engine":identity,"image":fields[0],"architecture":fields[2],"transfer":"private-tar-v1",
-                "uid":os.getuid(),"gid":os.getgid()}
+                "uid":os.getuid(),"gid":os.getgid(),"workspace_exec":self.plan.get("workspace_exec") is True}
 
     def _archive(self, source, stream):
         # Source is already an exact materialized Git tree. Recheck the transport
@@ -107,25 +107,47 @@ class LocalDocker:
         if stream.tell()>archive_bytes:raise ValueError("Snapshot archive exceeded capacity budget")
         stream.seek(0)
 
+    def _mount_guard(self):
+        # Read effective flags before accepting any source. Linux mountinfo
+        # expresses executable mounts by the absence of noexec.
+        expected="executable" if self.plan.get("workspace_exec") is True else "noexec"
+        return (
+            'workspace_mounts=0; tmp_mounts=0; '
+            'while IFS=" " read -r mount_id parent device root target options rest; do '
+            'case "$target" in /tmp|/workspace) '
+            'for required in rw nosuid nodev; do '
+            'case ",$options," in *,$required,*) ;; *) exit 125;; esac; done; '
+            'case ",$options," in *,noexec,*) execution=noexec;; *) execution=executable;; esac; '
+            'case "$target" in /tmp) '
+            '[ "$execution" = noexec ] || exit 125; tmp_mounts=$((tmp_mounts+1));; '
+            '/workspace) [ "$execution" = '+expected+' ] || exit 125; '
+            'workspace_mounts=$((workspace_mounts+1));; esac;; esac; '
+            'done < /proc/self/mountinfo; '
+            '[ "$tmp_mounts" = 1 ] && [ "$workspace_mounts" = 1 ] || exit 125; ')
+
     def command(self, name, source, check):
         limits=self.plan["resources"]
+        executable=self.plan.get("workspace_exec") is True
+        execution="exec" if executable else "noexec"
+        temp="/workspace/.kikiops-test-tmp" if executable else "/tmp"
+        scratch='/bin/mkdir -- /workspace/.kikiops-test-tmp && ' if executable else ''
         # Check actual container limits before extracting or executing source.
         # An engine claiming support while ignoring flags must also fail closed.
         expected={"memory.max":str(limits["memory_mb"]*1024*1024),"memory.swap.max":"0",
                   "pids.max":str(limits["pids"]),"cpu.max":str(limits["cpus"]*100000)+" 100000"}
         guard="".join('IFS= read -r value < /sys/fs/cgroup/'+key+' && [ "$value" = "'+value+'" ] || exit 125; '
-                      for key,value in expected.items())
+                      for key,value in expected.items())+self._mount_guard()
         return [*self.prefix,"run","--interactive","--name",name,"--rm","--pull=never","--network=none",
                 "--read-only","--cap-drop=ALL","--security-opt=no-new-privileges",
                 "--no-healthcheck","--init","--log-driver=none","--ipc=private",
                 "--pids-limit",str(limits["pids"]),"--cpu-quota",str(limits["cpus"]*100000),"--cpu-period","100000",
                 "--memory",str(limits["memory_mb"])+"m","--memory-swap",str(limits["memory_mb"])+"m",
                 "--user",f"{os.getuid()}:{os.getgid()}",
-                "--tmpfs","/tmp:rw,nosuid,nodev,size=256m","--env","HOME=/tmp",
-                "--env","TMPDIR=/tmp","--env","CI=true","--env","TAR_OPTIONS=",
-                "--tmpfs",f"/workspace:rw,nosuid,nodev,size={limits['workspace_mb']}m,uid={os.getuid()},gid={os.getgid()},mode=0700",
+                "--tmpfs","/tmp:rw,nosuid,nodev,noexec,size=256m","--env","HOME=/tmp",
+                "--env","TMPDIR="+temp,"--env","CI=true","--env","TAR_OPTIONS=",
+                "--tmpfs",f"/workspace:rw,nosuid,nodev,{execution},size={limits['workspace_mb']}m,uid={os.getuid()},gid={os.getgid()},mode=0700",
                 "--workdir","/workspace","--entrypoint","/bin/sh",
-                self.plan["image_id"],"-c",guard+'umask 077; /bin/tar --extract --file=- --no-same-owner --no-same-permissions && exec "$@" < /dev/null',
+                self.plan["image_id"],"-c",guard+'umask 077; /bin/tar --extract --file=- --no-same-owner --no-same-permissions && '+scratch+'exec "$@" < /dev/null',
                 "kikiops-check",*check["argv"]]
 
     def cleanup(self,name):

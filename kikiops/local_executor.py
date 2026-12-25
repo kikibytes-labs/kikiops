@@ -19,7 +19,7 @@ import threading
 
 from .config import MAX_SNAPSHOT_FILES
 from .host_security import private_metadata, storage_preflight
-from .validation_snapshot import safe_path
+from .validation_snapshot import safe_path, validate_commit_evidence
 from .github import SHA
 
 TAIL_BYTES=32*1024
@@ -68,24 +68,32 @@ class LocalDocker:
                 or any(not isinstance(x,str) for x in identity["SecurityOptions"])
                 or not {"name=rootless","name=seccomp,profile=builtin","name=cgroupns"}.issubset(identity["SecurityOptions"])):
             raise ValueError("Rootless engine with seccomp and delegated cgroup v2 resource controls required")
-        return {"engine":identity,"image":fields[0],"architecture":fields[2],"transfer":"private-tar-v2",
+        result={"engine":identity,"image":fields[0],"architecture":fields[2],"transfer":"private-tar-v2",
                 "uid":os.getuid(),"gid":os.getgid(),"workspace_exec":self.plan.get("workspace_exec") is True,
                 "git_index":self.plan.get("git_index") is True}
+        if self.plan.get("git_commit") is True:result["git_commit"]=True
+        return result
 
     def _index_data(self, index):
         enabled=self.plan.get("git_index") is True
+        commit=self.plan.get("git_commit",False)
+        if type(commit) is not bool or (commit and not enabled):
+            raise ValueError("Commit evidence requires approved index policy")
         if not enabled and index is None:return {},b""
-        if (not enabled or not isinstance(index,dict) or set(index)!={"candidate","tree","entries"}
+        keys={"candidate","tree","entries"}|({"commit"} if commit else set())
+        if (not enabled or not isinstance(index,dict) or set(index)!=keys
                 or any(not isinstance(index[k],str) or not SHA.fullmatch(index[k]) for k in ("candidate","tree"))
                 or not isinstance(index["entries"],list) or not 1<=len(index["entries"])<=MAX_SNAPSHOT_FILES):
             raise ValueError("Exact controller index evidence and approved policy required")
+        if commit:validate_commit_evidence(index["commit"],index["candidate"],index["tree"])
+        reserved={".kikiops-index"}|({".kikiops-commit"} if commit else set())
         expected={};data=bytearray()
         for entry in index["entries"]:
             if not isinstance(entry,list) or len(entry)!=3 or any(not isinstance(v,str) for v in entry):
                 raise ValueError("Invalid index entry")
             name,mode,oid=entry
             path=safe_path(name.encode()).as_posix()
-            if (path in expected or path.split("/")[0].casefold()==".kikiops-index"
+            if (path in expected or path.split("/")[0].casefold() in reserved
                     or mode not in ("100644","100755") or not SHA.fullmatch(oid)):
                 raise ValueError("Invalid or conflicting index entry")
             expected[path]=(mode,oid)
@@ -103,11 +111,17 @@ class LocalDocker:
              "GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "
              "GIT_NO_REPLACE_OBJECTS=1 /usr/bin/git -c core.hooksPath=/dev/null "
              "-c core.fsmonitor=false ")
+        commit=""
+        if self.plan.get("git_commit") is True:
+            commit=('[ "$('+git+'hash-object -w -t commit --stdin < .kikiops-commit)" = "'+index["candidate"]+'" ] && '
+                    +git+'update-ref --no-deref HEAD '+index["candidate"]+' && '
+                    'printf "%s\n" "'+index["candidate"]+'" > .git/shallow && '
+                    '/bin/rm -- .kikiops-commit && ')
         return ('[ ! -e .git ] && [ ! -L .git ] && '+git+'init --quiet --object-format=sha1 --template= && '
                 +git+'update-index -z --index-info < .kikiops-index && '
                 '[ "$('+git+'write-tree --missing-ok)" = "'+index["tree"]+'" ] && '
                 'printf "%s\n" "'+index["candidate"]+'" "'+index["tree"]+'" > .git/kikiops-index-only && '
-                '/bin/rm -- .kikiops-index && ')
+                +commit+'/bin/rm -- .kikiops-index && ')
 
     def _archive(self, source, stream, *, index=None):
         # Source is already an exact materialized Git tree. Recheck the transport
@@ -117,15 +131,22 @@ class LocalDocker:
         def identity(info):
             return tuple(getattr(info,k) for k in ("st_dev","st_ino","st_mode","st_uid","st_gid","st_nlink","st_size","st_mtime_ns","st_ctime_ns"))
         expected,index_data=self._index_data(index)
-        entries=[];files=set();total=len(index_data);archive_bytes=2*tarfile.BLOCKSIZE
+        metadata=[]
         if index is not None:
-            metadata=tarfile.TarInfo(".kikiops-index");metadata.mode=0o600;metadata.size=len(index_data)
-            archive_bytes+=len(metadata.tobuf(format=tarfile.PAX_FORMAT))+(metadata.size+511)//512*512
+            payloads=[(".kikiops-index",index_data)]
+            if self.plan.get("git_commit") is True:payloads.append((".kikiops-commit",index["commit"]))
+            for name,data in payloads:
+                member=tarfile.TarInfo(name);member.mode=0o600;member.size=len(data)
+                metadata.append((member,data))
+        reserved={member.name.casefold() for member,_ in metadata}
+        entries=[];files=set();total=sum(member.size for member,_ in metadata);archive_bytes=2*tarfile.BLOCKSIZE
+        for member,_ in metadata:
+            archive_bytes+=len(member.tobuf(format=tarfile.PAX_FORMAT))+(member.size+511)//512*512
         for path in source.rglob("*"):
             info=path.lstat();relative=safe_path(path.relative_to(source).as_posix().encode()).as_posix()
             directory=stat.S_ISDIR(info.st_mode)
             if index is not None:
-                if relative.split("/")[0].casefold()==".kikiops-index":
+                if relative.split("/")[0].casefold() in reserved:
                     raise ValueError("Reserved index evidence path in source")
                 if not directory:
                     files.add(relative)
@@ -142,7 +163,7 @@ class LocalDocker:
             member.size=0 if directory else info.st_size
             total+=member.size
             entries.append((path,info,member))
-            if len(entries)+(index is not None)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
+            if len(entries)+len(metadata)>MAX_SNAPSHOT_FILES or total>self.plan["max_snapshot_mb"]*1024*1024:
                 raise ValueError("Snapshot transport exceeds bounded size/count")
             archive_bytes+=len(member.tobuf(format=tarfile.PAX_FORMAT))+(member.size+511)//512*512
         if not entries:raise ValueError("Empty snapshot transport")
@@ -164,7 +185,7 @@ class LocalDocker:
                     archive.addfile(member,source_file)
                     if identity(os.fstat(source_file.fileno()))!=identity(info):
                         raise ValueError("Snapshot changed during transfer")
-            if index is not None:archive.addfile(metadata,io.BytesIO(index_data))
+            for member,data in metadata:archive.addfile(member,io.BytesIO(data))
         if stream.tell()>archive_bytes:raise ValueError("Snapshot archive exceeded capacity budget")
         stream.seek(0)
 

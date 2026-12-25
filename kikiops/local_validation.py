@@ -64,7 +64,7 @@ def paths(value):
 def validate_plan(raw, project):
     required={"schema","enabled","isolated_host_acknowledged","project","docker_socket","image_id",
               "environment_epoch","cache_hours","max_snapshot_mb","resources","full_paths","checks"}
-    optional={"workspace_exec","git_index"}
+    optional={"workspace_exec","git_index","git_commit"}
     if (not isinstance(raw,dict) or not required<=set(raw) or set(raw)-required-optional
             or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA):
         raise ValueError("Invalid local validation plan schema")
@@ -76,7 +76,13 @@ def validate_plan(raw, project):
         raise ValueError("Workspace execution requires an explicit boolean policy")
     if type(raw.get("git_index",False)) is not bool:
         raise ValueError("Git index evidence requires an explicit boolean policy")
+    commit=raw.get("git_commit",False)
+    if type(commit) is not bool or (commit and raw.get("git_index") is not True):
+        raise ValueError("Commit evidence requires explicit git_index and git_commit policies")
+    # Preserve existing plan/cache identities when this capability is unused.
+    raw={k:v for k,v in raw.items() if k!="git_commit"}
     raw={**raw,"workspace_exec":raw.get("workspace_exec",False),"git_index":raw.get("git_index",False)}
+    if commit:raw["git_commit"]=True
     socket=raw["docker_socket"]
     if not isinstance(socket,str) or not Path(socket).expanduser().is_absolute() or "://" in socket:
         raise ValueError("Only an explicitly configured local Unix socket is supported")
@@ -262,7 +268,7 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
             if snapshot is None:
                 snapshot=root/"source"
                 materialize(project,candidate,snapshot,max_bytes=plan["max_snapshot_mb"]*1024*1024)
-                if plan["git_index"]:index=index_evidence(project,candidate)
+                if plan["git_index"]:index=index_evidence(project,candidate,include_commit=plan.get("git_commit",False))
             record={"key":key,**context,"check":check["name"],"status":"running","started_at":when,"finished_at":None}
             save_receipt(folder,key,record)
             name="kikiops-validation-"+uuid.uuid4().hex

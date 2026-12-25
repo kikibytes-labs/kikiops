@@ -1,5 +1,7 @@
 """Owner-approved local validation work and privacy-preserving reviewer evidence."""
 from __future__ import annotations
+from dataclasses import replace
+from pathlib import Path
 import json
 import math
 import re
@@ -7,6 +9,8 @@ import subprocess
 
 from .local_validation import private_plan_file, validate_plan, run_local, digest
 from .github import SHA
+from .proposal import check_scope
+from .store import Queue
 
 DIGEST=re.compile(r"^[a-f0-9]{64}$")
 LOCAL_STATUSES={"full_passed","targeted_passed","incomplete"}
@@ -101,6 +105,49 @@ def enqueue_validation(queue,config,project_name,candidate,base,approved_digest,
     return queue.enqueue(project_name,"reviewer",key,priority,"Local validation of "+candidate[:12],payload)
 
 
+def _correction_context(queue,config,project_name,author_task,regression_paths,preparation_digest,
+                        *,variant,max_object_mb):
+    # Imported here because correction's evidence owner also imports the runner.
+    from .correction import inspect_candidates
+    if variant not in ("regression","correction"):
+        raise ValueError("Choose the regression or correction candidate")
+    project=config.projects.get(project_name)
+    if not project or "reviewer" not in project.roles:
+        raise ValueError("Allowlisted reviewer project required")
+    regression_paths=check_scope(regression_paths)
+    receipt=inspect_candidates(queue,config,project,author_task,regression_paths,preparation_digest,
+                               max_object_mb=max_object_mb)
+    plan=project_plan(config,project)
+    if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
+        raise ValueError("Explicit validation plan and isolated host approval required")
+    binding={"author_task":author_task,"regression_paths":regression_paths,"preparation_digest":preparation_digest,
+             "variant":variant,"max_object_mb":max_object_mb}
+    payload={"kind":"local_validation","candidate":receipt[variant+"_candidate"],"base":receipt["base"],
+             "plan_digest":digest(plan),"targeted":variant=="regression","review_task":None,"retry_failed":False,
+             "project_binding":project_binding(project),"correction":binding}
+    return replace(project,path=Path(receipt["path"])),plan,payload
+
+
+def preview_correction_validation(queue,config,project_name,author_task,regression_paths,preparation_digest,
+                                  *,variant,max_object_mb=1024):
+    """Plan validation of a verified existing candidate; create no task or objects."""
+    project,plan,payload=_correction_context(queue,config,project_name,author_task,regression_paths,preparation_digest,
+                                           variant=variant,max_object_mb=max_object_mb)
+    return run_local(project,config.state,plan,payload["candidate"],payload["base"],targeted=payload["targeted"])
+
+
+def enqueue_correction_validation(queue,config,project_name,author_task,regression_paths,preparation_digest,
+                                  approved_plan_digest,*,variant="correction",max_object_mb=1024,priority="P1"):
+    if not config.local_validation_queue_enabled:raise ValueError("Queued local execution disabled")
+    project,plan,payload=_correction_context(queue,config,project_name,author_task,regression_paths,preparation_digest,
+                                           variant=variant,max_object_mb=max_object_mb)
+    preview=run_local(project,config.state,plan,payload["candidate"],payload["base"],targeted=payload["targeted"])
+    if not isinstance(approved_plan_digest,str) or approved_plan_digest!=preview["plan_digest"]:
+        raise ValueError("Approve the exact private plan digest from a fresh preview")
+    return queue.enqueue(project_name,"reviewer","local-validation:"+digest(payload),priority,
+                         "Local validation of "+payload["candidate"][:12],payload)
+
+
 def execute_queued(task,config,*,local=run_local):
     if not config.local_validation_queue_enabled:
         raise ValueError("Queued local execution disabled")
@@ -108,7 +155,8 @@ def execute_queued(task,config,*,local=run_local):
     if not project or task["role"]!="reviewer" or "reviewer" not in project.roles:
         raise ValueError("Local validation project/role not allowlisted")
     payload=json.loads(task["payload"])
-    if (set(payload)!={"kind","candidate","base","plan_digest","targeted","review_task","retry_failed","project_binding"}
+    fields={"kind","candidate","base","plan_digest","targeted","review_task","retry_failed","project_binding"}
+    if (not isinstance(payload,dict) or set(payload) not in (fields,fields|{"correction"})
             or payload["kind"]!="local_validation" or type(payload["targeted"]) is not bool
             or type(payload["retry_failed"]) is not bool
             or not isinstance(payload["candidate"],str) or not SHA.fullmatch(payload["candidate"])
@@ -117,7 +165,24 @@ def execute_queued(task,config,*,local=run_local):
         raise ValueError("Invalid owner-queued validation payload")
     if project_binding(project)!=payload["project_binding"]:
         raise ValueError("Approved local repository/checkout binding changed; queue fresh approval")
-    plan=project_plan(config,project)
+    if "correction" in payload:
+        binding=payload["correction"]
+        if (not isinstance(binding,dict) or set(binding)!={"author_task","regression_paths","preparation_digest","variant","max_object_mb"}
+                or not (config.state/"queue.sqlite").is_file()):
+            raise ValueError("Invalid queued correction binding")
+        queue=Queue(config.state)
+        try:
+            row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(task["id"],)).fetchone()
+            if (not row or row["status"]!="running" or row["project"]!=task["project"] or row["role"]!=task["role"]
+                    or json.loads(row["payload"])!=payload
+                    or row["dedupe"]!="local-validation:"+digest({**payload,"retry_failed":False})):
+                raise ValueError("Queued correction task changed or is not claimed")
+            project,plan,expected=_correction_context(queue,config,task["project"],**binding)
+            expected["retry_failed"]=payload["retry_failed"]
+            if payload!=expected:raise ValueError("Approved correction candidate binding changed")
+        finally:queue.close()
+    else:
+        plan=project_plan(config,project)
     if digest(plan)!=payload["plan_digest"]:
         raise ValueError("Approved private validation plan changed; queue fresh approval")
     if not plan["enabled"] or not plan["isolated_host_acknowledged"]:

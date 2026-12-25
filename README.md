@@ -418,6 +418,35 @@ python3 -m kikiops patch 1
 
 The controller persists an exact SHA-256-addressed patch outside the project, marks author work waiting for the owner, and atomically adds a separate reviewer task. It checks stale local base and tampering at review time. This is logical reviewer separation, **not separate authentication or independent merge authority**. No proposed code is executed, no tests are claimed, and no branch, PR or remote write occurs. The patch command displays the verified patch; it does not apply it. File path exclusions are conservative, not a secret detector or complete security policy.
 
+## Private correction candidates
+
+After an evidence-backed defect proposal has a separate, completed LOW-risk
+review without findings, prepare exact regression-only and corrected sibling
+commits in private state. Both have the approved base as their parent and carry
+identical regression-test bytes. The managed checkout is preserved, including
+uncommitted work.
+
+```sh
+python3 -m kikiops prepare-correction example 12 --regression-file tests/test_value.py
+python3 -m kikiops prepare-correction example 12 --regression-file tests/test_value.py \
+  --execute --approve-digest EXACT_PLAN_SHA256
+```
+
+The preview binds author/reviewer executions, current base, exact patch,
+regression paths and complete reachable-object inventory. Execution requires the
+same current digest and checks destination capacity before writing an intent.
+The explicit `--max-object-mb` bound defaults to 1024 MiB and may be set up to
+3072 MiB; the 200,000-object limit also applies. Partial, shallow, borrowed or
+corrupt history is refused. Preparation creates an isolated, verified object
+store without source configuration, hooks, remotes, alternates or hardlinks.
+When using a thin VM disk, separately verify capacity and reserve on its host.
+
+Completed preparation is verified before reuse. An interrupted preparation stays
+blocked for inspection and never retries automatically. This command executes
+no proposed code and grants no publication authority. Running the regression
+against both candidates, inspecting the actual failure, completing the full
+corrected-candidate validation and reviewing final integration remain required.
+
 ## Owner-gated draft publisher (disabled by default)
 
 Only for explicitly approved, private repositories. A separate reviewer task must complete with a LOW risk recommendation, and the author remains waiting for owner. The plan is generated locally, expires within 24 hours, and contains an exact patch. It is private source material.

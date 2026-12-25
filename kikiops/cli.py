@@ -87,6 +87,12 @@ def parser():
     defect.add_argument("--evidence",type=Path,required=True,help="Private evidence JSON file")
     defect.add_argument("--acknowledge-defect-proposal",action="store_true",required=True)
     defect.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2")
+    correction=sub.add_parser("prepare-correction",help="Preview or explicitly prepare private regression/correction commits; no tests or publication")
+    correction.add_argument("project");correction.add_argument("author_task",type=int)
+    correction.add_argument("--regression-file",action="append",required=True)
+    correction.add_argument("--max-object-mb",type=int,default=1024)
+    correction.add_argument("--execute",action="store_true")
+    correction.add_argument("--approve-digest")
     show=sub.add_parser("patch",help="Print exact verified local patch; no apply or publication")
     show.add_argument("task",type=int)
     draft=sub.add_parser("draft-plan",help="Prepare a private local exact-diff draft plan; no remote writes")
@@ -401,6 +407,17 @@ def main(argv=None):
                 from .integration import prepare_operation
                 result=prepare_operation(q,cfg,cfg.projects[a.project],a.ticket,a.revision,a.review_task)
                 print(json.dumps({"operation_id":result["operation_id"],"prepared":True,"sent":False}))
+            elif a.command=="prepare-correction":
+                from .correction import prepare_candidates
+                project=cfg.projects.get(a.project)
+                if not project:raise ValueError("Project not allowlisted")
+                if a.approve_digest and not a.execute:raise ValueError("Approval requires explicit execution")
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    result=prepare_candidates(q,cfg,project,a.author_task,a.regression_file,
+                        max_object_mb=a.max_object_mb,execute=a.execute,approved_digest=a.approve_digest)
+                finally:signal.signal(signal.SIGTERM,previous)
+                print(json.dumps(result,indent=2))
             elif a.command=="patch":
                 row=q.db.execute("SELECT project,result FROM tasks WHERE id=?",(a.task,)).fetchone()
                 if not row or not row["result"]:

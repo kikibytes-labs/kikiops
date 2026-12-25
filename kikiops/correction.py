@@ -1,0 +1,398 @@
+"""Prepare private exact-base regression/correction commits; never execute or publish."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+
+from . import proposal
+from .config import integer
+from .defects import validate_approval
+from .github import SHA
+from .host_security import storage_preflight
+from .integration import execution
+from .publisher import canonical, materialize_replacements, sha_blob
+from .runner import validate
+
+MAX_OBJECTS = 200_000
+MAX_METADATA = MAX_OBJECTS * 100
+GIT_SECONDS = 300
+MAX_PREPARED_OBJECTS = MAX_OBJECTS + 2 * proposal.MAX_FILES * 242 + 8
+STORE_CONFIG = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n\tfsync = all\n"
+IDENTITY = "KikiOps <kikiops@localhost> 946684800 +0000"
+
+
+def _git(root, *args, data=None, input_file=None, output=None, limit=MAX_METADATA):
+    """Fixed local Git operations, bounded streams and a killable process group."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent",
+           "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+    command = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "protocol.allow=never",
+               "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+               "-c", "core.compression=1", "-c", "core.fsync=all", "-C", str(root), *args]
+    result = bytearray(); sizes = {"stdout": 0, "stderr": 0}
+    with tempfile.TemporaryFile() as incoming:
+        if data is not None:incoming.write(data)
+        incoming.seek(0)
+        try:
+            process = subprocess.Popen(command, env=env, stdin=input_file or incoming,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True)
+            try:
+                deadline = time.monotonic() + GIT_SECONDS
+                with selectors.DefaultSelector() as streams:
+                    streams.register(process.stdout, selectors.EVENT_READ, "stdout")
+                    streams.register(process.stderr, selectors.EVENT_READ, "stderr")
+                    while streams.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:raise ValueError("Local Git preparation timed out")
+                        for key, _ in streams.select(min(remaining, 0.2)):
+                            chunk = os.read(key.fileobj.fileno(), 65536)
+                            if not chunk:
+                                streams.unregister(key.fileobj);continue
+                            kind = key.data; sizes[kind] += len(chunk)
+                            if sizes[kind] > (limit if kind == "stdout" else 65536):
+                                raise ValueError("Local Git preparation exceeded its output bound")
+                            if kind == "stdout":
+                                if output is None:result.extend(chunk)
+                                else:output.write(chunk)
+                code = process.wait(timeout=max(0.01, deadline-time.monotonic()))
+                if code:raise ValueError("Required local Git evidence unavailable or corrupt")
+            except BaseException:
+                cleanup_error = False
+                try:os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:pass
+                except OSError:cleanup_error = True
+                try:process.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):cleanup_error = True
+                if cleanup_error:
+                    raise ValueError("Local Git cleanup unconfirmed; inspection required") from None
+                raise
+            finally:
+                process.stdout.close();process.stderr.close()
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("Local Git preparation unavailable or timed out") from None
+    return bytes(result) if output is None else sizes["stdout"]
+
+
+def _base(project):
+    value = _git(project.path, "rev-parse", "--verify", "refs/heads/" + project.base + "^{commit}", limit=64).decode().strip()
+    if not SHA.fullmatch(value):raise ValueError("Exact local base required")
+    return value
+
+
+def _inventory(root, base, max_bytes):
+    if _git(root, "rev-parse", "--is-shallow-repository", limit=64).strip() != b"false":
+        raise ValueError("Complete non-shallow base history required")
+    paths = _git(root, "rev-parse", "--git-path", "objects", "--git-path", "info/grafts",
+                 "--git-path", "kikiops-index-only", limit=16000).splitlines()
+    if len(paths) != 3:raise ValueError("Local object storage unavailable")
+    objects, grafts, marker = [Path(os.fsdecode(p)) if Path(os.fsdecode(p)).is_absolute()
+                              else root/Path(os.fsdecode(p)) for p in paths]
+    if (grafts.exists() or grafts.is_symlink() or marker.exists() or marker.is_symlink()
+            or (objects/"info/alternates").exists() or (objects/"info/alternates").is_symlink()
+            or any((objects/"pack").glob("*.promisor"))):
+        raise ValueError("Borrowed, partial or index-only history cannot prepare candidates")
+    # --get-regexp returns 1 for no match; --list is bounded and values never escape.
+    settings = _git(root, "config", "--local", "--name-only", "--list", limit=64000).decode().splitlines()
+    if any(key.lower() == "extensions.partialclone" or
+           (key.lower().startswith("remote.") and key.lower().endswith(".promisor")) for key in settings):
+        raise ValueError("Partial clone history cannot prepare candidates")
+    raw = _git(root, "rev-list", "--objects", "--no-object-names", base, "--", limit=MAX_OBJECTS*41)
+    objects = raw.decode("ascii").splitlines()
+    if (not objects or len(objects)>MAX_OBJECTS or len(set(objects))!=len(objects)
+            or any(not SHA.fullmatch(oid) for oid in objects)):
+        raise ValueError("Reachable base object inventory exceeds bounds or is incomplete")
+    objects.sort(); request = "".join(oid+"\n" for oid in objects).encode("ascii")
+    rows = _git(root, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", data=request).splitlines()
+    if len(rows) != len(objects):raise ValueError("Incomplete reachable object metadata")
+    total = 0
+    for oid, row in zip(objects, rows):
+        parts = row.decode("ascii").split()
+        if (len(parts)!=3 or parts[0]!=oid or parts[1] not in ("commit","tree","blob","tag")
+                or not parts[2].isdigit()):
+            raise ValueError("Missing or invalid reachable object")
+        total += int(parts[2])
+        if total > max_bytes:raise ValueError("Reachable base objects exceed approved unpacked byte limit")
+    return {"count": len(objects), "unpacked_bytes": total,
+            "digest": proposal.digest(b"\n".join(rows)+b"\n")}, request
+
+
+def _evidence(queue, config, project, author_task, regression_paths):
+    if (config.projects.get(project.name)!=project or config.state.resolve()!=queue.state.resolve()
+            or project.defect_policy!="evidence_backed_proposals" or "reviewer" not in project.roles):
+        raise ValueError("Configured evidence-backed correction policy required")
+    regression_paths = proposal.check_scope(regression_paths)
+    with queue.transaction():
+        author, author_run = execution(queue, author_task)
+        payload = json.loads(author["payload"]); result = json.loads(author["result"])
+        manifest = result.get("proposal")
+        if (author["project"]!=project.name or author["role"]=="reviewer" or author["role"] not in project.roles
+                or author["status"]!="waiting_owner" or set(payload)!={"kind","head","paths","defect"}
+                or payload["kind"]!="defect_proposal" or not isinstance(manifest,dict)
+                or manifest.get("author_task")!=author_task or manifest.get("head")!=payload["head"]
+                or manifest.get("paths")!=proposal.check_scope(payload["paths"])
+                or manifest.get("defect")!=payload["defect"]):
+            raise ValueError("Exact completed defect author proposal required")
+        validate({key:value for key,value in result.items() if key!="proposal"})
+        approved = validate_approval(project.name,payload["head"],payload["paths"],payload["defect"])
+        if approved["role"]!=author["role"]:raise ValueError("Defect role changed")
+        key = "proposal-review:"+str(author_task)+":"+manifest["digest"]
+        review = queue.db.execute("SELECT id FROM tasks WHERE project=? AND dedupe=? AND role='reviewer'",
+                                  (project.name,key)).fetchone()
+        if not review:raise ValueError("Independent proposal review missing")
+        review, review_run = execution(queue,review["id"])
+        report = validate(json.loads(review["result"]))
+        if (review["status"]!="complete" or review["id"]==author_task or report["status"]!="complete"
+                or report["risk"]!="LOW" or report["findings"]
+                or author_run["id"]==review_run["id"] or author_run["finished"]>review_run["started"]
+                or json.loads(review["payload"])!={"kind":"proposal_review","proposal":manifest,"author_task":author_task}):
+            raise ValueError("Separate completed LOW review without findings required")
+        identity = {"controller_id":queue.control("controller_id"), "author_task":author_task,
+                    "author_execution":author_run["id"],"author_result_digest":author_run["result_digest"],
+                    "review_task":review["id"],"review_execution":review_run["id"],
+                    "review_result_digest":review_run["result_digest"]}
+    base = _base(project)
+    if base!=manifest["head"]:raise ValueError("Current base differs from approved defect")
+    patch = proposal.load_verified(config.state,manifest,project.name)
+    originals = proposal.read_scoped(project,base,manifest["paths"],_git)
+    if {name:proposal.digest(value.encode()) for name,value in originals.items()}!=manifest["originals"]:
+        raise ValueError("Exact proposal originals changed")
+    replacements = materialize_replacements(originals,patch)
+    changed = {item["path"] for item in replacements}
+    if not set(regression_paths)<changed:
+        raise ValueError("Nonempty changed regression subset and separate correction required")
+    plan = {"schema":1,"project":project.name,"repository":project.repository,"source":str(project.path.resolve()),
+            "base_branch":project.base,"base":base,**identity,"proposal_digest":manifest["digest"],
+            "manifest_digest":proposal.digest(canonical(manifest)),"regression_paths":regression_paths,
+            "replacements":{item["path"]:sha_blob(item["replacement"]) for item in replacements}}
+    return plan, replacements
+
+
+def _directory(path, *, create=False):
+    if create:path.mkdir(mode=0o700,exist_ok=True)
+    info=path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+        raise ValueError("Correction storage must be a private owned directory")
+
+
+def _read_bytes(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1
+                or info.st_mode&0o077 or info.st_size>32000):
+            raise ValueError("Invalid private correction record")
+        with os.fdopen(fd,"rb",closefd=False) as handle:return handle.read(32001)
+    finally:os.close(fd)
+
+
+def _read(path):
+    return json.loads(_read_bytes(path))
+
+
+def _fsync(path):
+    fd=os.open(path,os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def _write(path, data):
+    fd,name=tempfile.mkstemp(prefix=".correction-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as handle:
+            handle.write(data);handle.flush();os.fsync(handle.fileno())
+        os.replace(name,path);_fsync(path.parent)
+    finally:
+        if os.path.exists(name):os.unlink(name)
+
+
+def _save(path, value):
+    _write(path,canonical(value))
+
+
+@contextmanager
+def _lock(path):
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o077):
+            raise ValueError("Invalid correction operation lock")
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise ValueError("Correction preparation already in progress") from None
+        yield
+    finally:os.close(fd)
+
+
+def _import_base(source, store, base, inventory, objects, max_bytes):
+    _git(store.parent,"init","--bare","--template=",str(store),limit=16000)
+    _write(store/"config",STORE_CONFIG)
+    # Index the one bounded pack in place; --stdin would write a second copy.
+    staged_pack=store.parent/"base.pack";staged_index=store.parent/"base.idx"
+    fd=os.open(staged_pack,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w+b") as pack:
+        _git(source,"pack-objects","--stdout","--no-reuse-delta","--no-reuse-object","--window=0","--threads=1",
+             data=objects,output=pack,limit=max_bytes)
+        pack.flush();os.fsync(pack.fileno());pack.seek(-20,os.SEEK_END)
+        checksum=pack.read(20).hex()
+    _fsync(store.parent)
+    pack_hash=_git(store,"index-pack","--strict","-o",str(staged_index),str(staged_pack),limit=64).decode().strip()
+    if not SHA.fullmatch(pack_hash) or pack_hash!=checksum:
+        raise ValueError("Imported pack checksum differs from its validated identity")
+    _fsync(staged_index)
+    target=store/"objects/pack"/f"pack-{pack_hash}"
+    os.rename(staged_pack,target.with_suffix(".pack"))
+    os.rename(staged_index,target.with_suffix(".idx"))
+    _fsync(target.parent);_fsync(store.parent)
+    _git(store,"fsck","--full","--strict","--no-reflogs","--no-dangling",base)
+    copied,_=_inventory(store,base,max_bytes)
+    if copied!=inventory:raise ValueError("Imported base graph differs from approved inventory")
+
+
+def _commit(store, base, changes, label, plan_digest):
+    # The disposable bare repository alone owns this temporary index.
+    _git(store,"read-tree",base)
+    for item in changes:
+        oid=_git(store,"hash-object","-w","--stdin",data=item["replacement"].encode(),limit=64).decode().strip()
+        if oid!=sha_blob(item["replacement"]):raise ValueError("Replacement blob identity changed")
+        _git(store,"update-index","--add","--cacheinfo","100644,"+oid+","+item["path"],limit=64)
+    tree=_git(store,"write-tree",limit=64).decode().strip()
+    if not SHA.fullmatch(tree):raise ValueError("Invalid candidate tree")
+    content=(f"tree {tree}\nparent {base}\nauthor {IDENTITY}\ncommitter {IDENTITY}\n\n"
+             f"KikiOps {label} candidate {plan_digest}\n").encode()
+    oid=_git(store,"hash-object","-t","commit","-w","--stdin",data=content,limit=64).decode().strip()
+    if not SHA.fullmatch(oid):raise ValueError("Invalid candidate commit")
+    return oid,tree
+
+
+def _store_shape(store, plan):
+    _directory(store)
+    if _read_bytes(store/"config")!=STORE_CONFIG:
+        raise ValueError("Prepared Git configuration changed")
+    head=store/"HEAD"
+    info=head.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1
+            or info.st_size>300 or head.read_bytes()!=f"ref: refs/heads/{plan['base_branch']}\n".encode()):
+        raise ValueError("Prepared HEAD changed")
+    if set(path.name for path in store.iterdir())!={"HEAD","config","objects","refs"}:
+        raise ValueError("Unexpected prepared Git storage entries")
+    count=0
+    for root,dirs,files in os.walk(store,followlinks=False):
+        for name in dirs+files:
+            count+=1
+            if count>MAX_PREPARED_OBJECTS+1000:raise ValueError("Prepared storage file count exceeds bound")
+            info=(Path(root)/name).lstat()
+            if (info.st_uid!=os.getuid() or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                    or (stat.S_ISREG(info.st_mode) and info.st_nlink!=1)):
+                raise ValueError("Prepared storage contains borrowed or redirected objects")
+
+
+def _verify(store, plan, plan_digest, receipt):
+    _store_shape(store,plan)
+    fields={"schema","plan_digest","path","base","regression_candidate","regression_tree",
+            "correction_candidate","correction_tree","tests_executed","publication_authorized"}
+    if (not isinstance(receipt,dict) or set(receipt)!=fields or receipt["schema"]!=1
+            or receipt["plan_digest"]!=plan_digest or receipt["path"]!=str(store) or receipt["base"]!=plan["base"]
+            or receipt["tests_executed"] is not False or receipt["publication_authorized"] is not False
+            or any(not isinstance(receipt[key],str) or not SHA.fullmatch(receipt[key]) for key in
+                   ("regression_candidate","regression_tree","correction_candidate","correction_tree"))):
+        raise ValueError("Correction completion identity changed")
+    _git(store,"fsck","--full","--strict","--no-reflogs","--no-dangling",
+         receipt["regression_candidate"],receipt["correction_candidate"])
+    inventory,_=_inventory(store,plan["base"],plan["max_object_mb"]*1024*1024)
+    if inventory!=plan["objects"]:raise ValueError("Prepared base graph changed")
+    expected_refs={"refs/heads/"+plan["base_branch"]:plan["base"],
+                   "refs/kikiops/regression":receipt["regression_candidate"],
+                   "refs/kikiops/correction":receipt["correction_candidate"]}
+    refs=_git(store,"for-each-ref","--format=%(refname) %(objectname)",limit=16000).decode().splitlines()
+    if refs!=[name+" "+oid for name,oid in sorted(expected_refs.items())]:
+        raise ValueError("Prepared refs changed or acquired unauthorized entries")
+    reachable=set(_git(store,"rev-list","--objects","--no-object-names",receipt["regression_candidate"],
+                       receipt["correction_candidate"],"--",limit=MAX_PREPARED_OBJECTS*41).splitlines())
+    all_objects=_git(store,"cat-file","--batch-all-objects","--batch-check=%(objectname)",
+                     limit=MAX_PREPARED_OBJECTS*41).splitlines()
+    if len(all_objects)!=len(set(all_objects)) or set(all_objects)!=reachable:
+        raise ValueError("Prepared object inventory differs from the exact candidate graph")
+    for label in ("regression","correction"):
+        oid=receipt[label+"_candidate"];tree=receipt[label+"_tree"]
+        expected=(f"tree {tree}\nparent {plan['base']}\nauthor {IDENTITY}\ncommitter {IDENTITY}\n\n"
+                  f"KikiOps {label} candidate {plan_digest}\n").encode()
+        if _git(store,"cat-file","commit",oid,limit=16000)!=expected:
+            raise ValueError("Prepared candidate no longer matches its immutable commit")
+        changed=_git(store,"diff-tree","--no-commit-id","--name-only","--no-renames","-r","-z",
+                     plan["base"],oid,"--",limit=16000).decode().split("\0")[:-1]
+        names=plan["regression_paths"] if label=="regression" else sorted(plan["replacements"])
+        if changed!=names:raise ValueError("Prepared candidate changed paths outside its exact scope")
+        for name in names:
+            expected=f"100644 blob {plan['replacements'][name]}\t{name}\0".encode()
+            if _git(store,"ls-tree","-z",oid,"--",name,limit=1024)!=expected:
+                raise ValueError("Prepared regression or correction bytes changed")
+
+
+def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_object_mb=1024,
+                       execute=False,approved_digest=None):
+    """Preview exact immutable inputs, or prepare explicitly approved local-only siblings."""
+    integer(max_object_mb,1,3072,"max_object_mb")
+    if type(execute) is not bool:raise ValueError("Explicit execution boolean required")
+    try:
+        plan,replacements=_evidence(queue,config,project,author_task,regression_paths)
+        inventory,objects=_inventory(project.path,plan["base"],max_object_mb*1024*1024)
+        plan.update(max_object_mb=max_object_mb,max_objects=MAX_OBJECTS,objects=inventory)
+        plan_digest=proposal.digest(canonical(plan))
+        if not execute:return {"plan":plan,"plan_digest":plan_digest}
+        if approved_digest!=plan_digest:raise ValueError("Exact current candidate plan approval required")
+        state=queue.state.resolve();_directory(state)
+        if state==project.path.resolve() or project.path.resolve() in state.parents:
+            raise ValueError("Correction state cannot be in the managed checkout")
+        folder=state/"corrections";_directory(folder,create=True)
+        with _lock(folder/(plan_digest+".lock")):
+            operation=folder/plan_digest
+            if operation.exists() or operation.is_symlink():
+                _directory(operation)
+                intent=_read(operation/"intent.json")
+                if intent!={"schema":1,"plan":plan,"plan_digest":plan_digest}:
+                    raise ValueError("Correction preparation identity changed; inspection required")
+                receipt_path=operation/"receipt.json"
+                if not receipt_path.exists():raise ValueError("Interrupted or incomplete correction preparation; inspection required")
+                receipt=_read(receipt_path);_verify(operation/"objects.git",plan,plan_digest,receipt)
+                return receipt
+            # One pack, its worst-case v2 index and object-ID input, plus metadata.
+            # This observes this filesystem only; VM hosts need a separate reserve check.
+            storage_preflight(state,required_bytes=max_object_mb*1024*1024+inventory["count"]*81+1072+2*proposal.MAX_PATCH,
+                              allocation_units=inventory["count"]+32)
+            current,_=_evidence(queue,config,project,author_task,regression_paths)
+            if current!={k:v for k,v in plan.items() if k not in ("max_object_mb","max_objects","objects")}:
+                raise ValueError("Correction authorization changed before preparation")
+            operation.mkdir(mode=0o700);_fsync(folder)
+            _save(operation/"intent.json",{"schema":1,"plan":plan,"plan_digest":plan_digest})
+            store=operation/"objects.git"
+            _import_base(project.path,store,plan["base"],inventory,objects,max_object_mb*1024*1024)
+            store.chmod(0o700)
+            red,red_tree=_commit(store,plan["base"],[item for item in replacements if item["path"] in plan["regression_paths"]],"regression",plan_digest)
+            green,green_tree=_commit(store,plan["base"],replacements,"correction",plan_digest)
+            (store/"index").unlink()
+            _git(store,"symbolic-ref","HEAD","refs/heads/"+plan["base_branch"],limit=64)
+            for name,oid in (("refs/heads/"+plan["base_branch"],plan["base"]),
+                             ("refs/kikiops/regression",red),("refs/kikiops/correction",green)):
+                _git(store,"update-ref",name,oid,"0"*40,limit=64)
+            receipt={"schema":1,"plan_digest":plan_digest,"path":str(store),"base":plan["base"],
+                     "regression_candidate":red,"regression_tree":red_tree,
+                     "correction_candidate":green,"correction_tree":green_tree,
+                     "tests_executed":False,"publication_authorized":False}
+            _verify(store,plan,plan_digest,receipt)
+            current,_=_evidence(queue,config,project,author_task,regression_paths)
+            if current!={k:v for k,v in plan.items() if k not in ("max_object_mb","max_objects","objects")}:
+                raise ValueError("Correction authorization changed during preparation; inspection required")
+            _save(operation/"receipt.json",receipt)
+            return receipt
+    except (OSError,UnicodeError,json.JSONDecodeError):
+        raise ValueError("Correction storage or evidence unavailable; inspect privately before retry") from None

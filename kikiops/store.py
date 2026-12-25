@@ -56,6 +56,10 @@ class Queue:
           review_task_id INTEGER PRIMARY KEY, validation_task_id INTEGER NOT NULL,
           prior_result TEXT NOT NULL, created REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS correction_continuations (
+          author_task INTEGER PRIMARY KEY, approval TEXT NOT NULL, status TEXT NOT NULL,
+          result TEXT, updated REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS executions (
           id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, provider TEXT,
@@ -151,6 +155,15 @@ class Queue:
         with self.transaction():
             if self.control("recovery_pending")=="1" and not acknowledge_recovery:
                 raise ValueError("Inspect abandoned workers/containers and acknowledge recovery before resuming")
+            if acknowledge_recovery:
+                rows=self.db.execute("SELECT author_task,result FROM correction_continuations WHERE status='inspection_interrupted'").fetchall()
+                for row in rows:
+                    result=json.loads(row["result"]);status=result.pop("resume_status")
+                    if status not in ("enrolled","prepared","validating","preparing"):
+                        raise ValueError("Invalid interrupted correction inspection")
+                    self.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?",
+                                    (status,json.dumps(result),time.time(),row["author_task"]))
+                    self.event("correction_continuation","Inspection cleanup acknowledged; recheck exact approval",row["author_task"])
             self.control("recovery_pending","0")
             self.control("pause_reason","")
             self.control("paused","0")

@@ -93,6 +93,12 @@ def parser():
     correction.add_argument("--max-object-mb",type=int,default=1024)
     correction.add_argument("--execute",action="store_true")
     correction.add_argument("--approve-digest")
+    for command in ("correction-continuation-plan","enroll-correction-continuation"):
+        continuation=sub.add_parser(command,help="Approve one durable correction-to-local-validation handoff; no publication")
+        continuation.add_argument("project");continuation.add_argument("author_task",type=int)
+        continuation.add_argument("--regression-file",action="append",required=True)
+        continuation.add_argument("--max-object-mb",type=int,default=1024)
+        if command=="enroll-correction-continuation":continuation.add_argument("--approve-digest",required=True)
     for command in ("correction-validation-plan","queue-correction-validation"):
         candidate=sub.add_parser(command,help="Preview or queue approved validation of an existing private correction candidate")
         candidate.add_argument("project");candidate.add_argument("author_task",type=int)
@@ -420,6 +426,17 @@ def main(argv=None):
                 from .integration import prepare_operation
                 result=prepare_operation(q,cfg,cfg.projects[a.project],a.ticket,a.revision,a.review_task)
                 print(json.dumps({"operation_id":result["operation_id"],"prepared":True,"sent":False}))
+            elif a.command in ("correction-continuation-plan","enroll-correction-continuation"):
+                from .correction import continuation_plan,enroll_continuation
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    with controller_lock(cfg.state):
+                        result=continuation_plan(q,cfg,a.project,a.author_task,a.regression_file,max_object_mb=a.max_object_mb)
+                        if a.command=="enroll-correction-continuation":
+                            result={"enrolled":enroll_continuation(q,cfg,result["plan"],a.approve_digest),
+                                    "author_task":a.author_task,"publication_authorized":False}
+                finally:signal.signal(signal.SIGTERM,previous)
+                print(json.dumps(result,indent=2))
             elif a.command=="prepare-correction":
                 from .correction import prepare_candidates
                 project=cfg.projects.get(a.project)

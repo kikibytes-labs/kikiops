@@ -22,6 +22,10 @@ from .integration import execution
 from .publisher import canonical, materialize_replacements, sha_blob
 from .runner import validate
 
+class GitCleanupUnconfirmed(ValueError):
+    """An interrupted local Git process group still needs operator inspection."""
+
+
 MAX_OBJECTS = 200_000
 MAX_METADATA = MAX_OBJECTS * 100
 GIT_SECONDS = 300
@@ -75,7 +79,7 @@ def _git(root, *args, data=None, input_file=None, output=None, limit=MAX_METADAT
                 try:process.wait(timeout=10)
                 except (OSError, subprocess.TimeoutExpired):cleanup_error = True
                 if cleanup_error:
-                    raise ValueError("Local Git cleanup unconfirmed; inspection required") from None
+                    raise GitCleanupUnconfirmed("Local Git cleanup unconfirmed; inspection required") from None
                 raise
             finally:
                 process.stdout.close();process.stderr.close()
@@ -418,3 +422,180 @@ def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_o
             return receipt
     except (OSError,UnicodeError,json.JSONDecodeError):
         raise ValueError("Correction storage or evidence unavailable; inspect privately before retry") from None
+
+
+def continuation_plan(queue,config,project_name,author_task,regression_paths,*,max_object_mb=1024):
+    """Bind one operator-authorized author task to bounded local continuation."""
+    from .store import task_input_digest
+    from .validation_queue import project_plan,project_binding
+    integer(author_task,1,2**63-1,"author_task")
+    integer(max_object_mb,1,3072,"max_object_mb")
+    project=config.projects.get(project_name)
+    if (not project or project.defect_policy!="evidence_backed_proposals" or "reviewer" not in project.roles
+            or config.state.resolve()!=queue.state.resolve() or not config.local_validation_queue_enabled):
+        raise ValueError("Explicit correction policy and local validation queue required")
+    row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(author_task,)).fetchone()
+    if (not row or row["project"]!=project_name or row["role"]=="reviewer" or row["role"] not in project.roles
+            or row["status"] not in ("ready","running","waiting_owner")):
+        raise ValueError("Pending scoped correction author required")
+    payload=json.loads(row["payload"])
+    if set(payload)!={"kind","head","paths","defect"} or payload["kind"]!="defect_proposal":
+        raise ValueError("Explicit exact defect task required; notes are not correction authority")
+    approved=validate_approval(project.name,payload["head"],payload["paths"],payload["defect"])
+    paths=proposal.check_scope(regression_paths)
+    if approved["role"]!=row["role"] or not set(paths)<set(proposal.check_scope(payload["paths"])):
+        raise ValueError("Separate regression and correction scopes required")
+    if _base(project)!=payload["head"]:raise ValueError("Correction base changed")
+    plan=project_plan(config,project)
+    if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
+        raise ValueError("Explicit local validation plan and isolated host required")
+    value={"schema":1,"controller_id":queue.control("controller_id"),"project":project_name,
+           "project_binding":project_binding(project),"author_task":author_task,
+           "author_input_digest":task_input_digest(dict(row)),"regression_paths":paths,
+           "max_object_mb":max_object_mb,"validation_plan_digest":proposal.digest(canonical(plan))}
+    return {"plan":value,"plan_digest":proposal.digest(canonical(value))}
+
+
+def _current_continuation(queue,config,approved):
+    current=continuation_plan(queue,config,approved["project"],approved["author_task"],
+                             approved["regression_paths"],max_object_mb=approved["max_object_mb"])
+    if current["plan"]!=approved:raise ValueError("Correction continuation approval changed")
+    return config.projects[approved["project"]]
+
+
+def enroll_continuation(queue,config,plan,approved_digest):
+    """Explicit admission only: no candidates, model calls or test execution."""
+    if not isinstance(plan,dict) or proposal.digest(canonical(plan))!=approved_digest:
+        raise ValueError("Exact continuation digest approval required")
+    _current_continuation(queue,config,plan)
+    with queue.transaction():
+        _current_continuation(queue,config,plan)
+        row=queue.db.execute("SELECT approval FROM correction_continuations WHERE author_task=?",(plan["author_task"],)).fetchone()
+        if row:
+            if json.loads(row["approval"])!=plan:raise ValueError("Existing continuation approval cannot be replaced")
+            return False
+        queue.db.execute("INSERT INTO correction_continuations VALUES(?,?,'enrolled',NULL,?)",
+                         (plan["author_task"],canonical(plan).decode(),time.time()))
+        queue.event("continuation_enrolled","Exact correction-to-validation continuation approved",plan["author_task"])
+        return True
+
+
+def _continuation_state(queue,author_task,status,result):
+    with queue.transaction():
+        queue.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?",
+                         (status,canonical(result).decode(),time.time(),author_task))
+        queue.event("correction_continuation",status,author_task)
+
+
+def _review_pending(queue,author_task):
+    author=queue.db.execute("SELECT status,result FROM tasks WHERE id=?",(author_task,)).fetchone()
+    if author["status"] in ("ready","running"):return True
+    manifest=json.loads(author["result"] or "{}").get("proposal")
+    if not isinstance(manifest,dict):raise ValueError("Author produced no correction proposal")
+    key="proposal-review:"+str(author_task)+":"+manifest["digest"]
+    review=queue.db.execute("SELECT status FROM tasks WHERE dedupe=?",(key,)).fetchone()
+    if not review:raise ValueError("Independent review missing")
+    if review["status"] in ("ready","running"):return True
+    if review["status"]!="complete":raise ValueError("Independent review requires inspection")
+    return False
+
+
+def _continuation_job(queue,config,approved,result,variant):
+    from .validation_queue import _correction_context
+    from .local_validation import digest
+    _,_,expected=_correction_context(queue,config,approved["project"],approved["author_task"],
+        approved["regression_paths"],result["preparation_digest"],variant=variant,max_object_mb=approved["max_object_mb"])
+    row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(result[variant+"_task"],)).fetchone()
+    actual=json.loads(row["payload"]) if row else {}
+    # Explicit operator retry retains the original queue identity and authority.
+    if actual.get("retry_failed") is True:actual={**actual,"retry_failed":False}
+    if (not row or row["project"]!=approved["project"] or row["role"]!="reviewer"
+            or row["dedupe"]!="local-validation:"+digest(expected) or actual!=expected):
+        raise ValueError("Existing correction validation task differs from approved continuation")
+    return row
+
+
+def recover_continuations(queue,config):
+    """Reconcile interrupted inspection/preparation before ANY dispatch."""
+    rows=queue.db.execute("SELECT * FROM correction_continuations WHERE status IN ('inspecting','preparing')").fetchall()
+    for row in rows:
+        result=json.loads(row["result"] or "{}")
+        if row["status"]=="inspecting":
+            queue.pause("Interrupted correction inspection; verify process cleanup before resuming",recovery=True)
+            _continuation_state(queue,row["author_task"],"inspection_interrupted",result)
+            continue
+        # Recovery inspection also launches bounded Git processes. Journal it
+        # before reading source so a second crash cannot bypass cleanup.
+        _continuation_state(queue,row["author_task"],"inspecting",{**result,"resume_status":"preparing"})
+        try:
+            approved=json.loads(row["approval"])
+            project=_current_continuation(queue,config,approved)
+            inspect_candidates(queue,config,project,row["author_task"],approved["regression_paths"],
+                               result["preparation_digest"],max_object_mb=approved["max_object_mb"])
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError):
+            queue.pause("Interrupted correction preparation; verify process cleanup and private evidence",recovery=True)
+            _continuation_state(queue,row["author_task"],"blocked",{**result,"publication_authorized":False,
+                "summary":"Interrupted preparation requires inspection; no automatic retry"})
+        else:_continuation_state(queue,row["author_task"],"prepared",result)
+
+
+def advance_continuations(queue,config):
+    """Called only under the executing controller lock; never invokes a model."""
+    from .validation_queue import enqueue_correction_validation,project_plan,compact
+    recover_continuations(queue,config)
+    if not config.local_validation_queue_enabled or queue.control("paused")=="1":return
+    rows=queue.db.execute("SELECT * FROM correction_continuations WHERE status IN "
+        "('enrolled','prepared','validating') ORDER BY updated,author_task LIMIT 16").fetchall()
+    for row in rows:
+        approved=json.loads(row["approval"]);author_task=row["author_task"]
+        status=row["status"];result=json.loads(row["result"] or "{}")
+        # Rotate pending work without launching Git or repeatedly probing snapshots.
+        queue.db.execute("UPDATE correction_continuations SET updated=? WHERE author_task=?",(time.time(),author_task))
+        try:
+            project=config.projects.get(approved["project"])
+            if not project or project.defect_policy!="evidence_backed_proposals":
+                raise ValueError("Correction policy no longer enabled")
+            if status=="enrolled" and _review_pending(queue,author_task):continue
+            if status=="validating":
+                states=[queue.db.execute("SELECT status FROM tasks WHERE id=?",(result[v+"_task"],)).fetchone()
+                        for v in ("regression","correction")]
+                if any(r and r["status"] in ("ready","running") for r in states):continue
+            _continuation_state(queue,author_task,"inspecting",{**result,"resume_status":status})
+            project=_current_continuation(queue,config,approved)
+            args=(queue,config,project,author_task,approved["regression_paths"])
+            options={"max_object_mb":approved["max_object_mb"]}
+            if status=="enrolled":
+                preview=prepare_candidates(*args,**options)
+                result={"preparation_digest":preview["plan_digest"],"publication_authorized":False}
+                _continuation_state(queue,author_task,"preparing",result);status="preparing"
+                # Only this uninterrupted stack starts preparation. Recovery may
+                # inspect its receipt, never repeat an incomplete import.
+                prepare_candidates(*args,**options,execute=True,approved_digest=preview["plan_digest"])
+                status="prepared"
+                _continuation_state(queue,author_task,"inspecting",{**result,"resume_status":status})
+            if status=="prepared":
+                for variant in ("regression","correction"):
+                    _current_continuation(queue,config,approved)
+                    task,_=enqueue_correction_validation(queue,config,project.name,author_task,
+                        approved["regression_paths"],result["preparation_digest"],approved["validation_plan_digest"],
+                        variant=variant,max_object_mb=approved["max_object_mb"])
+                    result[variant+"_task"]=task
+                    _continuation_job(queue,config,approved,result,variant)
+                    _continuation_state(queue,author_task,"inspecting",{**result,"resume_status":status})
+                _continuation_state(queue,author_task,"validating",result)
+            elif status=="validating":
+                plan=project_plan(config,project)
+                for variant in ("regression","correction"):
+                    task=_continuation_job(queue,config,approved,result,variant)
+                    report=json.loads(task["result"] or "{}").get("local_validation")
+                    payload=json.loads(task["payload"])
+                    compact(report,plan,project,payload["candidate"],payload["base"],evidence_only=False)
+                # Finished means observations exist, not an expected assertion
+                # failure, passing correction, or permission to publish/merge.
+                _continuation_state(queue,author_task,"validation_finished",result)
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
+            if status=="preparing" or isinstance(error,GitCleanupUnconfirmed):
+                queue.pause("Correction preparation/inspection cleanup requires verification",recovery=True)
+            _continuation_state(queue,author_task,"blocked",{**result,"publication_authorized":False,
+                "summary":"Correction continuation requires private inspection; no automatic retry"})
+        if queue.control("paused")=="1":return

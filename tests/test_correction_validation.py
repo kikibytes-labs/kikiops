@@ -196,15 +196,19 @@ def inspection(*args,**kwargs):
         return correction._git(root,'rev-parse','HEAD')
 validation_queue.preview_correction_validation=inspection
 validation_queue.enqueue_correction_validation=inspection
-args=[command,'fixture','1','--regression-file','test.py',
- '--preparation-digest','1'*64,'--variant','correction']
+correction.continuation_plan=inspection
+args=[command,'fixture','1','--regression-file','test.py']
+if command in ('correction-validation-plan','queue-correction-validation'):
+ args+=['--preparation-digest','1'*64,'--variant','correction']
 if command=='queue-correction-validation':args+=['--approve-plan-digest','2'*64]
+if command=='enroll-correction-continuation':args+=['--approve-digest','2'*64]
 raise SystemExit(cli.main(args))
 '''
 
 class CorrectionCliCancellationTests(unittest.TestCase):
-    def test_sigterm_reaps_inspection_process_for_both_commands(self):
-        for command in ('correction-validation-plan','queue-correction-validation'):
+    def test_sigterm_reaps_inspection_process_for_all_commands(self):
+        for command in ('correction-validation-plan','queue-correction-validation',
+                        'correction-continuation-plan','enroll-correction-continuation'):
             with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);child_pid=None
                 process=subprocess.Popen([sys.executable,'-c',CLI_INSPECTION_CHILD,tmp,command],
@@ -226,5 +230,216 @@ class CorrectionCliCancellationTests(unittest.TestCase):
                     if child_pid:
                         try:os.killpg(child_pid,signal.SIGKILL)
                         except ProcessLookupError:pass
+
+class CorrectionContinuationTests(unittest.TestCase):
+    setUp=CorrectionValidationTests.setUp
+    git=CorrectionValidationTests.git
+    prepare=CorrectionValidationTests.prepare
+    execute=CorrectionValidationTests.execute
+    local=CorrectionValidationTests.local
+    run_task=CorrectionValidationTests.run_task
+
+    def enroll(self):
+        preview=correction.continuation_plan(self.q,self.cfg,'fixture',self.author,['test_core.py'])
+        return correction.enroll_continuation(self.q,self.cfg,preview['plan'],preview['plan_digest'])
+
+    def workflow(self):
+        return dict(self.q.db.execute('SELECT * FROM correction_continuations WHERE author_task=?',(self.author,)).fetchone())
+
+    def test_enrollment_is_exact_idempotent_and_does_not_execute(self):
+        before=self.q.db.execute('SELECT count(*) FROM tasks').fetchone()[0]
+        plan=correction.continuation_plan(self.q,self.cfg,'fixture',self.author,['test_core.py'])
+        with self.assertRaises(ValueError):
+            correction.enroll_continuation(self.q,self.cfg,plan['plan'],'f'*64)
+        with patch.object(correction,'prepare_candidates',side_effect=AssertionError('no preparation at enrollment')):
+            self.assertTrue(self.enroll())
+            self.assertFalse(self.enroll())
+        self.assertEqual(self.q.db.execute('SELECT count(*) FROM tasks').fetchone()[0],before)
+        self.assertEqual(self.q.local_usage_count(),0)
+
+    def test_controller_automatically_validates_both_candidates_without_model_capacity(self):
+        # Discard only the disposable fixture's preparatory objects, proving this
+        # controller performs the actual Git preparation before real subprocess tests.
+        import shutil
+        shutil.rmtree(Path(self.prepared['path']).parent)
+        self.enroll()
+        independent,_=self.q.enqueue('fixture','performance','independent','P0','Independent',{'kind':'manual'})
+        models=self.q.usage_count()
+        count,reason=drain(self.q,self.cfg,lambda _:self.fail('no model capacity'),live=True,local_runner=self.run_task)
+        self.assertEqual(count,2)
+        self.assertEqual(self.q.usage_count(),models)
+        self.assertEqual(self.q.local_usage_count(),2)
+        workflow=self.workflow()
+        self.assertEqual(workflow['status'],'validation_finished')
+        result=json.loads(workflow['result'])
+        self.assertFalse(result['publication_authorized'])
+        red=self.q.db.execute('SELECT result FROM tasks WHERE id=?',(result['regression_task'],)).fetchone()
+        green=self.q.db.execute('SELECT result FROM tasks WHERE id=?',(result['correction_task'],)).fetchone()
+        self.assertEqual(json.loads(red['result'])['local_validation']['checks'][0]['status'],'failed')
+        self.assertEqual(json.loads(green['result'])['local_validation']['status'],'full_passed')
+        self.assertEqual(self.q.db.execute('SELECT status FROM tasks WHERE id=?',(independent,)).fetchone()[0],'ready')
+        # Restart and repeat must not enqueue or execute completed local work.
+        state=self.q.state;self.q.close();self.q=Queue(state);self.addCleanup(self.q.close)
+        with patch.object(correction,'prepare_candidates',side_effect=AssertionError('completed continuation replayed')):
+            self.assertEqual(drain(self.q,self.cfg,lambda _:self.fail(),live=True,local_runner=self.run_task)[0],0)
+        self.assertEqual(self.q.local_usage_count(),2)
+
+    def test_pending_review_allows_independent_work_and_revoked_policy_blocks(self):
+        self.enroll()
+        self.q.db.execute("UPDATE tasks SET status='ready',result=NULL WHERE id=?",(self.reviewer,))
+        correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'enrolled')
+        self.assertEqual(self.q.local_ready_count(),0)
+        self.cfg=replace(self.cfg,projects={'fixture':replace(self.project,defect_policy='behavior_preserving')})
+        correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'blocked')
+        other,_=self.q.enqueue('fixture','performance','other','P0','Independent',{'kind':'manual'})
+        self.assertEqual(self.q.claim()['id'],other)
+
+    def test_changed_base_plan_or_author_never_prepares(self):
+        for mutation in ('base','plan','author'):
+            with self.subTest(mutation=mutation):
+                self.q.db.execute('DELETE FROM correction_continuations')
+                self.enroll()
+                if mutation=='base':self.git('commit','--allow-empty','-qm','Advance')
+                elif mutation=='plan':
+                    changed=dict(self.plan,environment_epoch='new');self.plan_path.write_text(json.dumps(changed))
+                else:self.q.db.execute("UPDATE tasks SET title='Changed' WHERE id=?",(self.author,))
+                with patch.object(correction,'prepare_candidates',side_effect=AssertionError('stale preparation')):
+                    correction.advance_continuations(self.q,self.cfg)
+                self.assertEqual(self.workflow()['status'],'blocked')
+                self.git('update-ref','refs/heads/main',self.base)
+                self.plan_path.write_text(json.dumps(self.plan))
+
+    def test_crash_after_preparation_reconciles_without_repreparing_or_duplicate_jobs(self):
+        self.enroll()
+        real=validation_queue.enqueue_correction_validation
+        seen=[]
+        def crash(*args,**kwargs):
+            result=real(*args,**kwargs);seen.append(result[0])
+            if len(seen)==1:raise KeyboardInterrupt()
+            return result
+        with patch.object(validation_queue,'enqueue_correction_validation',side_effect=crash),self.assertRaises(KeyboardInterrupt):
+            correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'inspecting')
+        state=self.q.state;self.q.close();self.q=Queue(state);self.addCleanup(self.q.close)
+        correction.recover_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'inspection_interrupted')
+        with self.assertRaises(ValueError):self.q.resume()
+        self.q.resume(acknowledge_recovery=True)
+        with patch.object(correction,'_import_base',side_effect=AssertionError('must reuse prepared objects')):
+            correction.advance_continuations(self.q,self.cfg)
+        result=json.loads(self.workflow()['result'])
+        self.assertEqual(result['regression_task'],seen[0])
+        self.assertEqual(self.q.local_ready_count(),2)
+        self.assertEqual(self.q.local_usage_count(),0)
+
+    def test_incomplete_preparation_pauses_without_replay(self):
+        self.enroll()
+        original=correction.prepare_candidates
+        def crash(*args,**kwargs):
+            if kwargs.get('execute'):raise KeyboardInterrupt()
+            return original(*args,**kwargs)
+        with patch.object(correction,'prepare_candidates',side_effect=crash),self.assertRaises(KeyboardInterrupt):
+            correction.advance_continuations(self.q,self.cfg)
+        # Remove the setup fixture's completion so the interrupted operation is unknown.
+        receipt=Path(self.prepared['path']).parent/'receipt.json';receipt.unlink()
+        with patch.object(correction,'_import_base',side_effect=AssertionError('no automatic preparation retry')):
+            correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'blocked')
+        self.assertEqual(self.q.control('recovery_pending'),'1')
+        self.assertEqual(self.q.local_ready_count(),0)
+
+    def test_different_enrollment_cannot_replace_existing_author_approval(self):
+        self.enroll()
+        preview=correction.continuation_plan(self.q,self.cfg,'fixture',self.author,['test_core.py'],max_object_mb=2)
+        with self.assertRaises(ValueError):
+            correction.enroll_continuation(self.q,self.cfg,preview['plan'],preview['plan_digest'])
+
+    def test_cli_preview_enroll_and_demo_never_execute(self):
+        from kikiops.cli import main
+        args=['fixture',str(self.author),'--regression-file','test_core.py']
+        with patch('kikiops.cli.load',return_value=self.cfg):
+            output=io.StringIO()
+            with redirect_stdout(output):self.assertEqual(main(['correction-continuation-plan']+args),0)
+            preview=json.loads(output.getvalue())
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(['enroll-correction-continuation']+args+['--approve-digest',preview['plan_digest']]),0)
+        with patch.object(correction,'prepare_candidates',side_effect=AssertionError('demo may not prepare')):
+            drain(self.q,self.cfg,lambda _:self.fail('no queued model tasks'))
+        self.assertEqual(self.workflow()['status'],'enrolled')
+
+    def test_completed_receipt_before_journal_update_is_recovered(self):
+        self.enroll()
+        original=correction.prepare_candidates
+        def crash(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if kwargs.get('execute'):raise KeyboardInterrupt()
+            return result
+        with patch.object(correction,'prepare_candidates',side_effect=crash),self.assertRaises(KeyboardInterrupt):
+            correction.advance_continuations(self.q,self.cfg)
+        with patch.object(correction,'_import_base',side_effect=AssertionError('no import replay')):
+            correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'validating')
+        self.assertNotEqual(self.q.control('paused'),'1')
+
+    def test_interrupted_preparation_blocks_model_even_if_local_lane_is_disabled(self):
+        self.enroll()
+        original=correction.prepare_candidates
+        def crash(*args,**kwargs):
+            if kwargs.get('execute'):raise KeyboardInterrupt()
+            return original(*args,**kwargs)
+        with patch.object(correction,'prepare_candidates',side_effect=crash),self.assertRaises(KeyboardInterrupt):
+            correction.advance_continuations(self.q,self.cfg)
+        self.cfg=replace(self.cfg,local_validation_queue_enabled=False,daily_max_jobs=10)
+        self.q.enqueue('fixture','performance','other','P0','Independent',{'kind':'manual'})
+        count,reason=drain(self.q,self.cfg,lambda _:self.fail('recovery must precede models'),live=True)
+        self.assertEqual((count,reason),(0,'paused'))
+        self.assertEqual(self.q.control('recovery_pending'),'1')
+
+    def test_partial_admission_rejects_changed_existing_payload(self):
+        self.enroll()
+        original=validation_queue.enqueue_correction_validation
+        def crash(*args,**kwargs):
+            task,new=original(*args,**kwargs)
+            row=self.q.db.execute('SELECT payload FROM tasks WHERE id=?',(task,)).fetchone()
+            payload=json.loads(row['payload']);payload['candidate']='f'*40
+            self.q.db.execute('UPDATE tasks SET payload=? WHERE id=?',(json.dumps(payload),task))
+            raise KeyboardInterrupt()
+        with patch.object(validation_queue,'enqueue_correction_validation',side_effect=crash),self.assertRaises(KeyboardInterrupt):
+            correction.advance_continuations(self.q,self.cfg)
+        correction.recover_continuations(self.q,self.cfg)
+        self.q.resume(acknowledge_recovery=True)
+        correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'blocked')
+        self.assertEqual(self.q.local_ready_count(),1)
+        self.assertEqual(self.q.local_usage_count(),0)
+
+    def test_pending_reviewer_completion_advances_in_the_same_controller(self):
+        report=json.loads(self.q.db.execute('SELECT result FROM tasks WHERE id=?',(self.reviewer,)).fetchone()[0])
+        self.q.db.execute("UPDATE tasks SET status='ready',result=NULL WHERE id=?",(self.reviewer,))
+        self.enroll();seen=[]
+        self.cfg=replace(self.cfg,daily_max_jobs=3)
+        def review(task):
+            seen.append(task['id']);self.assertEqual(self.workflow()['status'],'enrolled')
+            return report
+        processed,_=drain(self.q,self.cfg,review,live=True,local_runner=self.run_task)
+        self.assertEqual(seen,[self.reviewer]);self.assertEqual(processed,3)
+        self.assertEqual(self.workflow()['status'],'validation_finished')
+        self.assertEqual(self.q.local_usage_count(),2)
+        self.assertEqual(self.q.usage_count(),3)
+
+    def test_inspection_interruptions_require_cleanup_before_any_retry(self):
+        self.enroll()
+        with patch.object(correction,'_base',side_effect=KeyboardInterrupt()),self.assertRaises(KeyboardInterrupt):
+            correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'inspecting')
+        correction.recover_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'inspection_interrupted')
+        with self.assertRaises(ValueError):self.q.resume()
+        self.q.resume(acknowledge_recovery=True)
+        self.assertEqual(self.workflow()['status'],'enrolled')
+        correction.advance_continuations(self.q,self.cfg)
+        self.assertEqual(self.workflow()['status'],'validating')
 
 if __name__=='__main__':unittest.main()

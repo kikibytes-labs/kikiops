@@ -61,7 +61,13 @@ def sync(queue, project):
             raise ValueError("Unexpected or duplicate PR identity")
         seen.add(number)
         normalized.append(evidence)
+    # An enrolled correction already owns its validation and final review here.
+    owned={(r["number"],r["head"]) for r in queue.db.execute("""SELECT json_extract(p.result,'$.receipt.number') AS number,
+        json_extract(p.result,'$.receipt.head') AS head FROM correction_integrations i
+        JOIN correction_publications p ON p.author_task=i.author_task JOIN tasks t ON t.id=i.author_task
+        WHERE t.project=? AND p.status='published' AND i.status!='blocked'""",(project.name,))}
     for evidence in normalized:
+        if (evidence["number"],evidence["headRefOid"]) in owned:continue
         key = key_for(evidence)
         _,new = queue.enqueue(project.name,"reviewer",key,"P2",
                               f"Review PR #{evidence['number']}: {evidence['title']}",

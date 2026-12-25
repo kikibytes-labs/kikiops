@@ -35,6 +35,17 @@ def parser():
     broker=sub.add_parser("integrate-host",help="Process one enrolled VM operation through the private Mac merge journal")
     broker.add_argument("--broker-config",type=Path,required=True)
     broker.add_argument("--cancel",help="Explicitly cancel one confirmed unsent host claim; sent operations cannot be cancelled")
+    broker.add_argument("--mark-ready",metavar="OPERATION",help="Deliberately move one claimed, reviewed draft PR to ready; never merges")
+    auto=sub.add_parser("autopilot",help="Mac: run one engineering cycle under the standing rules, then update the readable log")
+    auto.add_argument("--autopilot-config",type=Path,required=True)
+    answer=auto.add_mutually_exclusive_group()
+    answer.add_argument("--approve",type=int,metavar="FINDING",help="Approve one finding that was held for you")
+    answer.add_argument("--decline",type=int,metavar="FINDING",help="Decline one finding that was held for you")
+    started=sub.add_parser("autopilot-session",help="VM: start one detached live session for the Mac")
+    started.add_argument("project")
+    moved=sub.add_parser("accept-base",help="VM: verify and fast-forward the managed base from a bounded pack on stdin")
+    moved.add_argument("project");moved.add_argument("--from",dest="old",required=True);moved.add_argument("--to",dest="new",required=True)
+    sub.add_parser("changes",help="Print the plain-English change log")
     bridge=sub.add_parser("integration-bridge",help="Fixed bounded local JSON protocol for the enrolled host broker")
     bridge.add_argument("project")
     review=sub.add_parser("queue-integration-review",help="Queue independent exact-candidate review after full local validation")
@@ -93,6 +104,15 @@ def parser():
     correction.add_argument("--max-object-mb",type=int,default=1024)
     correction.add_argument("--execute",action="store_true")
     correction.add_argument("--approve-digest")
+    for command in ("finding-correction-plan","enroll-finding-correction"):
+        fix=sub.add_parser(command,help="Bind one recorded finding to an operator-chosen correction scope; no model, test or remote writes")
+        fix.add_argument("project");fix.add_argument("source_task",type=int);fix.add_argument("finding",type=int,help="1-based position in the recorded findings")
+        fix.add_argument("role",choices=[r for r in ROLES if r!="reviewer"]);fix.add_argument("title",help="Operator-written title; never copied from the finding")
+        fix.add_argument("--file",action="append",required=True);fix.add_argument("--regression-file",action="append",required=True)
+        fix.add_argument("--base",required=True,help="Exact current local target SHA")
+        fix.add_argument("--evidence",type=Path,required=True,help="Private operator evidence JSON file")
+        fix.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P2");fix.add_argument("--max-object-mb",type=int,default=1024)
+        if command=="enroll-finding-correction":fix.add_argument("--approve-digest",required=True)
     for command in ("correction-continuation-plan","enroll-correction-continuation"):
         continuation=sub.add_parser(command,help="Approve one durable correction-to-local-validation handoff; no publication")
         continuation.add_argument("project");continuation.add_argument("author_task",type=int)
@@ -117,6 +137,10 @@ def parser():
         if command=="queue-correction-validation":
             candidate.add_argument("--approve-plan-digest",required=True)
             candidate.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P1")
+    for command in ("integration-continuation-plan","enroll-integration-continuation"):
+        integrate=sub.add_parser(command,help="Approve one published correction for the final integration lane; no remote writes")
+        integrate.add_argument("author_task",type=int);integrate.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P1")
+        if command=="enroll-integration-continuation":integrate.add_argument("--approve-digest",required=True)
     show=sub.add_parser("patch",help="Print exact verified local patch; no apply or publication")
     show.add_argument("task",type=int)
     draft=sub.add_parser("draft-plan",help="Prepare a private local exact-diff draft plan; no remote writes")
@@ -251,9 +275,13 @@ def main(argv=None):
     os.umask(0o077)
     a=parser().parse_args(argv)
     try:
+        if a.command=="autopilot":
+            from .autopilot import run as autopilot
+            print(json.dumps(autopilot(a.autopilot_config,approve=a.approve,decline=a.decline),indent=2));return 0
         if a.command=="integrate-host":
             from .merge_broker import run_host
-            print(json.dumps(run_host(a.broker_config,cancel=a.cancel)))
+            if a.cancel is not None and a.mark_ready is not None:raise ValueError("Choose one host operation")
+            print(json.dumps(run_host(a.broker_config,cancel=a.cancel,mark_ready=a.mark_ready)))
             return 0
         if a.command=="pilot":
             from .pilot import run, run_prepared
@@ -426,6 +454,16 @@ def main(argv=None):
                 key="proposal:"+hashlib.sha256(json.dumps([a.role,head,a.title,paths]).encode()).hexdigest()
                 i,new=q.enqueue(a.project,a.role,key,a.priority,a.title,{"kind":"proposal","head":head,"paths":paths})
                 print(f"Task {i}: {'queued' if new else 'already recorded'}")
+            elif a.command=="changes":
+                from .autonomy import markdown
+                print(markdown(q),end="")
+            elif a.command in ("autopilot-session","accept-base"):
+                from .autopilot import accept_base,start_session
+                project=cfg.projects.get(a.project)
+                if not project:raise ValueError("Project not allowlisted")
+                result=(start_session(q,cfg,Path(a.config).expanduser().absolute()) if a.command=="autopilot-session"
+                        else accept_base(q,cfg,project,a.old,a.new,sys.stdin.buffer))
+                print(json.dumps(result,sort_keys=True))
             elif a.command=="integration-bridge":
                 from .merge_broker import bridge_request
                 data=sys.stdin.buffer.read(20_001)
@@ -440,6 +478,23 @@ def main(argv=None):
                 from .integration import prepare_operation
                 result=prepare_operation(q,cfg,cfg.projects[a.project],a.ticket,a.revision,a.review_task)
                 print(json.dumps({"operation_id":result["operation_id"],"prepared":True,"sent":False}))
+            elif a.command in ("finding-correction-plan","enroll-finding-correction"):
+                from .defects import finding_plan,enroll_finding,load_evidence
+                scope={"role":a.role,"title":a.title,"paths":a.file,"regression_paths":a.regression_file,"head":a.base,
+                       "context":load_evidence(a.evidence,cfg),"severity":a.priority,"max_object_mb":a.max_object_mb}
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    with controller_lock(cfg.state):
+                        if a.command=="finding-correction-plan":
+                            result=finding_plan(q,cfg,a.project,a.source_task,a.finding,**scope)
+                        else:
+                            author,new=enroll_finding(q,cfg,a.approve_digest,a.project,a.source_task,a.finding,**scope)
+                            # A repeat may name work that was since withdrawn or blocked.
+                            state=q.db.execute("SELECT t.status AS author_status,c.status AS continuation_status FROM tasks t "
+                                "JOIN correction_continuations c ON c.author_task=t.id WHERE t.id=?",(author,)).fetchone()
+                            result={"author_task":author,"enrolled":new,**dict(state),"publication_authorized":False}
+                finally:signal.signal(signal.SIGTERM,previous)
+                print(json.dumps(result,indent=2))
             elif a.command in ("correction-continuation-plan","enroll-correction-continuation"):
                 from .correction import continuation_plan,enroll_continuation
                 previous=signal.signal(signal.SIGTERM,stop_signal)
@@ -463,6 +518,24 @@ def main(argv=None):
                             if a.command=="enroll-publication-continuation":
                                 result={"enrolled":enroll_publication(q,cfg,result["plan"],a.approve_digest),
                                         "author_task":a.author_task,"remote_writes":False}
+                finally:signal.signal(signal.SIGTERM,previous)
+                print(json.dumps(result,indent=2))
+            elif a.command in ("integration-continuation-plan","enroll-integration-continuation"):
+                from .correction import integration_plan,enroll_integration
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    with controller_lock(cfg.state):
+                        enrolled=q.db.execute("SELECT 1 FROM correction_integrations WHERE author_task=?",(a.author_task,)).fetchone()
+                        try:result=integration_plan(q,cfg,a.author_task,priority=a.priority)
+                        except ValueError as error:
+                            # Status matters most when the approval is no longer current.
+                            if a.command!="integration-continuation-plan" or not enrolled:raise
+                            result={"plan":None,"unavailable":str(error),"merge_authorized":False}
+                        if a.command=="enroll-integration-continuation":
+                            result={"enrolled":enroll_integration(q,cfg,result["plan"],a.approve_digest),"merge_authorized":False}
+                        row=q.db.execute("SELECT status,result FROM correction_integrations WHERE author_task=?",(a.author_task,)).fetchone()
+                        result.update(status=row["status"] if row else "not_enrolled",
+                                      summary=json.loads(row["result"] or "{}").get("summary") if row else None)
                 finally:signal.signal(signal.SIGTERM,previous)
                 print(json.dumps(result,indent=2))
             elif a.command=="prepare-correction":
@@ -527,7 +600,7 @@ def main(argv=None):
                     signal.signal(signal.SIGTERM,previous)
                 print(f"Dispatched {n} task(s); {why}")
             elif a.command=="pause":
-                q.pause("Operator requested pause after active task")
+                q.pause("Operator requested pause after active task",operator=True)
                 print("Paused new dispatch; active analysis is not cancelled")
             elif a.command=="resume":
                 with controller_lock(cfg.state):

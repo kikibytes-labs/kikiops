@@ -137,6 +137,28 @@ class RevisionTest(unittest.TestCase):
         self.assertNotIn("OPENAI_API_KEY",env)
         self.assertNotIn("GIT_CONFIG_COUNT",env)
 
+    def test_commit_read_is_bounded_and_brings_no_trees_files_or_history(self):
+        from kikiops import revisions
+        self.exec("config","uploadpack.allowFilter","true",cwd=self.repo)
+        self.exec("config","uploadpack.allowAnySHA1InWant","true",cwd=self.repo)
+        real=subprocess.Popen;stored=[]
+        def local(command,**kwargs):
+            # Same command and limits, with the one GitHub address replaced by the fixture.
+            command=[("file://"+str(self.repo)) if c.startswith("https://github.com/") else c.replace("protocol.https","protocol.file") for c in command]
+            stored.append(command);return real(command,**kwargs)
+        folder=self.root/"private";folder.mkdir()
+        with patch("kikiops.revisions.subprocess.Popen",side_effect=local):
+            raw=revisions.fetch_commits(folder,"example/example",[self.head,self.base],limit=4096)
+            for sha,data in zip((self.head,self.base),raw):
+                self.assertEqual(data,subprocess.check_output(["git","-C",str(self.repo),"cat-file","commit",sha]))
+            fetch_exact(folder/"kept.git","example/example",[self.head],commits_only=True)
+            kinds=subprocess.check_output(["git","-C",str(folder/"kept.git"),"cat-file","--batch-all-objects","--batch-check=%(objecttype)"]).split()
+            self.assertEqual(kinds,[b"commit"])
+            with self.assertRaisesRegex(ValueError,"bounded"):revisions.fetch_commits(folder,"example/example",[self.head],limit=10)
+            with patch("kikiops.revisions.MAX_COMMIT_PACK",16),self.assertRaises(RuntimeError):
+                revisions.fetch_commits(folder,"example/example",[self.head],limit=4096)
+        self.assertEqual([p.name for p in folder.iterdir()],["kept.git"])
+
     def test_config_requires_explicit_optional_read(self):
         cfg=self.root/"config.json"
         raw={"state":str(self.q.state),"projects":[{"name":"sample","path":str(self.local)}]}

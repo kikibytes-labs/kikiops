@@ -509,6 +509,29 @@ class NoHostedCIPublicationTests(PublisherFixture):
         self.assertEqual(self.go(api)["number"],12)
         self.assertEqual([p for m,p,_ in api.calls if m=="POST"],before)
 
+    def test_newer_base_never_strands_a_requested_pr(self):
+        api=NoHostedCIFake(lose="pr")
+        with self.assertRaises(RuntimeError):self.go(api)
+        api.stale=True;real=api.pr
+        # GitHub may already report the newer base on the PR itself.
+        api.pr=lambda:{**real(),"base":{**real()["base"],"sha":"e"*40}}
+        before=len(api.calls);self.assertEqual((self.go(api)["number"],self.go(api)["base"]),(12,BASE))
+        self.assertTrue(all(method=="GET" for method,_,_ in api.calls[before:]))
+
+    def test_requested_pr_a_person_changed_is_theirs_but_ready_is_fine(self):
+        from kikiops.publisher import TakenOver
+        api=NoHostedCIFake(lose="pr")
+        with self.assertRaises(RuntimeError):self.go(api)
+        real=api.pr
+        for change in ({"head":{**real()["head"],"sha":"e"*40}},{"state":"closed"},{"base":{**real()["base"],"ref":"other"}}):
+            api.pr=lambda:{**real(),**change}
+            with self.subTest(change),self.assertRaises(TakenOver) as caught:self.go(api)
+            self.assertEqual(caught.exception.number,12)
+        api.pr=lambda:{**real(),"head":{**real()["head"],"repo":{"id":7}}}
+        with self.assertRaises(ValueError) as caught:self.go(api)
+        self.assertNotIsInstance(caught.exception,TakenOver)
+        api.pr=lambda:{**real(),"draft":False};self.assertEqual(self.go(api)["number"],12)
+
     def test_recovery_cannot_change_workflow_policy(self):
         api=NoHostedCIFake(lose="ref")
         with self.assertRaises(RuntimeError):self.go(api)

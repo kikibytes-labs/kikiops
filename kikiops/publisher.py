@@ -23,6 +23,9 @@ HEX64=re.compile(r"^[0-9a-f]{64}$")
 BRANCH=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$")
 MAX_BUNDLE=400_000
 
+PR_BODY={False:"Owner-approved draft only. No test, merge, or release certification. Review actual diff and required CI independently.",
+         True:"KikiOps correction. A separate review accepted it, and its new test fails before the fix and passes after it. It stays a draft until the exact merge result is validated and reviewed again."}
+
 def canonical(obj):
     return json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
 
@@ -90,7 +93,9 @@ def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correctio
     project=config.projects.get(row["project"])
     if not project or not project.repository or not REPO.fullmatch(project.repository):
         raise ValueError("Draft target repository not configured")
-    if current_base(project)!=manifest["head"]:
+    from .correction import base_allowed
+    base=current_base(project)
+    if not base_allowed(queue,project,task_id,manifest,base):
         raise ValueError("Local base changed since proposal")
     key="proposal-review:"+str(task_id)+":"+manifest["digest"]
     reviewer=queue.db.execute("SELECT * FROM tasks WHERE project=? AND dedupe=? AND role='reviewer'",(row["project"],key)).fetchone()
@@ -100,22 +105,23 @@ def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correctio
     if payload!={"kind":"proposal_review","proposal":manifest,"author_task":task_id}:
         raise ValueError("Reviewer did not receive the exact proposal")
     report=validate(json.loads(reviewer["result"]))
-    if report["status"]!="complete" or report["risk"]!="LOW" or report["findings"]:
+    if (report["status"]!="complete" or report["risk"] not in (("LOW",) if correction is None else ("LOW","MEDIUM"))
+            or report["findings"]):
         raise ValueError("Only LOW review recommendations eligible for owner draft approval")
     raw=load_verified(config.state,manifest,row["project"])
     require_clear(raw)
-    originals=read_scoped(project,manifest["head"],manifest["paths"],git)
+    originals=read_scoped(project,base,manifest["paths"],git)
     if {p:digest(t.encode()) for p,t in originals.items()}!=manifest["originals"]:
         raise ValueError("Exact originals changed")
     changes=materialize_replacements(originals,raw)
-    plan={"format":1,"repository":project.repository,"base_branch":project.base,"base_sha":manifest["head"],
+    plan={"format":1,"repository":project.repository,"base_branch":project.base,"base_sha":base,
           "scope":manifest["paths"],"proposal_digest":manifest["digest"],"patch":raw.decode(),
           "author_task":task_id,"review_task":reviewer["id"],"review_digest":digest(canonical(report)),
-          "risk":"LOW","branch":f"kikiops/proposal-{task_id}-{manifest['digest'][:16]}",
+          "risk":report["risk"],"branch":f"kikiops/proposal-{task_id}-{manifest['digest'][:16]}"+("" if base==manifest["head"] else "-"+base[:12]),
           "files":changes,"expires_at":int(time.time() if now is None else now)+86400}
     if no_hosted_ci:
         from .integration import tree_entries, workflow_digest
-        plan.update(format=2, workflow_tree_digest=workflow_digest(tree_entries(project,manifest["head"])))
+        plan.update(format=2, workflow_tree_digest=workflow_digest(tree_entries(project,base)))
     if correction is not None:
         plan.update(format=3,correction=correction,expires_at=min(plan["expires_at"],correction["expires_at"]))
     return {"plan":plan,"plan_sha256":digest(canonical(plan))}
@@ -168,7 +174,9 @@ def _verified_bundle_identity(bundle,approved):
             raise ValueError("Invalid evidence digest")
     if any(type(plan[k]) is not int or plan[k]<1 for k in ("author_task","review_task")) or plan["author_task"]==plan["review_task"]:
         raise ValueError("Invalid task independence")
-    if plan["risk"]!="LOW" or plan["branch"]!=f"kikiops/proposal-{plan['author_task']}-{plan['proposal_digest'][:16]}" or plan["branch"]==plan["base_branch"]:
+    branch=f"kikiops/proposal-{plan['author_task']}-{plan['proposal_digest'][:16]}"
+    branches=(branch,branch+"-"+plan["base_sha"][:12]) if plan["format"]==3 else (branch,)
+    if plan["risk"] not in (("LOW","MEDIUM") if plan["format"]==3 else ("LOW",)) or plan["branch"] not in branches or plan["branch"]==plan["base_branch"]:
         raise ValueError("Invalid branch or risk")
     if type(plan["expires_at"]) is not int or plan["expires_at"]<=0:
         raise ValueError("Invalid draft approval expiry")
@@ -387,6 +395,9 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
         ref=api("GET","/git/ref/heads/"+quote(plan["base_branch"],safe="/"))
         if ref.get("object",{}).get("sha")!=plan["base_sha"]:
             raise ValueError("Remote base changed; new owner review required")
+    requested=record is not None and "pr" in record["steps"]
+    # Once the PR was requested only reads remain, so newer code on the base no longer matters.
+    if requested:return _reconcile_pr(plan,approved,repo_id,folder,journal,record,api)
     check_base()
     base=api("GET","/git/commits/"+plan["base_sha"])
     if base.get("sha")!=plan["base_sha"] or not SHA.fullmatch(base.get("tree",{}).get("sha","")):
@@ -489,24 +500,43 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
         raise ValueError("Created branch outcome uncertain; stop without retry")
     verified(ref_step,ref_identity)
 
-    pr_step=send("pr","/pulls",{"title":f"KikiOps scoped proposal #{plan['author_task']}","body":"Owner-approved draft only. No test, merge, or release certification. Review actual diff and required CI independently.","head":plan["branch"],"base":plan["base_branch"],"draft":True})
+    send("pr","/pulls",{"title":f"KikiOps scoped proposal #{plan['author_task']}","body":PR_BODY[plan["format"]==3],"head":plan["branch"],"base":plan["base_branch"],"draft":True})
+    return _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=plan["base_sha"])
+
+
+class TakenOver(ValueError):
+    """A person closed, merged, retargeted or pushed to this PR. It is theirs now."""
+    def __init__(self,number):
+        super().__init__(f"PR #{number} was changed by someone else")
+        self.number=number
+
+
+def _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=None):
+    """Find and verify the one requested PR. Reads GitHub only."""
+    steps=record["steps"];pr_step=steps["pr"]
+    if any(steps.get(name,{}).get("state")!="verified" for name in ("tree","commit","ref")):
+        raise ValueError("PR requested before its commit was verified; inspect without replay")
+    head=steps["commit"]["identity"]
     def pr_identity(pr):
         if (not isinstance(pr,dict) or type(pr.get("number")) is not int or pr["number"]<1
-                or pr.get("state")!="open" or pr.get("draft") is not True
-                or pr.get("head",{}).get("sha")!=head or pr.get("head",{}).get("ref")!=plan["branch"]
-                or pr.get("base",{}).get("sha")!=plan["base_sha"] or pr.get("base",{}).get("ref")!=plan["base_branch"]
+                or pr.get("head",{}).get("ref")!=plan["branch"]
                 or any(pr.get(side,{}).get("repo",{}).get("id")!=repo_id for side in ("head","base"))):
+            raise ValueError("Draft PR identity uncertain; inspect without retry")
+        exact=(pr.get("state")=="open" and pr.get("head",{}).get("sha")==head and pr.get("base",{}).get("ref")==plan["base_branch"])
+        # Straight after sending, anything unexpected is an error. Later, a person may have acted.
+        if base is None and not exact:raise TakenOver(pr["number"])
+        if not exact or base is not None and (pr.get("draft") is not True or pr.get("base",{}).get("sha")!=base):
             raise ValueError("Draft PR identity uncertain; inspect without retry")
         return pr["number"]
     number=pr_step["identity"]
     if number is None:
-        query="/pulls?state=all&head="+quote(plan["repository"].split("/")[0]+":"+plan["branch"],safe="")+"&base="+quote(plan["base_branch"],safe="")+"&per_page=100"
+        query="/pulls?state=all&head="+quote(plan["repository"].split("/")[0]+":"+plan["branch"],safe="")+"&per_page=100"
         matches=api("GET",query)
         if not isinstance(matches,list) or len(matches)!=1:raise ValueError("PR lookup absent or ambiguous; retain send intent")
         number=pr_identity(matches[0])
     pr=api("GET",f"/pulls/{number}")
     if pr_identity(pr)!=number:raise ValueError("Draft PR number changed")
-    verified(pr_step,number)
+    pr_step.update(state="verified",identity=number);_save_journal(journal,record)
     receipt={"state":"draft_created","plan_sha256":approved,"number":number,"head":head,"base":plan["base_sha"]}
     record["receipt"]=receipt;_save_journal(journal,record)
     _save_receipt(folder,approved,receipt)
@@ -601,15 +631,43 @@ def run_enrolled(path):
     state=outside_source(raw["state"])
     if state==path.resolve().parent or raw["project"]!=raw["enrollment"]["project"]:
         raise ValueError("Distinct host state and exact enrolled project required")
-    folder=private_directory(state);bridge=LimaBridge(raw)
-    saved=folder/(digest(canonical(raw["enrollment"]))+".export.json")
+    return publish_next(LimaBridge(raw),raw["enrollment"],private_directory(state),GhTransport())
+
+
+def never_requested(enrollment,folder,*,withdrawn,transport,now=None):
+    """Whether this publication ended without a PR. Uncertainty always answers no.
+
+    The journal is written before every request, so a missing PR step proves the
+    PR was never asked for. A lost PR response needs an expired approval, after
+    which nothing can be sent, and a complete lookup showing that none exists.
+    """
+    from .config import read_private
+    saved=folder/(digest(canonical(enrollment))+".export.json")
+    if not (saved.exists() or saved.is_symlink()):return withdrawn
+    envelope=json.loads(read_private(saved,MAX_BUNDLE+2000));plan=_enrolled_export(envelope,enrollment)
+    approved=envelope["bundle"]["plan_sha256"];repo_id=enrollment["repository_id"]
+    lane=digest(canonical({"repository_id":repo_id,"repository":plan["repository"].lower(),"branch":plan["branch"]}))
+    with _publication_lock(folder/(lane+".lock")):record=_journal(folder/(approved+".json"),plan,approved,repo_id)
+    expired=plan["expires_at"]<=(time.time() if now is None else now);steps=record["steps"] if record else {}
+    if "pr" not in steps:return withdrawn or expired or any(step["state"]=="intent" for step in steps.values())
+    # GitHub may list a PR some time after a request that timed out, so wait well past the last possible send.
+    if steps["pr"]["identity"] is not None or plan["expires_at"]+3600>(time.time() if now is None else now):return False
+    found=transport.request("GET","repos/"+plan["repository"]+"/pulls?state=all&head="+quote(plan["repository"].split("/")[0]+":"+plan["branch"],safe="")+"&per_page=100")
+    # One that a person already closed has ended too.
+    return isinstance(found,list) and all(isinstance(p,dict) and p.get("state")=="closed" and p.get("merged_at","") is None for p in found)
+
+
+def publish_next(bridge,enrollment,folder,transport):
+    """Publish one enrolled correction, or finish the same send after any interruption."""
+    from .config import read_private
+    saved=folder/(digest(canonical(enrollment))+".export.json")
     if saved.exists() or saved.is_symlink():
         envelope=json.loads(read_private(saved,MAX_BUNDLE+2000))
     else:
-        envelope=bridge.publication(raw["enrollment"]["author_task"])
-        _enrolled_export(envelope,raw["enrollment"])
+        envelope=bridge.publication(enrollment["author_task"])
+        _enrolled_export(envelope,enrollment)
         write_new(saved,canonical(envelope));_sync_directory(folder)
-    receipt=publish_enrolled(envelope,raw["enrollment"],vm=bridge,state=folder,transport=GhTransport())
-    if bridge.ack_publication(raw["enrollment"]["author_task"],raw["enrollment"]["approval_digest"],receipt)!=receipt:
+    receipt=publish_enrolled(envelope,enrollment,vm=bridge,state=folder,transport=transport)
+    if bridge.ack_publication(enrollment["author_task"],enrollment["approval_digest"],receipt)!=receipt:
         raise ValueError("VM publication acknowledgment differs; retain host journal")
     return receipt

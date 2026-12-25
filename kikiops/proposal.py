@@ -14,7 +14,7 @@ from .dependency_paths import classify as dependency_path
 
 MAX_FILE = 32_000
 MAX_PATCH = 80_000
-MAX_FILES = 5
+MAX_FILES = 10
 PATH = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,239}$")
 DENIED = {"node_modules","vendor","dist","build","infra","terraform","deploy","deployment","ci","secrets","credentials"}
 DENIED_NAMES = {"dockerfile","makefile","package.json","package-lock.json","pnpm-lock.yaml","yarn.lock","pubspec.yaml","pubspec.lock","pyproject.toml","requirements.txt","gemfile","gemfile.lock","cargo.toml","cargo.lock","pom.xml","build.gradle","gradle.properties","agents.md","security.md"}
@@ -41,7 +41,7 @@ def check_path(name):
 
 def check_scope(paths):
     if not isinstance(paths,(list,tuple)) or not 1<=len(paths)<=MAX_FILES:
-        raise ValueError("Specify one to five explicit files")
+        raise ValueError("Specify one to ten explicit files")
     clean=[check_path(p) for p in paths]
     if len(set(clean))!=len(clean):
         raise ValueError("Duplicate scope path")

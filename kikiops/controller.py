@@ -58,6 +58,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
         from .correction import recover_continuations
         recover_continuations(queue,config)
         queue.recover()
+        if live and queue.control("paused")!="1":
+            from .autonomy import retry_interrupted
+            retry_interrupted(queue,config)
         queue.heartbeat("starting")
         try:
             while background or processed<config.max_jobs:
@@ -72,10 +75,15 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         return stop("intake quota blocked")
                     next_sync=time.monotonic()+config.poll_seconds
                 if local_limit is not None and (live or local_only):
-                    from .correction import advance_continuations,advance_publications
+                    from .correction import advance_continuations,advance_publications,advance_integrations
+                    from .autonomy import advance_autonomy
                     advance_continuations(queue,config)
                     advance_publications(queue,config)
+                    advance_integrations(queue,config)
+                    progressed=live and advance_autonomy(queue,config)
                     if queue.control("paused")=="1":return stop("paused")
+                    # A newly enrolled stage may be ready at once; each stage is enrolled only once.
+                    if progressed:continue
                 task=queue.claim(config.daily_max_jobs if live else None,local_limit=local_limit,model_allowed=not local_only)
                 if task is None:
                     if queue.control("paused")=="1":
@@ -116,6 +124,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                             if payload.get("kind")=="integration_review":
                                 from .integration import validate_review
                                 report=validate_review(report)
+                            elif payload.get("kind")=="discovery":
+                                from .autonomy import validate_discovery
+                                report=validate_discovery(report)
                             else:report=validate(report)
                         queue.finish(task["id"],report["status"],report)
                 except (Pause,IntakeError,StorageUnavailable) as error:

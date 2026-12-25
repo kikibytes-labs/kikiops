@@ -1,6 +1,7 @@
 """Materialize exact regular Git blobs, not an export-filtered archive."""
 from __future__ import annotations
 import hashlib
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
@@ -14,6 +15,10 @@ from .privacy import require_clear
 
 MAX_FILES=MAX_SNAPSHOT_FILES
 MAX_COMMIT_BYTES=65536
+MAX_HISTORY_OBJECTS=200_000
+MAX_HISTORY_MB=4096
+HISTORY_LIMITS={"max_objects":MAX_HISTORY_OBJECTS,"max_pack_mb":MAX_HISTORY_MB,"max_unpacked_mb":MAX_HISTORY_MB}
+HISTORY_SUMMARY=("objects","unpacked_bytes","inventory_digest","pack_bytes","pack_sha256","pack_checksum")
 
 
 def git_read(project, args, *, data=None, stdout=subprocess.PIPE, timeout=60):
@@ -162,3 +167,45 @@ def index_evidence(project, candidate, *, include_commit=False):
         if len(raw)!=int(size):raise ValueError("Commit evidence size changed")
         evidence["commit"]=validate_commit_evidence(raw,candidate,tree)
     return evidence
+
+
+def validate_history_limits(value):
+    if not isinstance(value,dict) or set(value)!=set(HISTORY_LIMITS):
+        raise ValueError("Complete history requires explicit object, pack and unpacked limits")
+    for key,maximum in HISTORY_LIMITS.items():integer(value[key],1,maximum,key)
+    return dict(value)
+
+
+def pack_header(count):
+    return b"PACK"+(2).to_bytes(4,"big")+count.to_bytes(4,"big")
+
+
+def history_evidence(project, candidate, destination, limits):
+    """Pack exactly the candidate's complete reachable objects; never copy .git.
+
+    History is deliberately not credential-screened here: finding old secrets is
+    the consuming check's job. It crosses only into the no-network container.
+    """
+    # Imported here because correction's evidence owner also imports the runner.
+    from .correction import _git,_inventory
+    limits=validate_history_limits(limits)
+    if not SHA.fullmatch(candidate) or not local_objects(project,[candidate]):
+        raise ValueError("Exact local history candidate required")
+    # Refuses shallow, grafted, borrowed, partial and index-only repositories.
+    inventory,request=_inventory(project.path,candidate,limits["max_unpacked_mb"]*1024*1024,
+                                 max_objects=limits["max_objects"])
+    maximum=limits["max_pack_mb"]*1024*1024
+    # Undeltified zlib output is at most slightly larger than its input.
+    estimate=inventory["unpacked_bytes"]+inventory["unpacked_bytes"]//1000+64*inventory["count"]+32
+    storage_preflight(destination.parent,required_bytes=min(maximum,estimate),allocation_units=1)
+    fd=os.open(destination,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w+b") as pack:
+        size=_git(project.path,"pack-objects","--stdout","--no-reuse-delta","--no-reuse-object",
+                  "--window=0","--threads=1",data=request,output=pack,limit=maximum)
+        pack.flush();pack.seek(0)
+        if pack.read(12)!=pack_header(inventory["count"]):
+            raise ValueError("History pack differs from the reachable inventory")
+        pack.seek(-20,os.SEEK_END);checksum=pack.read(20).hex()
+        pack.seek(0);sha256=hashlib.file_digest(pack,"sha256").hexdigest()
+    return {"path":destination,"objects":inventory["count"],"unpacked_bytes":inventory["unpacked_bytes"],
+            "inventory_digest":inventory["digest"],"pack_bytes":size,"pack_sha256":sha256,"pack_checksum":checksum}

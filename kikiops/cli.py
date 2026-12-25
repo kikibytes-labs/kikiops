@@ -93,6 +93,16 @@ def parser():
     correction.add_argument("--max-object-mb",type=int,default=1024)
     correction.add_argument("--execute",action="store_true")
     correction.add_argument("--approve-digest")
+    for command in ("correction-validation-plan","queue-correction-validation"):
+        candidate=sub.add_parser(command,help="Preview or queue approved validation of an existing private correction candidate")
+        candidate.add_argument("project");candidate.add_argument("author_task",type=int)
+        candidate.add_argument("--regression-file",action="append",required=True)
+        candidate.add_argument("--preparation-digest",required=True)
+        candidate.add_argument("--variant",choices=["regression","correction"],required=True)
+        candidate.add_argument("--max-object-mb",type=int,default=1024)
+        if command=="queue-correction-validation":
+            candidate.add_argument("--approve-plan-digest",required=True)
+            candidate.add_argument("--priority",choices=["P0","P1","P2","P3"],default="P1")
     show=sub.add_parser("patch",help="Print exact verified local patch; no apply or publication")
     show.add_argument("task",type=int)
     draft=sub.add_parser("draft-plan",help="Prepare a private local exact-diff draft plan; no remote writes")
@@ -268,7 +278,7 @@ def main(argv=None):
                     "live_proposals":cfg.live_proposals,"defect_publication_authorized":False}
                     for p in cfg.projects.values()],"model_calls":0},indent=2));return 0
         if a.command=="provider-plan":
-            rows=[{"project":project.name,"role":role,"provider":name,"operator_opt_in":provider_authorized(cfg,name)}
+            rows=[{"project":project.name,"role":role,"provider":name,"model":cfg.providers[name].model if name in cfg.providers else None,"operator_opt_in":provider_authorized(cfg,name)}
                   for project in cfg.projects.values() for role in project.roles for name in [provider_for(project,role)]]
             print(json.dumps({"assignments":rows,"no_automatic_fallback":True,"model_calls":0,"live_host_verified":False},indent=2));return 0
         if a.command in ("validate-local","review-evidence","merge-readiness"):
@@ -418,6 +428,18 @@ def main(argv=None):
                         max_object_mb=a.max_object_mb,execute=a.execute,approved_digest=a.approve_digest)
                 finally:signal.signal(signal.SIGTERM,previous)
                 print(json.dumps(result,indent=2))
+            elif a.command in ("correction-validation-plan","queue-correction-validation"):
+                from .validation_queue import preview_correction_validation,enqueue_correction_validation
+                args=(q,cfg,a.project,a.author_task,a.regression_file,a.preparation_digest)
+                options={"variant":a.variant,"max_object_mb":a.max_object_mb}
+                previous=signal.signal(signal.SIGTERM,stop_signal)
+                try:
+                    if a.command=="correction-validation-plan":
+                        print(json.dumps(preview_correction_validation(*args,**options),indent=2))
+                    else:
+                        task,new=enqueue_correction_validation(*args,a.approve_plan_digest,priority=a.priority,**options)
+                        print(f"Local correction validation {task}: {'queued' if new else 'already recorded'}; no tests or model started")
+                finally:signal.signal(signal.SIGTERM,previous)
             elif a.command=="patch":
                 row=q.db.execute("SELECT project,result FROM tasks WHERE id=?",(a.task,)).fetchone()
                 if not row or not row["result"]:

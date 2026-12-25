@@ -447,6 +447,27 @@ no proposed code and grants no publication authority. Running the regression
 against both candidates, inspecting the actual failure, completing the full
 corrected-candidate validation and reviewing final integration remain required.
 
+Queue the prepared candidates through the existing per-project private validation
+plan and local allowance. First preview each variant, then approve its exact plan
+digest. Repeat with `--variant correction` for full corrected-candidate checks.
+
+```sh
+python3 -m kikiops correction-validation-plan example 12 --regression-file tests/test_value.py \
+  --preparation-digest EXACT_PREPARATION_SHA256 --variant regression
+python3 -m kikiops queue-correction-validation example 12 --regression-file tests/test_value.py \
+  --preparation-digest EXACT_PREPARATION_SHA256 --variant regression --approve-plan-digest EXACT_PLAN_SHA256
+python3 -m kikiops run-validation-queue --execute
+```
+
+Regression checks use conservative targeted selection; the corrected candidate
+always uses the full configured plan. Admission and dispatch revalidate the exact
+prepared store, original project binding, author/reviewer evidence, base, scope
+and private plan. Neither can create missing candidates or redirect validation to
+an arbitrary checkout. Queue state and local usage survive restart, while model
+reservations are unchanged. A failed check is evidence to inspect, not proof that
+the intended assertion failed; independent review of the actual failure and final
+integration evidence is still required.
+
 ## Owner-gated draft publisher (disabled by default)
 
 Only for explicitly approved, private repositories. A separate reviewer task must complete with a LOW risk recommendation, and the author remains waiting for owner. The plan is generated locally, expires within 24 hours, and contains an exact patch. It is private source material.

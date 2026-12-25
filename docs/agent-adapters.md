@@ -34,6 +34,19 @@ Set policies separately at the top level. Safe example (disabled):
 }
 ```
 
+To pin a Claude version, add `"model": "claude-opus-5-6"` to its provider
+policy. Use a full model ID; aliases such as `opus` can change versions. The
+adapter passes the exact ID and rejects results whose model-usage metadata is
+missing or names another model. This does not prove entitlement or refund a
+failed call. Without a pin, the existing provider default remains in use.
+Provider-plan shows the selected pin without calling a model.
+
+Claude calls disable fast mode and request no access fallback, flag-triggered
+model switching, configured fallback chain, or CLI self-update. Managed policy
+must still be checked on the intended host. A model mismatch pauses work with
+its reservation retained. See [Claude model configuration](https://code.claude.com/docs/en/model-config)
+and [fast-mode settings](https://code.claude.com/docs/en/settings-reference#fastmode).
+
 The CLI can display private mappings and opt-in state without model invocation:
 
 ```sh

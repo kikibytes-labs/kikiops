@@ -30,8 +30,12 @@ assert "CLAUDE_CONFIG_DIR" not in os.environ
 assert "GH_TOKEN" not in os.environ
 assert os.environ["CLAUDE_CODE_MAX_RETRIES"]=="0"
 if args==["--help"]:
-    print(" ".join(FLAGS if mode!="missing-flags" else ["--print"]))
-    sys.exit(0)
+    visible=FLAGS if mode!="missing-flags" else ["--print"]
+    if mode in ("hidden-turns","unknown-turns"):visible=[f for f in visible if f!="--max-turns"]
+    print(" ".join(visible));sys.exit(0)
+if args==["--max-turns","kikiops-invalid"]:
+    print("error: option '--max-turns <turns>' argument 'kikiops-invalid' is invalid. must be a number" if mode=="hidden-turns" else "error: unknown option '--max-turns'",file=sys.stderr)
+    sys.exit(1)
 if args==["auth","status"]:
     auth={"loggedIn":True,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}
     if mode=="api-key":auth["authMethod"]="api_key"
@@ -40,6 +44,13 @@ if args==["auth","status"]:
     if mode=="unknown-plan":auth["subscriptionType"]="unknown"
     print(json.dumps(auth));sys.exit(0)
 path.joinpath("claude-called").touch()
+if mode in ("pinned","wrong-model","missing-model"):
+    assert args[args.index("--model")+1]=="claude-opus-5-6"
+    assert os.environ["CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK"]=="1"
+    assert os.environ["CLAUDE_CODE_DISABLE_FAST_MODE"]=="1"
+    settings=json.loads(args[args.index("--settings")+1])
+    assert settings["switchModelsOnFlag"] is False and settings["fallbackModel"]==[]
+    path.joinpath("selected-model").write_text(args[args.index("--model")+1])
 assert "--restricted" in args and "--bare" not in args
 assert "--dangerously-skip-permissions" not in args
 assert args[args.index("--tools")+1]=="Read,Glob,Grep"
@@ -47,7 +58,7 @@ assert args[args.index("--allowedTools")+1]=="Read,Glob,Grep"
 assert args[args.index("--disallowedTools")+1]=="mcp__*"
 assert json.loads(args[args.index("--mcp-config")+1])=={"mcpServers":{}}
 assert args[args.index("--permission-mode")+1]=="dontAsk"
-assert args[args.index("--settings")+1]=='{"disableAllHooks":true}'
+assert json.loads(args[args.index("--settings")+1])=={"disableAllHooks":True,"switchModelsOnFlag":False,"fallbackModel":[],"fastMode":False}
 assert args[args.index("--max-turns")+1]=="4"
 assert "--no-session-persistence" in args and "--no-chrome" in args and "--strict-mcp-config" in args
 assert pathlib.Path.cwd().name=="source"
@@ -67,6 +78,8 @@ if "changes" in schema["properties"]:
 if mode=="invalid-risk":result["risk"]="SAFE"
 envelope={"type":"result","subtype":"success","is_error":False,"structured_output":result,
           "session_id":"synthetic-private-session","result":"synthetic-private-raw-text"}
+if mode in ("pinned","wrong-model"):
+    envelope["modelUsage"]={"claude-opus-5-6" if mode=="pinned" else "claude-sonnet-5-5":{"inputTokens":1,"outputTokens":1}}
 if mode=="error-envelope":envelope["is_error"]=True
 if mode=="missing-output":envelope.pop("structured_output")
 print(json.dumps(envelope))
@@ -277,6 +290,51 @@ class ProviderTests(unittest.TestCase):
         cfg.write_text(json.dumps(raw))
         with self.assertRaises(ValueError):load(cfg)
         with self.assertRaises(ValueError):resolve_adapter("untrusted-shell")
+
+    def test_hidden_turn_limit_requires_real_local_parser_rejection(self):
+        from kikiops.providers import claude_flags_available
+        for mode,expected in (('hidden-turns',True),('unknown-turns',False)):
+            self.mode(mode)
+            self.assertEqual(claude_flags_available(cwd=self.root),expected)
+            self.assertFalse((self.bin/'claude-called').exists())
+
+    def test_exact_claude_model_policy_and_preview(self):
+        from kikiops.config import provider_policies
+        from kikiops.cli import main
+        from contextlib import redirect_stdout
+        import io
+        policy=provider_policies({'claude':{'model':'claude-opus-5-6'}})['claude']
+        self.assertEqual(policy.model,'claude-opus-5-6')
+        self.assertFalse(policy.allow_existing_subscription)
+        for model in ('opus','default','--unsafe','claude-opus-5-6; shell','claude-opus-5-6[1m]',True,{}):
+            with self.subTest(model=model),self.assertRaises(ValueError):
+                provider_policies({'claude':{'model':model}})
+        with self.assertRaises(ValueError):provider_policies({'codex':{'model':'claude-opus-5-6'}})
+        cfg=replace(self.cfg,providers={'claude':replace(self.cfg.providers['claude'],model='claude-opus-5-6')})
+        out=io.StringIO()
+        with patch('kikiops.cli.load',return_value=cfg),redirect_stdout(out):self.assertEqual(main(['provider-plan']),0)
+        report=json.loads(out.getvalue());row=next(r for r in report['assignments'] if r['role']=='correctness')
+        self.assertEqual(row['model'],'claude-opus-5-6');self.assertEqual(report['model_calls'],0)
+
+    def test_exact_model_transport_accepts_only_matching_usage_metadata(self):
+        cfg=replace(self.cfg,providers={'claude':replace(self.cfg.providers['claude'],model='claude-opus-5-6')})
+        for mode in ('pinned','wrong-model','missing-model'):
+            self.mode(mode);self.enqueue('correctness',mode);task=self.q.claim()
+            if mode=='pinned':
+                result=run_analysis(task,cfg);self.assertEqual(result['summary'],'Claude fixture only')
+                self.assertNotIn('modelUsage',result)
+            else:
+                with self.assertRaises(Pause):run_analysis(task,cfg)
+            self.assertEqual((self.bin/'selected-model').read_text(),'claude-opus-5-6')
+        self.assertFalse((self.bin/'codex-called').exists())
+
+    def test_wrong_model_pauses_without_refunding_or_dispatching_reviewer(self):
+        cfg=replace(self.cfg,providers={'claude':replace(self.cfg.providers['claude'],model='claude-opus-5-6')})
+        self.mode('wrong-model');self.enqueue('correctness','pinned');self.enqueue('reviewer','independent')
+        self.assertEqual(drain(self.q,cfg,lambda task:run_analysis(task,cfg),live=True),(1,'paused'))
+        self.assertEqual(self.q.usage_count(),1)
+        self.assertEqual(self.q.snapshot()['counts'],{'interrupted':1,'ready':1})
+        self.assertFalse((self.bin/'codex-called').exists())
 
     def test_claude_proposes_only_via_existing_patch_and_codex_review(self):
         project=replace(self.project,role_providers={"maintenance":"claude"})

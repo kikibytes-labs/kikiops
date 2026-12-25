@@ -338,6 +338,35 @@ def _verify(store, plan, plan_digest, receipt):
                 raise ValueError("Prepared regression or correction bytes changed")
 
 
+def _completed(operation,plan,plan_digest):
+    _directory(operation)
+    if _read(operation/"intent.json")!={"schema":1,"plan":plan,"plan_digest":plan_digest}:
+        raise ValueError("Correction preparation identity changed; inspection required")
+    receipt_path=operation/"receipt.json"
+    if not receipt_path.exists():raise ValueError("Interrupted or incomplete correction preparation; inspection required")
+    receipt=_read(receipt_path);_verify(operation/"objects.git",plan,plan_digest,receipt)
+    return receipt
+
+
+def inspect_candidates(queue,config,project,author_task,regression_paths,preparation_digest,*,max_object_mb=1024):
+    """Verify an existing completion without claiming or preparing any operation."""
+    preview=prepare_candidates(queue,config,project,author_task,regression_paths,max_object_mb=max_object_mb)
+    plan=preview["plan"];plan_digest=preview["plan_digest"]
+    if preparation_digest!=plan_digest:raise ValueError("Exact current correction preparation required")
+    try:
+        state=queue.state.resolve();_directory(state)
+        if state==project.path.resolve() or project.path.resolve() in state.parents:
+            raise ValueError("Correction state cannot be in the managed checkout")
+        folder=state/"corrections";_directory(folder)
+        receipt=_completed(folder/plan_digest,plan,plan_digest)
+        current,_=_evidence(queue,config,project,author_task,regression_paths)
+        if current!={k:v for k,v in plan.items() if k not in ("max_object_mb","max_objects","objects")}:
+            raise ValueError("Correction authorization changed during inspection")
+        return receipt
+    except (OSError,UnicodeError,json.JSONDecodeError):
+        raise ValueError("Completed correction evidence unavailable; inspect privately") from None
+
+
 def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_object_mb=1024,
                        execute=False,approved_digest=None):
     """Preview exact immutable inputs, or prepare explicitly approved local-only siblings."""
@@ -357,14 +386,7 @@ def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_o
         with _lock(folder/(plan_digest+".lock")):
             operation=folder/plan_digest
             if operation.exists() or operation.is_symlink():
-                _directory(operation)
-                intent=_read(operation/"intent.json")
-                if intent!={"schema":1,"plan":plan,"plan_digest":plan_digest}:
-                    raise ValueError("Correction preparation identity changed; inspection required")
-                receipt_path=operation/"receipt.json"
-                if not receipt_path.exists():raise ValueError("Interrupted or incomplete correction preparation; inspection required")
-                receipt=_read(receipt_path);_verify(operation/"objects.git",plan,plan_digest,receipt)
-                return receipt
+                return _completed(operation,plan,plan_digest)
             # One pack, its worst-case v2 index and object-ID input, plus metadata.
             # This observes this filesystem only; VM hosts need a separate reserve check.
             storage_preflight(state,required_bytes=max_object_mb*1024*1024+inventory["count"]*81+1072+2*proposal.MAX_PATCH,

@@ -220,14 +220,16 @@ def invoke_codex(config,root,tree,schema,prompt):
 # back to ordinary print mode or bare mode (which uses API billing).
 CLAUDE_FLAGS=("--print","--restricted","--tools","--allowedTools","--disallowedTools","--strict-mcp-config",
               "--mcp-config","--no-session-persistence","--no-chrome","--disable-slash-commands",
-              "--setting-sources","--settings","--permission-mode","--max-turns","--json-schema","--output-format")
+              "--setting-sources","--settings","--permission-mode","--max-turns","--json-schema","--output-format","--model")
 CLAUDE_SUBSCRIPTIONS={"pro","max","ultra","team","enterprise"}
 
 def claude_env():
     # Strip API keys, gateway/cloud variables, custom executable auth helpers,
     # config-home overrides, and every inherited provider setting.
     keys=("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL","TERM")
-    return {k:os.environ[k] for k in keys if k in os.environ} | {"CLAUDE_CODE_MAX_RETRIES":"0"}
+    return {k:os.environ[k] for k in keys if k in os.environ} | {
+        "CLAUDE_CODE_MAX_RETRIES":"0","CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK":"1",
+        "CLAUDE_CODE_DISABLE_FAST_MODE":"1","DISABLE_AUTOUPDATER":"1"}
 
 def claude_auth_check(*,cwd=None):
     try:
@@ -246,7 +248,17 @@ def claude_flags_available(*,cwd=None):
         code,stdout,_=_read_cli(["claude","--help"],cwd=cwd,env=claude_env())
     except (OSError,subprocess.TimeoutExpired):
         return False
-    return code==0 and all(flag in stdout.decode(errors="replace") for flag in CLAUDE_FLAGS)
+    if code!=0:return False
+    missing=[flag for flag in CLAUDE_FLAGS if flag not in stdout.decode(errors="replace")]
+    if not missing:return True
+    if missing!=["--max-turns"]:return False
+    # Recent CLIs hide this documented option from help. Require its actual
+    # parser to reject a non-number before authentication or model execution.
+    try:
+        code,_,stderr=_read_cli(["claude","--max-turns","kikiops-invalid"],cwd=cwd,env=claude_env())
+    except (OSError,subprocess.TimeoutExpired):return False
+    return code==1 and stderr.decode(errors="replace").strip()==(
+        "error: option '--max-turns <turns>' argument 'kikiops-invalid' is invalid. must be a number")
 
 def invoke_claude(config,root,tree,schema,prompt):
     """Restricted, read-only Claude Code adapter; tested only with offline fixtures.
@@ -265,8 +277,9 @@ def invoke_claude(config,root,tree,schema,prompt):
     cmd=["claude","--print","--restricted","--tools","Read,Glob,Grep","--allowedTools","Read,Glob,Grep",
          "--disallowedTools","mcp__*","--strict-mcp-config","--mcp-config",'{"mcpServers":{}}',
          "--no-session-persistence","--no-chrome","--disable-slash-commands","--setting-sources","",
-         "--settings",'{"disableAllHooks":true}',"--permission-mode","dontAsk",
+         "--settings",'{"disableAllHooks":true,"switchModelsOnFlag":false,"fallbackModel":[],"fastMode":false}',"--permission-mode","dontAsk",
          "--max-turns",str(policy.max_turns),"--output-format","json","--json-schema",json.dumps(schema)]
+    if policy.model is not None:cmd += ["--model",policy.model]
     # Never pass source or prompt text in command arguments. Work only on the
     # disposable committed source snapshot and deny connector/execution tools.
     proc=subprocess.Popen(cmd,cwd=tree,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -279,6 +292,10 @@ def invoke_claude(config,root,tree,schema,prompt):
     except (ValueError,UnicodeError):raise ValueError("Invalid Claude result envelope") from None
     if not isinstance(result,dict) or result.get("type")!="result" or result.get("subtype")!="success" or result.get("is_error") is not False:
         raise Pause("Claude did not complete successfully; inspect privately, no automatic retry")
+    if policy.model is not None:
+        usage=result.get("modelUsage")
+        if not isinstance(usage,dict) or set(usage)!={policy.model}:
+            raise Pause("Claude did not verify the exact requested model; inspect privately, no fallback")
     value=result.get("structured_output")
     if not isinstance(value,dict) or len(json.dumps(value).encode())>250_000:
         raise ValueError("Claude structured result missing or too large")

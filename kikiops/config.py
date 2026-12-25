@@ -50,6 +50,12 @@ class ProviderPolicy:
     paid_overage_disabled: bool = False
     isolated_host_acknowledged: bool = False
     max_turns: int = 12
+    model: str | None = None
+
+    def __post_init__(self):
+        if self.model is not None and (not isinstance(self.model,str) or len(self.model)>80
+                or not re.fullmatch(r"claude-[a-z]+-[0-9]+(?:-[0-9]+){1,2}",self.model)):
+            raise ValueError("Explicit full Claude model ID required; aliases are not pins")
 
 @dataclass(frozen=True)
 class Config:
@@ -94,13 +100,13 @@ def provider_policies(raw):
     if not isinstance(raw,dict) or any(name not in PROVIDERS for name in raw):
         raise ValueError("Provider policies must name known adapters")
     result={}
-    permitted={"allow_existing_subscription","paid_overage_disabled","isolated_host_acknowledged","max_turns"}
+    permitted={"allow_existing_subscription","paid_overage_disabled","isolated_host_acknowledged","max_turns","model"}
     for name,item in raw.items():
-        if not isinstance(item,dict) or set(item)-permitted or (name=="codex" and "max_turns" in item):
+        if not isinstance(item,dict) or set(item)-permitted or (name=="codex" and ({"max_turns","model"}&set(item))):
             raise ValueError("Invalid provider policy; custom commands and credentials are not accepted")
         flags=[item.get(k,False) for k in ("allow_existing_subscription","paid_overage_disabled","isolated_host_acknowledged")]
         if any(type(flag) is not bool for flag in flags):raise ValueError("Provider approvals must be booleans")
-        result[name]=ProviderPolicy(*flags,integer(item.get("max_turns",12),1,30,"provider max_turns"))
+        result[name]=ProviderPolicy(*flags,integer(item.get("max_turns",12),1,30,"provider max_turns"),item.get("model"))
     return result
 
 def integer(value, lo, hi, name):

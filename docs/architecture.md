@@ -124,3 +124,37 @@ fresh remote PR/base metadata with read-only calls; changed/ambiguous observatio
 are not authorization. The [coordination protocol](merge-train.md) also describes
 private single-writer handoffs for external scheduled agents; it cannot enforce
 them from a local state directory. No remote writes or automatic CI are added.
+
+
+## Approved correction continuation
+
+An operator can enroll one existing evidenced defect author task with
+`correction-continuation-plan` followed by `enroll-correction-continuation` and
+the exact preview digest. Both commands take the project, author task,
+`--regression-file` paths and optional `--max-object-mb`; enrollment also requires
+`--approve-digest`. Enrollment binds the controller, author input, project/source,
+regression scope, storage bound and private local-validation plan. It starts no
+model or test. Historical notes and read-only tasks cannot enroll as corrections.
+
+During an explicitly executing live or local-only controller session, the
+continuation waits for the separate proposal review, verifies its execution
+provenance, prepares the existing immutable regression/correction sibling
+commits, and queues both existing local-validation jobs. Changed source, scope,
+review or plan blocks continuation. Each actual test dispatch uses the existing
+local allowance; no model unit is reserved by continuation. Demo mode is inert.
+Pending continuations rotate through a bounded scan so unrelated work can proceed.
+
+Inspection intent precedes every controller Git inspection. An interrupted
+inspection requires verified cleanup and the existing explicit recovery
+acknowledgment before rechecking its saved stage. A restart may reconcile a verified
+completion receipt but never repeats incomplete preparation. Missing or invalid
+completion pauses all dispatch for cleanup inspection, even if local validation
+was disabled after interruption. Partial red/green admission reuses the exact
+existing task identities and does not revive failed, completed or retried jobs.
+The operator can withdraw the source proposal to revoke its continuation.
+
+`validation_finished` means both local observations were recorded, not that the
+expected assertion caused a failure or that the correction passed. Findings and
+missing coverage still require inspection. This continuation does not grant
+publication or merge authority, enroll new findings, or complete autonomous
+cutover; those gates remain separate.

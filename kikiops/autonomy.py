@@ -378,10 +378,20 @@ def _release(queue, project, rows, note, *, owner=False, final=False, counted=Tr
 
 def _stop(queue, project, author, rows, note, *, owner=False, final=False, counted=True):
     """End one attempt: free its files and send the work back. Its draft PR, if any, is then abandoned."""
+    _end_integration(queue, project, author, {"moved": True} if counted is None else {} if counted else {"unsent": True})
     if queue.db.execute("SELECT status FROM tasks WHERE id=?", (author,)).fetchone()["status"] in ("ready", "waiting_owner", "failed", "interrupted"):
         queue.withdraw_proposal(author)
     with queue.transaction():
         _release(queue, project, rows, note, owner=owner, final=final, counted=counted)
+
+
+def _end_integration(queue, project, author, why):
+    """Stop asking the host about finished work, and give back any place in the merge lane."""
+    from types import SimpleNamespace
+    from .correction import _block_integration
+    row = queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
+    if row and row["status"] not in ("blocked", "integrated") and _settled(queue, author) is None:
+        _block_integration(queue, SimpleNamespace(projects={project.name: project}), row, {**json.loads(row["result"] or "{}"), **why}, "This work has ended")
 
 
 def _settled(queue, author):
@@ -405,6 +415,7 @@ def _contains(project, base, head):
 
 def _merged_otherwise(queue, project, author, group):
     """The fix is in, but not through KikiOps' own checked merge. Say exactly that."""
+    _end_integration(queue, project, author, {"merged_differently": True})
     number = json.loads(queue.db.execute("SELECT result FROM correction_publications WHERE author_task=?", (author,)).fetchone()["result"])["receipt"]["number"]
     with queue.transaction():
         for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='merged differently',updated=? WHERE id=?", (time.time(), r["id"]))
@@ -636,7 +647,7 @@ def _track(queue, config, project, rules):
                 note, owner = _review_note(queue, author)
                 reason = json.loads(blocked[-1]["result"] or "{}")
                 if reason.get("taken") and not owner:
-                    _stop(queue, project, author, group, f"someone closed or changed PR #{reason['taken']}, so it is theirs now", final=True, counted=None);continue
+                    _stop(queue, project, author, group, f"someone closed, merged or changed PR #{reason['taken']}, so it is theirs now", final=True, counted=None);continue
                 _stop(queue, project, author, group, note or line(reason.get("summary", "a check did not pass"), 300), owner=owner, counted=None if reason.get("moved") else not reason.get("unsent"))
             elif integration and integration["status"] == "integrated":
                 number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)

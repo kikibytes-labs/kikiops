@@ -134,12 +134,18 @@ def integrate(broker, events, sleep=time.sleep):
 
 
 def observe_candidate(broker, fetch, sleep=time.sleep):
-    request = broker.vm.next_candidate()
-    # When newer code has landed, the next pass moves the fix onto it instead.
-    if not request or remote_base(broker) != request["base"]:return False
-    for attempt in range(ATTEMPTS):
-        if attempt:sleep(SETTLE_SECONDS)
-        if broker.candidate(request, fetch)["status"] not in ("mergeability_pending", "waiting_lane"):return True
+    """Report one published PR's merge candidate. One that cannot be read yet never hides the others."""
+    tried = set();failure = None
+    while (request := broker.vm.next_candidate()) and request.get("author_task") not in tried:
+        tried.add(request.get("author_task"))
+        # When newer code has landed, the next pass moves the fix onto it instead.
+        if remote_base(broker) != request["base"]:continue
+        try:
+            for attempt in range(ATTEMPTS):
+                if attempt:sleep(SETTLE_SECONDS)
+                if broker.candidate(request, fetch)["status"] not in ("mergeability_pending", "waiting_lane"):return True
+        except ERRORS as error:failure = failure or error
+    if failure:raise failure
     return False
 
 
@@ -302,13 +308,19 @@ def run(path, *, approve=None, decline=None):
                 broker = Broker(queue, settings["enrollment"], bridge, GhMergeTransport())
                 fetch = lambda repository, revisions:fetch_commits(state, repository, revisions, limit=MAX_COMMIT_BYTES)
                 checkout = Path(raw["checkout"]);vm_base = lambda:bridge.call({"action": "observe"})["base"]
+                failed = [False]
+                def update():
+                    failed[0] = True;moved = sync_base(broker, checkout, folder, bridge.accept_base);failed[0] = False
+                    return moved
                 def agents():
                     # Fixing against outdated code only wastes agent runs. The update step says what is wrong.
-                    if remote_base(broker) != vm_base():raise ValueError("No agent ran, because newer code could not be brought in yet")
+                    if remote_base(broker) != vm_base() and not bridge.call({"action": "observe"})["running"]:
+                        if failed[0]:raise ValueError("No agent ran, because newer code could not be brought in yet")
+                        return True  # Someone pushed a moment ago. The next pass brings that in first.
                     return session(bridge, bridge.start_session)
                 cycle([("merge", lambda:integrate(broker, events)),
                        ("publish", lambda:publish(bridge, settings["enrollment"], folder, GhTransport(), lambda:remote_base(broker) != vm_base())),
-                       ("update", lambda:sync_base(broker, checkout, folder, bridge.accept_base)), ("tidy", lambda:close_abandoned(broker)),
+                       ("update", update), ("tidy", lambda:close_abandoned(broker)),
                        ("check", lambda:observe_candidate(broker, fetch)), ("editing", lambda:report_editing(bridge, checkout, vm_base()))],
                       agents, notes.append)
             text = bridge.call({"action": "changes"})["text"]

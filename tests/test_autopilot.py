@@ -163,9 +163,10 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         broker = save('broker.json', {'schema': 1, 'state': str(state), 'limactl': '/usr/bin/limactl', 'vm': 'fixture', 'source': '/home/x/kikiops', 'config': '/home/x/config.json',
                                       'project': 'fixture', 'enrollment': self.enrollment, 'ready_events': 'push_pull_request_only'})
         main = save('autopilot.json', {'schema': 1, 'broker_config': str(broker), 'publication_state': str(folder), 'checkout': str(self.repo), 'log': str(self.root/'out.md')})
-        bridge = self.bridge();bridge.start_session = lambda:sessions.append(1) or {'started': False}
+        bridge = self.bridge();bridge.start_session = lambda:sessions.append(self.git('rev-parse', 'refs/heads/main')) or {'started': False}
         bridge.accept_base = lambda old, new, pack:autopilot.accept_base(test.q, test.cfg, test.project, old, new, io.BytesIO(pack.read()))
         self.head = self.candidate = None;github = fixtures.continuation.RepositoryRemote(self);github.base = self.remote_base
+        self.live = github
         with patch.object(merge_broker, 'LimaBridge', return_value=bridge), patch.object(merge_broker, 'GhMergeTransport', return_value=github), \
                 patch.object(publisher, 'GhTransport', return_value=github), patch('kikiops.revisions.fetch_exact', side_effect=self.upstream_fetch):
             return autopilot.run(main), github
@@ -237,7 +238,7 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.remote('update-ref', 'refs/heads/hand', self.candidate)
         self.git('fetch', '-q', str(self.remote_repo), 'hand', cwd=self.upstream);self.git('reset', '-q', '--hard', 'FETCH_HEAD', cwd=self.upstream)
         self.remote_base = self.candidate;self.assertTrue(self.sync());self.assertEqual(self.findings()[0]['status'], 'merged')
-        self.assertIn('Someone merged it by hand', self.log()[0]);self.work();self.assertEqual(self.calls.count('author'), 1)
+        self.assertIn('Someone merged it by hand', self.log()[0]);self.assertIsNone(correction.integration_request(self.q, self.project));self.work();self.assertEqual(self.calls.count('author'), 1)
 
     def test_very_long_path_never_hides_other_edited_files(self):
         folder = self.repo/('a'*200)/('b'*200)/('c'*200);folder.mkdir(parents=True);(folder/'x').write_text('1');(self.repo/'core.py').write_text('edited\n')
@@ -248,6 +249,31 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.commit();rewritten = self.git('commit-tree', self.git('rev-parse', 'HEAD^{tree}', cwd=self.upstream), '-m', 'Rewritten', cwd=self.upstream)
         self.git('update-ref', 'refs/heads/main', rewritten, cwd=self.upstream);self.remote_base = rewritten;sessions = [];result, _ = self.command(sessions)
         self.assertEqual((sessions, result['status']), ([], 'attention'));self.assertIn('was rewritten on GitHub', (self.root/'out.md').read_text())
+
+    def test_push_during_the_run_is_brought_in_before_agents_start(self):
+        self.commit();sessions = [];first = self.git('rev-parse', 'refs/heads/main');self.remote_base = first;real = autopilot.report_editing
+        def pushed(*args):
+            self.live.base = self.remote_base = self.git('rev-parse', 'HEAD', cwd=self.upstream);return real(*args)
+        with patch.object(autopilot, 'report_editing', side_effect=pushed):result, _ = self.command(sessions)
+        self.assertEqual((result['problems'], set(sessions)), ([], {self.remote_base}));self.assertNotEqual(self.remote_base, first)
+        self.assertEqual(self.git('rev-parse', 'refs/heads/main'), self.remote_base)
+
+    def test_ended_work_never_asks_the_host_again(self):
+        """Whether newer code replaced it or a person merged it, its PR is no longer checked."""
+        self.work();self.publish();self.assertIsNotNone(correction.integration_request(self.q, self.project))
+        self.remote_base = self.commit('core.py');self.assertTrue(self.sync());self.assertIsNone(correction.integration_request(self.q, self.project))
+        self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('open', 0, 0)])
+
+    def test_waiting_candidate_never_hides_the_next_one(self):
+        rows = [{'author_task': 1, 'base': 'a'*40}, {'author_task': 2, 'base': 'b'*40}, {'author_task': 3, 'base': 'b'*40}];seen = []
+        class Host:
+            vm = type('VM', (), {'next_candidate': lambda _:rows.append(rows.pop(0)) or rows[-1]})()
+            def candidate(self, request, fetch):
+                seen.append(request['author_task'])
+                if request['author_task'] == 2:raise ValueError('unreadable')
+                return {'status': 'validating'}
+        with patch.object(autopilot, 'remote_base', return_value='b'*40):self.assertTrue(autopilot.observe_candidate(Host(), None, sleep=NOW))
+        self.assertEqual(seen, [2, 3])
 
     def test_base_waits_while_a_merge_or_publication_is_with_github(self):
         self.work();before = self.git('rev-parse', 'refs/heads/main');self.remote_base = self.commit()

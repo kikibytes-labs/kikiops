@@ -4,12 +4,21 @@ import os
 import sqlite3
 import stat
 import time
+import uuid
+import hashlib
 from contextlib import contextmanager
 from pathlib import Path
 import fcntl
 
 STATES = ("ready", "running", "waiting_ci", "waiting_owner", "complete", "failed", "interrupted", "superseded")
 SEVERITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+def task_input_digest(task):
+    value={key:task[key] for key in ("id","project","role","title")}
+    value["payload"]=json.loads(task["payload"])
+    encoded=json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
 
 class Queue:
     def __init__(self, state: Path):
@@ -48,8 +57,17 @@ class Queue:
           prior_result TEXT NOT NULL, created REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS executions (
+          id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, provider TEXT,
+          started REAL NOT NULL, finished REAL, status TEXT NOT NULL, input_digest TEXT NOT NULL, result_digest TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS execution_one_running
+          ON executions(task_id) WHERE status='running';
         """)
         os.chmod(state / "queue.sqlite", 0o600)
+        with self.transaction():
+            if self.control("controller_id") is None:
+                self.control("controller_id",str(uuid.uuid4()))
 
     def close(self):
         self.db.close()
@@ -165,11 +183,35 @@ class Queue:
                 payload=json.loads(row["payload"])
                 if isinstance(payload,dict) and payload.get("kind")=="local_validation":
                     self.db.execute("INSERT INTO local_usage(task_id,started) VALUES(?,?)",(row["id"],time.time()))
-                elif daily_limit is not None:
+                execution_id=None
+                if not (isinstance(payload,dict) and payload.get("kind")=="local_validation") and daily_limit is not None:
                     self.db.execute("INSERT INTO usage(task_id,started) VALUES(?,?)", (row["id"],time.time()))
+                    execution_id=str(uuid.uuid4())
+                    self.db.execute("INSERT INTO executions(id,task_id,started,status,input_digest) VALUES(?,?,?,'running',?)",
+                                    (execution_id,row["id"],time.time(),task_input_digest(dict(row))))
                 self.event("started", row["title"], row["id"])
-                return dict(row)
+                return {**dict(row),**({"execution_id":execution_id} if execution_id else {})}
         return None
+
+    def record_provider(self, task, provider):
+        from .config import PROVIDERS
+        if provider not in PROVIDERS or not task.get("execution_id"):
+            raise ValueError("Controller-issued live execution and registered provider required")
+        with self.transaction():
+            cur=self.db.execute("""UPDATE executions SET provider=? WHERE id=? AND task_id=?
+                AND status='running' AND provider IS NULL
+                AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND status='running')""",
+                (provider,task["execution_id"],task["id"],task["id"]))
+            if cur.rowcount!=1:raise ValueError("Live execution provider already bound or task changed")
+            self.event("provider_selected",provider,task["id"])
+
+    def _finish_execution(self, task_id, status, result):
+        # Called in the same transaction as the task result. Terminal execution
+        # records never change on retry; each dispatch receives a new identity.
+        encoded=json.dumps(result,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode()
+        self.db.execute("""UPDATE executions SET status=?,finished=?,result_digest=?
+            WHERE task_id=? AND status='running'""",
+            (status,time.time(),hashlib.sha256(encoded).hexdigest(),task_id))
 
     def finish(self, task_id, status, result, *, pause_reason=None):
         if status not in STATES or status in ("ready","running"):
@@ -179,6 +221,7 @@ class Queue:
                                   (status,json.dumps(result),time.time(),task_id))
             if cur.rowcount != 1:
                 raise RuntimeError("Task no longer running")
+            self._finish_execution(task_id,status,result)
             self.event(status, str(result.get("summary",""))[:500],task_id)
             if pause_reason is not None:self._pause_locked(pause_reason)
 
@@ -197,6 +240,7 @@ class Queue:
                 raise ValueError("Proposal output does not match exact authorized task")
             now = time.time()
             result = {**report, "proposal": manifest}
+            self._finish_execution(task_id,"waiting_owner",result)
             self.db.execute("UPDATE tasks SET status='waiting_owner',result=?,updated=? WHERE id=?",
                             (json.dumps(result),now,task_id))
             key = "proposal-review:" + str(task_id) + ":" + manifest["digest"]
@@ -260,6 +304,7 @@ class Queue:
             for row in rows:
                 self.db.execute("UPDATE tasks SET status='interrupted',updated=? WHERE id=?", (time.time(),row["id"]))
                 self.event("interrupted","Previous controller exited; explicit retry required.",row["id"])
+                self._finish_execution(row["id"],"interrupted",{"summary":"Controller exited before result"})
             if any(row["reserved"] for row in rows):
                 # A SIGKILL or OS crash may leave an external CLI or container
                 # alive. Never silently start another paid-capable execution.

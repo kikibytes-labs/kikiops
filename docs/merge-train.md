@@ -49,3 +49,9 @@ No live agent invocation, provider usage, CI expenditure, credential expansion, 
 The authenticated local dashboard displays the active reservations and queued tickets (repository, target, PR number, ticket ID, priority, status and last local update). It shows at most 200 tickets, reservations first, and marks a truncated view. It neither initializes an unused lane nor reads GitHub, displays exact commit SHAs or released history, or offers a mutation control. Use `merge-train ... inspect` and the independent evidence commands rather than interpreting a recorded status as current CI or merge permission. Locking the dashboard clears the integration projection with the other private queue data.
 
 The disposable `pilot` also verifies priority, persistence after reopening SQLite, drift detection without automatic slot replacement, and explicit continuation to the next ticket with simulated GitHub observations. The CLI regression exercises actual argument parsing and read-only adapter routing. The wheel verifier runs the pilot from an installed wheel outside the source checkout without downloading dependencies or invoking a provider.
+
+The optional [solo-owner host broker](solo-owner-integration.md) adds an enrolled
+merge operation after exact candidate review. Once claimed, it fences rebind and
+release until terminal reconciliation or explicit confirmed pre-send cancellation.
+The advisory commands and strict account-separated diagnostic retain their existing
+semantics. No model result or historical advisory record is a broker permission.

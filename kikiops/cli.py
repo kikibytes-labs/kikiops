@@ -32,6 +32,18 @@ def parser():
     p=argparse.ArgumentParser(prog="kikiops")
     p.add_argument("--config",default="~/.config/kikiops/config.json")
     sub=p.add_subparsers(dest="command",required=True)
+    broker=sub.add_parser("integrate-host",help="Process one enrolled VM operation through the private Mac merge journal")
+    broker.add_argument("--broker-config",type=Path,required=True)
+    broker.add_argument("--cancel",help="Explicitly cancel one confirmed unsent host claim; sent operations cannot be cancelled")
+    bridge=sub.add_parser("integration-bridge",help="Fixed bounded local JSON protocol for the enrolled host broker")
+    bridge.add_argument("project")
+    review=sub.add_parser("queue-integration-review",help="Queue independent exact-candidate review after full local validation")
+    review.add_argument("project");review.add_argument("author_task",type=int)
+    review.add_argument("--pr",type=int,required=True);review.add_argument("--head",required=True)
+    review.add_argument("--base",required=True);review.add_argument("--candidate",required=True)
+    export=sub.add_parser("prepare-integration",help="Prepare an immutable reviewed operation under the reserved final slot")
+    export.add_argument("project");export.add_argument("ticket",type=int)
+    export.add_argument("--revision",type=int,required=True);export.add_argument("--review-task",type=int,required=True)
     doctor=sub.add_parser("doctor",help="Check local tools without a model call")
     doctor.add_argument("--check-login",action="store_true",help="Explicitly check Codex login status (no model invocation)")
     doctor.add_argument("--check-claude-login",action="store_true",help="Explicitly check Claude subscription login mode (no model invocation)")
@@ -204,6 +216,10 @@ def main(argv=None):
     os.umask(0o077)
     a=parser().parse_args(argv)
     try:
+        if a.command=="integrate-host":
+            from .merge_broker import run_host
+            print(json.dumps(run_host(a.broker_config,cancel=a.cancel)))
+            return 0
         if a.command=="pilot":
             from .pilot import run, run_prepared
             flags=(a.acknowledge_existing_subscription,a.acknowledge_no_paid_overage,a.acknowledge_isolated_host)
@@ -371,6 +387,20 @@ def main(argv=None):
                 key="proposal:"+hashlib.sha256(json.dumps([a.role,head,a.title,paths]).encode()).hexdigest()
                 i,new=q.enqueue(a.project,a.role,key,a.priority,a.title,{"kind":"proposal","head":head,"paths":paths})
                 print(f"Task {i}: {'queued' if new else 'already recorded'}")
+            elif a.command=="integration-bridge":
+                from .merge_broker import bridge_request
+                data=sys.stdin.buffer.read(20_001)
+                if len(data)>20_000:raise ValueError("Bridge request exceeds limit")
+                project=cfg.projects[a.project]
+                print(json.dumps(bridge_request(q,cfg,project,json.loads(data)),sort_keys=True))
+            elif a.command=="queue-integration-review":
+                from .integration import enqueue_review
+                result=enqueue_review(q,cfg,cfg.projects[a.project],a.author_task,pr=a.pr,head=a.head,base=a.base,candidate=a.candidate)
+                print(json.dumps({"task":result[0],"created":result[1]}))
+            elif a.command=="prepare-integration":
+                from .integration import prepare_operation
+                result=prepare_operation(q,cfg,cfg.projects[a.project],a.ticket,a.revision,a.review_task)
+                print(json.dumps({"operation_id":result["operation_id"],"prepared":True,"sent":False}))
             elif a.command=="patch":
                 row=q.db.execute("SELECT project,result FROM tasks WHERE id=?",(a.task,)).fetchone()
                 if not row or not row["result"]:

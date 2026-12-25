@@ -4,6 +4,17 @@ Local-first software engineering orchestration with a durable, priority-ordered 
 
 KikiOps is a **0.14.0 local validation and merge-readiness preview**, not an autonomous production merge service. It keeps independent work moving after an agent finishes or a task blocks. It does not manufacture tasks, rerun CI, or try to circumvent model usage limits.
 
+## Solo-owner routine integration
+
+An opt-in [solo-owner integration mode](docs/solo-owner-integration.md) now supports
+one GitHub account with separate controller-recorded author and reviewer runs.
+An explicit routine-change decision and exact full candidate validation can feed
+a separate Mac merge broker. Durable claims, single-send recovery and fresh VM
+authority checks preserve the final integration lane across restarts. High risk,
+product decisions and reviewer escalations remain blocked for owner judgment.
+This is an offline-tested handoff; complete project cutover still requires the
+real workflow and applicable toolchain/platform acceptance described in the guide.
+
 ## Coordinated final integration
 
 The operator-controlled [merge train](docs/merge-train.md) reserves one final
@@ -11,8 +22,9 @@ integration slot per configured repository/target in the private queue. Prepared
 PRs enter in priority/FIFO order; independent model work continues. The slot
 survives restarts, records exact head/base revisions and explicit outcomes, and
 requires a reviewed rebind if an external change invalidates evidence. There is
-no automatic CI trigger, merge, distributed lock or approval; the existing
-independent merge/readiness gates remain authoritative. The same protocol can be
+no automatic CI trigger or approval in the advisory lane itself; the optional
+solo-owner broker has its own explicit policy and evidence gates. Neither lane
+provides a repository-wide lock. The same protocol can be
 used by separately scheduled agents through a private reviewer-owned handoff.
 
 ## Queue continuity and recovery
@@ -382,7 +394,7 @@ Reserve the PR through `merge-train` first and supply its exact ticket and revis
 
 The gate checks exact repository identity, same-repository PR provenance, merge-commit method availability, current full-plan candidate evidence, the latest substantive GitHub review decisions and a current exact-head approval from an allowlisted non-author account. It rejects unresolved changes requests, incomplete review history (including a full 100-entry page), unknown/nonpassing check evidence, stale or inconsistent revisions, and expired receipts. It rechecks identities and PR state after remote policy inspection. See [GitHub's review API](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request) for chronological review history.
 
-Exit zero means `manual_review_required`: machine evidence is present, **not** permission to merge. The report digest correlates that observed evidence, not a signature or reusable approval token. GitHub account IDs do not establish separate credential control or substantive independent source review. Verify those manually along with owner authority, risk, behavior equivalence, all applicable jobs and remaining repository rules, skipped/neutral applicability, and fresh exact base/head/candidate immediately before any independently authorized merge. Squash/rebase, fork authoring, pagination beyond the first review page, and automated merge execution are deliberately unsupported in this preview. Do not share the private report or real account IDs in a public repository.
+Exit zero means `manual_review_required`: machine evidence is present, **not** permission to merge. The report digest correlates that observed evidence, not a signature or reusable approval token. GitHub account IDs do not establish separate credential control or substantive independent source review. Verify those manually along with owner authority, risk, behavior equivalence, all applicable jobs and remaining repository rules, skipped/neutral applicability, and fresh exact base/head/candidate immediately before any independently authorized merge. This schema-1 diagnostic does not execute merges. Squash/rebase, fork authoring and pagination beyond the first review page are unsupported. The separately configured solo-owner mode is described above. Do not share the private report or real account IDs in a public repository.
 
 
 Public API reference: [effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch), [classic required status checks](https://docs.github.com/en/rest/branches/branch-protection#get-status-checks-protection), [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), [combined commit status](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference). The adapter is tested with mocked read responses only; actual private-repository permissions and policy coverage must be independently validated.
@@ -461,7 +473,7 @@ Read [docs/architecture.md](docs/architecture.md) and [SECURITY.md](SECURITY.md)
 
 1. **Current:** durable queue, read-only PR and opted-in issue intake, generic skills, local dashboard, per-project/per-role agent adapters (Codex and offline-tested Claude preview), explicit allowance controls, optional exact-revision preparation, background mode/Mac service plan, bounded patch proposals, local reviewer handoffs, operator-owned queued local validation, separate reservation limits, evidence reuse exact-PR reviewer handoffs, explicit remote named-check policy inspection, read-only exact-candidate/account review evidence, and an explicit owner-gated draft publisher (offline-tested only).
 2. **Next:** validate real CLI on an isolated entitled host, real-host container/revision/credential and remote policy validation; independently verify actual workflow/job/path and owner authorization evidence without triggering hosted jobs and validate the draft publisher on a disposable private target only when CI costs and credential isolation are approved.
-3. **Later:** independently verified credential separation, an isolated merge broker with fresh exact-head/current-base/relevant-CI gates, approval and audit controls, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
+3. **Later:** independently verified credential separation, live acceptance of the optional isolated merge broker, an autonomous audit-to-patch publication loop, complete project/platform validation, feedback and release evidence. Until these are implemented and verified there is no autonomous code editing, PR creation, merge, deploy or release authorization.
 
 No subscription upgrades, paid cloud services, or CI reruns are required for the demo.
 

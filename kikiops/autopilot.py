@@ -308,15 +308,17 @@ def run(path, *, approve=None, decline=None):
                 broker = Broker(queue, settings["enrollment"], bridge, GhMergeTransport())
                 fetch = lambda repository, revisions:fetch_commits(state, repository, revisions, limit=MAX_COMMIT_BYTES)
                 checkout = Path(raw["checkout"]);vm_base = lambda:bridge.call({"action": "observe"})["base"]
-                failed = [False]
+                failed = [0]
                 def update():
-                    failed[0] = True;moved = sync_base(broker, checkout, folder, bridge.accept_base);failed[0] = False
+                    failed[0] += 1;moved = sync_base(broker, checkout, folder, bridge.accept_base);failed[0] = 0
+                    # An update that was only too early, and has now worked, is not a problem to report.
+                    if moved:notes[:] = [n for n in notes if not n.startswith("update: ")]
                     return moved
                 def agents():
                     # Fixing against outdated code only wastes agent runs. The update step says what is wrong.
                     if remote_base(broker) != vm_base() and not bridge.call({"action": "observe"})["running"]:
-                        if failed[0]:raise ValueError("No agent ran, because newer code could not be brought in yet")
-                        return True  # Someone pushed a moment ago. The next pass brings that in first.
+                        if failed[0] > 1:raise ValueError("No agent ran, because newer code could not be brought in yet")
+                        return True  # Someone pushed a moment ago. The next pass settles what it touched, then brings it in.
                     return session(bridge, bridge.start_session)
                 cycle([("merge", lambda:integrate(broker, events)),
                        ("publish", lambda:publish(bridge, settings["enrollment"], folder, GhTransport(), lambda:remote_base(broker) != vm_base())),

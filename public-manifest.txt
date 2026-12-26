@@ -1,5 +1,7 @@
 .gitignore
 .githooks/pre-commit
+AGENTS.md
+CLAUDE.md
 README.md
 SECURITY.md
 docs/architecture.md

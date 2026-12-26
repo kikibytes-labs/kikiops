@@ -155,7 +155,7 @@ def validate_discovery(report):
 
 def run_discovery(task, config, project, payload, invoke):
     from .config import skill
-    from .runner import LIMITS, _clear_model_input, current_base, snapshot
+    from .runner import BIG_PICTURE, LIMITS, _clear_model_input, current_base, snapshot
     from .store import Queue
     if set(payload) != {"kind", "head", "area"} or task["role"] == "reviewer":raise ValueError("Invalid discovery task")
     if not policy(project):return {"status": "superseded", "summary": "Standing autonomy is off"}
@@ -169,6 +169,7 @@ ROLE SKILL: {skill(task['role'], config.extra_skills)}
 Look for real, evidenced problems in this area and the code it calls: {payload['area']}
 Exact commit: {payload['head']}
 Another agent will fix what you report without asking the owner, so report only problems you can support from the code. Report none if there are none.
+{BIG_PICTURE} Leave out anything that does not hold up against this, and say in contract_basis which other parts you compared.
 At most {MAX_CANDIDATES} candidates, most important first. For each:
 - title: one plain sentence a non-engineer can follow.
 - paths: every existing file the fix must change, including at least one existing test file. At most {MAX_FILES}.
@@ -298,6 +299,11 @@ def finding_ids(defect):
     return sorted({int(n) for n in TAG.findall(defect["evidence"]["expected"])})
 
 
+def owner_approved(defect):
+    """Finding numbers the owner said yes to, from lines only the controller can begin."""
+    return sorted({int(n) for n in OWNER_TAG.findall(defect["evidence"]["contract_basis"])} & set(finding_ids(defect)))
+
+
 def claims(queue, author_task):
     """What one grouped fix must deliver. A claimed fix counts only with its own code and test change."""
     row = queue.db.execute("SELECT payload,result FROM tasks WHERE id=?", (author_task,)).fetchone()
@@ -312,7 +318,7 @@ def claims(queue, author_task):
         data = json.loads(found["data"]);tests = set(data["regression_paths"])
         if tests & changed and (set(data["paths"])-tests) & changed:addressed.append(n)
     return {"offered": offered, "addressed": addressed, "evidence": defect["evidence"],
-            "owner_approved": sorted({int(n) for n in OWNER_TAG.findall(defect["evidence"]["contract_basis"])} & set(offered))}
+            "owner_approved": owner_approved(defect)}
 
 
 def _start_fix(queue, config, project, rules, head):
@@ -579,6 +585,15 @@ def _review_note(queue, author):
     return None, False
 
 
+def _taken(queue, author):
+    """The PR a person took over, from whichever stage recorded it. A stop halfway through ending the work keeps it."""
+    for table in ("continuations", "publications", "integrations"):
+        row = queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=? AND status='blocked'", (author,)).fetchone()
+        number = json.loads(row["result"] or "{}").get("taken") if row else None
+        if number:return number
+    return None
+
+
 def _linked(queue, author):
     """Every task this fix still depends on."""
     ids = {author, *(r["id"] for r in queue.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.author_task')=?", (author,)))}
@@ -620,6 +635,9 @@ def _track(queue, config, project, rules):
         if task["status"] in LIVE:continue
         if task["status"] == "complete":
             _stop(queue, project, author, group, "the fixing agent found no change it could support", final=True);continue
+        if task["status"] == "superseded" and (taken := _taken(queue, author)):
+            with queue.transaction():_release(queue, project, group, f"someone closed, merged or changed PR #{taken}, so it is theirs now", final=True, counted=None)
+            continue
         if task["status"] == "superseded":
             # The code moved before the fix ran. That is nobody's failed attempt.
             with queue.transaction():
@@ -646,8 +664,9 @@ def _track(queue, config, project, rules):
             elif blocked:
                 note, owner = _review_note(queue, author)
                 reason = json.loads(blocked[-1]["result"] or "{}")
-                if reason.get("taken") and not owner:
-                    _stop(queue, project, author, group, f"someone closed, merged or changed PR #{reason['taken']}, so it is theirs now", final=True, counted=None);continue
+                taken = _taken(queue, author)
+                if taken and not owner:
+                    _stop(queue, project, author, group, f"someone closed, merged or changed PR #{taken}, so it is theirs now", final=True, counted=None);continue
                 _stop(queue, project, author, group, note or line(reason.get("summary", "a check did not pass"), 300), owner=owner, counted=None if reason.get("moved") else not reason.get("unsent"))
             elif integration and integration["status"] == "integrated":
                 number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)

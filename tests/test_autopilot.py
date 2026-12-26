@@ -258,6 +258,25 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.assertEqual((result['problems'], set(sessions)), ([], {self.remote_base}));self.assertNotEqual(self.remote_base, first)
         self.assertEqual(self.git('rev-parse', 'refs/heads/main'), self.remote_base)
 
+    def test_push_while_a_pull_request_is_being_prepared_does_not_end_the_run(self):
+        from kikiops import publisher
+        self.work();self.remote_base = self.git('rev-parse', 'refs/heads/main');sessions = [];tries = []
+        def overtaken(*args, **kwargs):
+            tries.append(1)
+            if len(tries) == 1:self.live.base = self.remote_base = self.commit()
+            raise ValueError('Remote base changed')
+        with patch.object(publisher, 'publish_next', side_effect=overtaken):result, _ = self.command(sessions)
+        self.assertEqual(set(sessions), {self.remote_base});self.assertEqual(self.git('rev-parse', 'refs/heads/main'), self.remote_base)
+        self.assertFalse(any('No agent ran' in n or n.startswith('update') for n in result['problems']))
+
+    def test_crash_while_ending_taken_over_work_still_remembers_whose_it_is(self):
+        self.work();self.publish();self.observed()
+        row = self.q.db.execute('SELECT * FROM correction_publications').fetchone();result = json.loads(row['result'])
+        self.q.db.execute("UPDATE correction_publications SET status='blocked',result=?", (json.dumps({**result, 'taken': 12}),))
+        with patch.object(autonomy, '_release', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):self.work()
+        self.assertEqual(self.findings()[0]['status'], 'fixing');self.restart();self.work()
+        self.assertEqual(self.findings()[0]['status'], 'dropped');self.assertIn('it is theirs now', self.log()[0])
+
     def test_ended_work_never_asks_the_host_again(self):
         """Whether newer code replaced it or a person merged it, its PR is no longer checked."""
         self.work();self.publish();self.assertIsNotNone(correction.integration_request(self.q, self.project))

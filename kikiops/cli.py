@@ -221,6 +221,8 @@ def parser():
     r=sub.add_parser("retry");r.add_argument("task",type=int)
     w=sub.add_parser("withdraw-proposal",help="Keep the patch and review history, and cancel unresolved proposal/review; no remote action");w.add_argument("task",type=int)
     s=sub.add_parser("dashboard");s.add_argument("--port",type=int,default=8787)
+    s.add_argument("--autopilot-config",type=Path,help="Mac controls for the existing enrolled VM")
+    s.add_argument("--open",action="store_true",help="Open the loopback page in your browser")
     return p
 
 def demo(args):
@@ -275,6 +277,9 @@ def main(argv=None):
     os.umask(0o077)
     a=parser().parse_args(argv)
     try:
+        if a.command=="dashboard" and a.autopilot_config:
+            serve(None,a.port,autopilot=a.autopilot_config.expanduser(),open_browser=a.open)
+            return 0
         if a.command=="autopilot":
             from .autopilot import run as autopilot
             print(json.dumps(autopilot(a.autopilot_config,approve=a.approve,decline=a.decline),indent=2));return 0
@@ -613,7 +618,7 @@ def main(argv=None):
             elif a.command=="retry":
                 with controller_lock(cfg.state):q.retry(a.task)
                 print("Task requeued")
-            elif a.command=="dashboard":serve(cfg.state,a.port)
+            elif a.command=="dashboard":serve(cfg.state,a.port,open_browser=a.open)
         finally:q.close()
         return 0
     except KeyboardInterrupt:return 130

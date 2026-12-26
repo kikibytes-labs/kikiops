@@ -148,6 +148,22 @@ python3 -m kikiops --config /path/to/private/config.json withdraw-proposal TASK_
 Withdrawal refuses active author/reviewer execution, supersedes unresolved linked review tasks and keeps the patch and completed review history. A prepared copy of the project history, which nothing can use after a withdrawal, is deleted by a later controller run. It does not cancel an existing remote PR. Exact withdrawn work is not silently replayed; prepare fresh evidence/scope/base for a new task. Retrying interrupted/failed author work also respects conflict checks; waiting-owner proposals require disposition, not replay.
 
 
+## Open the live Mac dashboard
+
+Double-click **Start KikiOps.command** in this checkout. Leave the Terminal window open and paste its private access token into the local page. The launcher reads the absolute path of your private autopilot configuration from `KIKIOPS_AUTOPILOT_CONFIG`, or from the only line of `~/.config/kikiops/dashboard-path`. You can also run the command from this directory.
+
+```sh
+python3 -m kikiops dashboard --autopilot-config /private/kikiops/autopilot.json --port 8788 --open
+```
+
+Opening the dashboard only reads the enrolled VM. **Start KikiOps** starts one live autopilot cycle. Existing agent limits, review, offline checks, draft and merge rules still apply. It clears only your own pause. After a usage limit or an interrupted step, KikiOps decides as in any other run whether it may continue. **Stop KikiOps** pauses new VM dispatch after the active task, if a session is running. A dashboard cycle stops between host steps. A separately launched host and work already sent to GitHub may finish. Closing a tab leaves work running. Ctrl-C in the Terminal window stops the cycle after its current step, while a task already running in the VM finishes there. The Mac is kept awake only during a cycle.
+
+**Overview** follows a finding or grouped fix from discovery through review, validation, publication and merge. Select a stage or the task count to inspect attempts. **CI progress** shows local results for the latest fix or merge candidate. Open a change to compare them with the test run before the fix. The dashboard never starts hosted CI.
+
+Only held findings appear in the owner banner. **Approve & continue** starts the next cycle unless dispatch is paused. **Deny & rework** sends your note to the agent for another recommendation on the same finding. The controller retains its hold until you decide. **Deny & drop** ends the finding and keeps its history. Decisions are not possible while a session is running in the VM. A busy or changed decision can be inspected again after refresh.
+
+The plain `dashboard` command remains a local monitor. See [dashboard security](SECURITY.md#local-dashboard-and-configuration-hardening) before enabling the Mac controls.
+
 ## Start locally (no AI calls)
 
 Requirements: Python 3.12+ on macOS/Linux, Git for committed source analysis. The demo has no dependencies or credentials. Run from the repository directory:

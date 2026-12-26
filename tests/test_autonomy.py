@@ -830,6 +830,14 @@ class AutonomyTests(Fixture, unittest.TestCase):
         self.crash('check');marker = self.q.state/'validation'/'active.json';marker.write_text(json.dumps({k: v for k, v in json.loads(marker.read_text()).items() if k != 'boot'}))
         with self.boot('second'):self.work();self.assertEqual(self.q.control('recovery_pending'), '1');self.assertTrue(marker.exists())
 
+    def test_an_author_that_newer_code_overtook_before_it_began_does_not_use_up_the_day(self):
+        with patch.object(self, 'model', side_effect=lambda config, root, tree, schema, prompt:self.answer(schema['properties']) if 'candidates' in schema['properties'] else self.fail()), \
+                patch.object(self.q, 'claim', side_effect=lambda *a, real=self.q.claim, **k:None if self.q.db.execute("SELECT 1 FROM tasks WHERE status='ready' AND json_extract(payload,'$.kind')='defect_proposal'").fetchone() else real(*a, **k)):self.work()
+        self.assertEqual(self.findings()[0]['status'], 'fixing');self.q.db.execute("UPDATE tasks SET status='superseded' WHERE status='ready'");self.git('commit', '-qm', 'Newer code', '--allow-empty')
+        self.work();self.assertEqual((self.findings()[0]['status'], self.calls.count('author')), ('fixing', 1))
+        # One that did begin counts, also when newer code ends it.
+        self.send_back();self.work();self.assertEqual((self.findings()[0]['status'], self.calls.count('author')), ('open', 1))
+
     def test_nothing_is_judged_or_published_while_someone_reruns_a_check(self):
         self.style_check(broken=True);self.work();get = lambda:json.loads(self.q.db.execute('SELECT result FROM correction_continuations ORDER BY author_task DESC').fetchone()[0])
         asked = self.q.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.checks') IS NOT NULL").fetchone()[0]

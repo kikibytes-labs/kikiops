@@ -274,7 +274,7 @@ def report_editing(bridge, checkout, base):
     return False
 
 
-def session(bridge, start, sleep=time.sleep, clock=time.monotonic):
+def session(bridge, start, sleep=time.sleep, clock=time.monotonic, stopped=lambda: False):
     """Let the VM work until it needs the host. Returns whether anything happened."""
     before = bridge.call({"action": "observe"})
     if not before["running"] and not start()["started"]:return False
@@ -282,17 +282,20 @@ def session(bridge, start, sleep=time.sleep, clock=time.monotonic):
     while True:
         sleep(POLL_SECONDS)
         now = bridge.call({"action": "observe"})
-        if not now["running"]:return now["progress"] != before["progress"]
+        # When stopped, the VM session goes on by itself and a later run continues from it.
+        if not now["running"] or stopped():return now["progress"] != before["progress"]
         if clock() >= deadline:raise RuntimeError("The VM session is still running; a later run will continue from it")
 
 
-def cycle(steps, work, note):
+def cycle(steps, work, note, *, stopped=lambda: False):
     """Alternate host steps and VM work until neither has anything left to do."""
     for _ in range(PASSES):
         progressed = False
         for name, step in steps:
+            if stopped():return
             try:progressed |= step()
             except ERRORS as error:note(f"{name}: {error}")  # One stuck step never blocks the others.
+        if stopped():return
         try:progressed |= work()
         except ERRORS as error:
             note(f"agents: {error}");return
@@ -306,7 +309,7 @@ def save_log(path, text):
     os.replace(temporary, path)
 
 
-def run(path, *, approve=None, decline=None):
+def run(path, *, approve=None, decline=None, stopped=lambda: False):
     from .autonomy import line
     from .correction import MAX_COMMIT_BYTES
     from .merge_broker import Broker, GhMergeTransport, LimaBridge, host_settings, outside_source
@@ -342,12 +345,12 @@ def run(path, *, approve=None, decline=None):
                     if remote_base(broker) != vm_base() and not bridge.call({"action": "observe"})["running"]:
                         if failed[0] > 1:raise ValueError("No agent ran, because newer code could not be brought in yet")
                         return True  # Someone pushed a moment ago. The next pass settles what it touched, then brings it in.
-                    return session(bridge, bridge.start_session)
+                    return session(bridge, bridge.start_session, stopped=stopped)
                 cycle([("merge", lambda:integrate(broker, events)),
                        ("publish", lambda:publish(bridge, settings["enrollment"], folder, PatientReads(GhTransport()), lambda:remote_base(broker) != vm_base())),
                        ("update", update), ("tidy", lambda:close_abandoned(broker)),
                        ("check", lambda:observe_candidate(broker, fetch)), ("editing", lambda:report_editing(bridge, checkout, vm_base()))],
-                      agents, notes.append)
+                      agents, notes.append, stopped=stopped)
             text = bridge.call({"action": "changes"})["text"]
             unique = list(dict.fromkeys(line(n, 300) for n in notes))
             if unique:text = text.replace("\n## Changes\n", "\n## Problems in the last run\n\n"+"".join(f"- {n}\n" for n in unique)+"\n## Changes\n", 1)

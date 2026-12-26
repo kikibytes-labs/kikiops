@@ -1,63 +1,1609 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KikiOps Control Center</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KikiOps · Control center</title>
 <style>
-:root{color-scheme:dark;--bg:#0b111b;--panel:#131d2a;--line:#27364a;--ink:#edf4fb;--muted:#9bacc1;--green:#59ddac;--yellow:#ffcf7b;--blue:#89baff;--red:#ff9295}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,sans-serif}header{border-bottom:1px solid var(--line);padding:20px max(24px,calc((100vw - 1240px)/2));display:flex;align-items:center;justify-content:space-between;gap:16px}h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:-.6px}h2{font-size:17px}h3{font-size:14px}.logo{display:flex;gap:12px;align-items:center}.mark{display:grid;place-items:center;background:var(--green);color:#082a22;font-weight:850;font-size:21px;width:39px;height:39px;border-radius:10px}.muted{color:var(--muted)}main{max-width:1288px;margin:auto;padding:28px 24px 60px}.health{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-bottom:24px;flex-wrap:wrap}.health h2{font-size:27px;letter-spacing:-.6px}.badge{border:1px solid var(--line);padding:4px 9px;border-radius:999px;white-space:nowrap;color:var(--muted);font-size:12px}.badge.ready,.badge.running{color:var(--blue)}.badge.complete{color:var(--green)}.badge.waiting_ci,.badge.waiting_owner{color:var(--yellow)}.badge.failed,.badge.interrupted{color:var(--red)}.integration{margin-bottom:18px}.integration .table td:first-child{min-width:170px}.badge.reserved{color:var(--yellow)}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:12px;margin-bottom:24px}.metric,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.metric b{font-size:30px;display:block;line-height:1.2;font-variant-numeric:tabular-nums;margin-top:10px}.layout{display:grid;grid-template-columns:minmax(0,2.3fr) minmax(0,1fr);gap:18px}.panel{min-width:0}.heading{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:15px}select,button{background:#192638;border:1px solid #3b4d64;border-radius:7px;padding:8px 10px;color:var(--ink);font:inherit}button{cursor:pointer}.table{overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left}th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}th,td{padding:12px 8px;border-bottom:1px solid var(--line);vertical-align:top}td:first-child{min-width:220px}td .task{font-weight:650;display:block;overflow-wrap:anywhere}.event{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.event:last-child{border:none}.event-row{display:flex;justify-content:space-between;gap:8px}.detail{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 ui-monospace,monospace;color:var(--muted);max-height:360px;overflow:auto}details{margin-top:5px}summary{cursor:pointer;color:var(--blue)}footer{margin-top:20px;color:var(--muted);font-size:12px}@media(max-width:850px){.layout{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}}@media(max-width:480px){header,main{padding:16px}.stats{gap:8px}.metric{padding:12px}}
-
-[hidden]{display:none!important}.unlock{max-width:520px;margin:0 auto 24px;padding:20px;border:1px solid var(--line);border-radius:12px}.unlock label{display:block;margin-top:12px;font-weight:600}.unlock input{width:100%;margin:6px 0 12px;padding:10px;border:1px solid var(--line);border-radius:7px;background:transparent;color:inherit;font:inherit}.unlock button,#lock{cursor:pointer;padding:8px 12px;border-radius:7px;border:1px solid var(--line);color:inherit;background:transparent;font:inherit}.auth-error{margin-top:12px}
-</style></head><body>
-<header><div class="logo"><div class="mark">K</div><div><h1>KikiOps</h1><p class="muted">Engineering operations</p></div></div><span class="badge">Local · read-only</span></header>
-<main><section id="unlock" class="unlock"><h2>Unlock local dashboard</h2><p class="muted">Paste the private access token printed in the terminal when this dashboard started.</p><form id="unlock-form"><label for="access-token">Access token</label><input id="access-token" type="password" autocomplete="off" spellcheck="false" required><button type="submit">Unlock</button></form><p id="auth-error" class="auth-error muted" role="status" aria-live="polite"></p></section><div id="workspace" hidden><section class="health"><div><h2>Control Center</h2><p id="health" class="muted">Loading local queue…</p></div><div><button id="refresh">Refresh</button> <button id="lock">Lock</button></div></section>
-<section class="stats" aria-label="Queue counts" id="stats"></section><section class="panel integration"><div class="heading"><h2>Needs you</h2></div><div id="needs"></div><div class="heading" style="margin-top:20px"><h2>What changed</h2></div><div id="changes"></div></section><section class="panel integration"><div class="heading"><h2>Integration lane</h2><span class="badge">Recorded locally · no live check claims</span></div><div class="table"><table><thead><tr><th>Repository / target</th><th>Candidate</th><th>Priority</th><th>Reservation</th><th>Updated</th></tr></thead><tbody id="integration"></tbody></table></div><p class="muted" id="integration-note"></p></section><div class="layout"><section class="panel"><div class="heading"><h2>Work queue</h2><select aria-label="Filter task status" id="filter"><option value="">All statuses</option><option>ready</option><option>running</option><option>waiting_ci</option><option>waiting_owner</option><option>complete</option><option>failed</option><option>interrupted</option><option>superseded</option></select></div><div class="table"><table><thead><tr><th>Task</th><th>Priority</th><th>Status</th></tr></thead><tbody id="tasks"></tbody></table></div></section>
-<section class="panel"><div class="heading"><h2>Agent queues</h2></div><div id="roles"></div><div class="heading" style="margin-top:20px"><h2>Activity</h2></div><div id="events"></div></section></div><footer>Task metadata stays on this machine. Use the CLI to inspect private reports. Pause, resume, retry and intake are managed through the CLI. A task report is not a release or merge approval.</footer></div></main>
+:root {
+  color-scheme: dark;
+  --bg: #0c0e11;
+  --panel: #14161b;
+  --raised: #1b1e24;
+  --line: #2a2d34;
+  --muted: #9da3af;
+  --ink: #f2f4f7;
+  --accent: #bef66a;
+  --green: #69e6ac;
+  --blue: #71baff;
+  --amber: #f5c26d;
+  --red: #ff8689;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+button,input,select {font:inherit;color:inherit}
+button,select {cursor:pointer}
+button {display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0;border:0;background:none;text-align:left}
+button:disabled {cursor:default;opacity:.55}
+button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+button,select,input {border-radius:8px}
+h1,h2,h3,p {margin:0}
+h1 {font-size:clamp(26px,2.4vw,33px);letter-spacing:-.045em;line-height:1.22;font-weight:650}
+h2 {font-size:16px;font-weight:600;letter-spacing:-.02em;display:flex;align-items:center;gap:10px}
+h3 {font-size:14px;font-weight:600}
+.muted,small {color:var(--muted)}
+small {font-size:12px}
+.wrap {width:min(1320px,92vw);margin:auto}
+.row,.between {display:flex;align-items:center;gap:10px}
+.between {justify-content:space-between}
+.icon {width:18px;height:18px;flex:none;vertical-align:middle}
+.icon-button {width:34px;height:34px;flex:none;color:var(--muted)}
+.icon-button:hover,.ghost:hover {background:var(--line);color:var(--ink)}
+.ghost {background:var(--raised);border:1px solid #323640;padding:7px 13px;font-size:13px;font-weight:550}
+.ghost .icon {width:15px;height:15px}
+.primary {color:#17210b;background:var(--accent);height:44px;padding:0 21px;gap:9px;font-weight:650;letter-spacing:-.015em;white-space:nowrap}
+.primary:hover:enabled {background:#d0ff8c}
+.primary.stop {background:#ff9595;color:#310c0d}
+.primary.stop:hover:enabled {background:#ffa9a9}
+.primary .icon {width:17px;height:17px;fill:currentColor;stroke-width:1}
+header {border-bottom:1px solid #24272e}
+header .wrap {height:68px}
+.brand {font-size:21px;font-weight:690;letter-spacing:-.9px;gap:9px}
+.mark {width:32px;height:32px;color:var(--accent)}
+.mode {gap:7px;margin-left:8px;padding-left:18px;border-left:1px solid #353841;color:#b1b6c0;font-size:13px}
+.mode .icon {width:16px}
+#synced {font-size:12px;gap:8px;color:var(--muted);font-variant-numeric:tabular-nums}
+.dot {width:7px;height:7px;border-radius:50%;display:inline-block;background:currentColor;flex:none}
+#synced .dot {color:var(--green)}
+.panel,dialog {background:var(--panel);border:1px solid var(--line);border-radius:15px;min-width:0;overflow:hidden}
+#unlock {max-width:438px;margin:clamp(48px,14vh,160px) auto 0;padding:32px;box-shadow:0 24px 90px #0003}
+#unlock h1 {font-size:26px;margin:22px 0 10px}
+#unlock p {line-height:1.6}
+#unlock label {display:block;font-weight:550;margin:24px 0 7px;font-size:13px}
+#unlock input {width:100%;background:var(--bg);border:1px solid #363a43;padding:12px 14px}
+#unlock button {margin-top:16px;width:100%}
+#auth-error:empty {display:none}
+#auth-error {margin-top:14px;color:var(--red)}
+.lock-art {height:85px;display:grid;place-items:center;position:relative;isolation:isolate;background:radial-gradient(ellipse,#bef66a10,transparent 70%)}
+.lock-art::before {content:"";position:absolute;inset:0;z-index:-1;background:radial-gradient(#454b53 1px,transparent 1px) center/16px 16px;mask-image:linear-gradient(90deg,transparent,#000 32% 68%,transparent)}
+.lock-art .icon {width:53px;height:53px;padding:13px;background:#222b1c;color:var(--accent);border-radius:14px;border:1px solid #445732;box-shadow:0 0 0 6px #bef66a08}
+.hero {padding:32px 0 25px;gap:20px}
+.hero .row {gap:14px;flex-wrap:wrap}
+#health {color:var(--muted);margin-top:7px;overflow-wrap:anywhere}
+#health button {color:var(--ink);display:inline;text-decoration:underline;text-decoration-color:#555;text-underline-offset:3px}
+#notice {padding:11px 15px;margin-bottom:18px;background:#f5c26d0c;border:1px solid #f5c26d3b;border-radius:9px;color:var(--amber);overflow-wrap:anywhere}
+.badge {display:inline-flex;gap:7px;align-items:center;color:var(--tone,#bac0ca);background:color-mix(in srgb,currentColor 9%,transparent);font-weight:530;font-size:12px;padding:4px 10px;border-radius:20px;white-space:nowrap}
+.badge .dot {width:6px;height:6px}
+#phase {border:1px solid color-mix(in srgb,currentColor 16%,transparent)}
+.ready {--tone:#b19afa}
+.running,.starting,.requeued,.queued {--tone:var(--blue)}
+.complete,.session_started,.active {--tone:var(--green)}
+.waiting_ci,.stopping,.paused,.reserved {--tone:var(--amber)}
+.waiting_owner {--tone:#ffab80}
+.attention,.failed,.interrupted,.intake_blocked,.denied,.owner_denied,.publication_unknown {--tone:var(--red)}
+.publishing,.rework_requested {--tone:var(--blue)}
+.owner_approved,.draft_created,.retry_approved {--tone:var(--green)}
+.superseded {--tone:#a2a9b6}
+.overview {display:grid;grid-template-columns:minmax(0,2.25fr) minmax(325px,1fr);gap:18px}
+.bar {padding:0 21px;min-height:57px;border-bottom:1px solid var(--line)}
+.bar h2>.icon {color:#abb2c0}
+.hint {font-size:12px;color:var(--muted);gap:6px}
+.hint .icon {width:15px;height:15px}
+#map {display:grid;grid-template-columns:20.5% 22% 30%;justify-content:space-between;align-items:center;position:relative;padding:24px 5%;min-height:340px;gap:0;isolation:isolate;
+  background-color:#101216;background-image:radial-gradient(#2a2e35 .85px,transparent .95px);background-size:17px 17px;background-position:center}
+#wires {width:100%;height:100%;position:absolute;inset:0;overflow:visible;z-index:-1;pointer-events:none}
+.wire {fill:none;stroke:#515764;stroke-width:1.6;stroke-linecap:round}
+.wire.flow {stroke:var(--blue);stroke-dasharray:6 9;animation:flow 1.2s linear infinite}
+@keyframes flow {to{stroke-dashoffset:-30}}
+@keyframes spin {to{transform:rotate(360deg)}}
+.node {position:relative;background:#1c1f26;border:1px solid #383c46;border-radius:12px;box-shadow:0 4px 10px #0003;transition:background .15s,border-color .15s;width:100%;gap:10px;font-size:14px;font-weight:560;letter-spacing:-.015em}
+.node:hover,.node[aria-pressed=true],.node.executing {border-color:var(--tone);background:color-mix(in srgb,var(--tone) 7%,#191b21);box-shadow:0 0 0 3px color-mix(in srgb,var(--tone) 10%,transparent)}
+.node::before,.node::after {content:"";position:absolute;top:50%;width:7px;height:7px;transform:translateY(-50%);border:2px solid #191b21;border-radius:50%;background:var(--tone)}
+.node::before {left:-6px}
+.node::after {right:-6px}
+.node.ready::before,#outcomes .node::after {display:none}
+.tile {display:inline-grid;place-items:center;flex:none;background:color-mix(in srgb,var(--tone) 12%,transparent);color:var(--tone);width:32px;height:32px;border-radius:9px}
+.major {flex-direction:column;align-items:stretch;padding:17px;gap:10px}
+.major .row {gap:9px}
+.major .number {font-size:30px;line-height:1.2;letter-spacing:-.04em;font-weight:600}
+.major small {font-weight:450;letter-spacing:0;margin-left:7px}
+.executing .icon {animation:spin 3s linear infinite}
+#outcomes {display:grid;gap:14px}
+#outcomes .node {padding:11px 14px;justify-content:flex-start;font-size:13px}
+#outcomes .number {font-size:19px;font-weight:600;margin-left:auto}
+.usage {border-top:1px solid var(--line);color:var(--muted);font-size:12px;padding:0 21px;min-height:49px;gap:22px;flex-wrap:wrap}
+.usage .row {gap:7px}
+.usage b {color:var(--ink);font-size:13px;font-weight:600}
+.usage .icon {width:16px;height:16px}
+.usage .period {margin-left:auto}
+#inspector {display:flex;flex-direction:column}
+#feed {flex:1;height:0;min-height:0;flex-basis:0;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#3a3d46 transparent;padding:4px 20px 13px}
+#inspector h2 .tile {width:28px;height:28px}
+#inspector .number {font-size:13px;color:var(--muted)}
+#close-stage {margin-right:-8px}
+#feed .muted {margin:13px 0;font-size:13px}
+.event,.entry {display:flex;align-items:center;gap:12px;position:relative;width:100%;min-width:0;justify-content:flex-start;padding:11px 0}
+.event+.event::before {content:"";position:absolute;width:1px;height:22px;bottom:calc(50% + 16px);left:14px;background:#373b44}
+.event .tile {border-radius:50%;width:30px;height:30px}
+.event .icon {width:16px;height:16px}
+.event .content,.entry .content {flex:1;min-width:0}
+.event strong,.entry strong {display:block;font-size:13px;font-weight:530;overflow-wrap:anywhere}
+.event small,.entry small {display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:12px;margin-top:2px}
+.event time {font:11px var(--mono);color:var(--muted)}
+button.event:hover strong,.entry:hover strong,tr:hover .task {color:var(--accent)}
+.entry {border-top:1px solid var(--line);border-radius:0}
+.entry .icon {width:15px;color:var(--muted)}
+.empty {padding:36px 8px;color:var(--muted);text-align:center;font-size:13px}
+.empty .icon {display:block;margin:0 auto 10px;width:24px;height:24px}
+.records {margin-bottom:18px}
+.records .table-wrap {max-height:480px;scrollbar-width:thin}
+.records thead th {position:sticky;top:0;z-index:1}
+#record-guide {display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;padding:12px 21px;border-bottom:1px solid var(--line);color:var(--muted);font-size:13px}
+#record-guide strong {color:var(--ink)}
+#record-guide button {color:var(--accent);margin-left:auto}
+#owner-banner {margin-bottom:18px;padding:17px 21px;border:1px solid #926037;background:linear-gradient(110deg,#352619,#201e1c);border-radius:14px}
+#owner-banner h2 {color:#ffc18b}
+#owner-banner .owner-item {display:flex;align-items:center;gap:14px}
+#owner-banner .owner-item+.owner-item {margin-top:12px;padding-top:12px;border-top:1px solid #ffffff20}
+#owner-banner .owner-item span {flex:1;overflow-wrap:anywhere;font-weight:550}
+#owner-banner .owner-item small {display:block;margin-top:2px;color:#c9bba9;font-weight:400}
+#owner-banner .owner-item strong {font:13px var(--mono);color:#ffc18b}
+#owner-banner .owner-item button {background:#ffc18b;color:#321d09;font-size:13px;font-weight:640;padding:9px 15px;flex:none}
+#owner-banner .owner-item button:hover {background:#ffd5af}
+#owner-list {max-height:185px;overflow:auto;scrollbar-width:thin;margin-top:10px}
+#owner-all {color:#ffc18b;margin-top:12px}
+.record-title {white-space:normal;min-width:160px;max-width:360px}
+.record-title .row {margin-bottom:5px;font-size:12px}
+.record-title button.review-ref,.task-link {color:var(--accent)}
+.record-title button.review-ref:hover,.task-link:hover {text-decoration:underline}
+.route {display:flex;align-items:center;gap:3px;flex-wrap:wrap;white-space:normal}
+.route button {gap:5px;font-size:12px;padding:6px 5px;color:var(--tone,var(--muted))}
+.route button:hover {background:#ffffff12}
+.route .icon {width:14px;height:14px}
+.route>.icon {color:#636b78;width:12px}
+.stage-heading th {padding:9px 20px;font-weight:580;color:var(--ink);border-top:1px solid var(--line);background:#1b1f27}
+.stage-heading .icon {margin-right:9px;color:var(--blue);width:16px}
+.stage-heading small {padding-left:8px}
+.ci-meter {min-width:136px;display:grid;gap:5px;text-align:left;justify-content:stretch;font-size:12px;white-space:normal}
+.ci-meter progress {appearance:none;width:100%;height:6px;border:0;border-radius:8px;overflow:hidden;background:#353a45;accent-color:var(--tone,var(--blue))}
+.ci-meter progress::-webkit-progress-bar {background:#353a45}
+.ci-meter progress::-webkit-progress-value {background:var(--tone,var(--blue));border-radius:8px}
+.ci-meter progress::-moz-progress-bar {background:var(--tone,var(--blue))}
+.ci-meter span {color:var(--tone,var(--muted))}
+.ci-meter small {font-size:11px}
+.check-set .ci-meter {margin:16px 0;font-size:14px;gap:8px}
+.check-set .ci-meter small {font-size:13px}
+.check-set .ci-meter progress {height:9px}
+.dropped,.owner_dropped {--tone:#c3adac}
+.decision .drop {background:#ff868912;border:1px solid #ff86894a;color:var(--red)}
+.decision .deny {background:#f5c26d0c;border:1px solid #f5c26d40;color:var(--amber)}
+.decision button:hover:enabled {filter:brightness(1.15)}
+.decision-key .drop {color:var(--red)}
+.tabs {gap:24px;max-width:100%}
+.tabs button {position:relative;gap:8px;color:var(--muted);height:60px;border-radius:0;font-size:14px;font-weight:530;white-space:nowrap}
+.tabs button:hover,.tabs button[aria-pressed=true] {color:var(--ink)}
+.tabs button[aria-pressed=true]::after {position:absolute;content:"";bottom:-1px;left:0;right:0;height:2px;background:var(--accent)}
+.count {font-size:11px;background:#2b2e35;color:#cdd1db;border-radius:6px;padding:2px 7px;font-weight:600;min-width:20px;text-align:center}
+select {appearance:none;border:1px solid #343841;background:var(--raised);padding:7px 33px 7px 12px;font-size:12px}
+.select {position:relative;display:flex}
+.select .icon {width:15px;position:absolute;right:10px;pointer-events:none;align-self:center}
+.table-wrap {overflow:auto}
+table {width:100%;border-collapse:collapse;text-align:left;font-size:13px;white-space:nowrap}
+th {font-size:12px;color:var(--muted);font-weight:500;background:#171a20}
+th,td {padding:12px 21px}
+td {border-top:1px solid #262930;color:#c4c9d3}
+tr.clickable {cursor:pointer}
+tr.clickable:hover {background:#ffffff03}
+.task {font-weight:530;color:var(--ink);max-width:100%;display:block;white-space:normal;overflow-wrap:anywhere}
+.task-id,code {font:12px var(--mono);color:var(--muted)}
+.task-cell {width:43%}
+.priority {gap:7px;font:12px var(--mono);display:inline-flex;align-items:center}
+.priority .icon {width:15px;color:var(--tone,var(--muted))}
+.p0 {--tone:var(--red)}.p1 {--tone:#ffa86b}.p2 {--tone:#f5d37d}
+.arrow {text-align:right;color:var(--muted);width:1%}
+.arrow .icon {width:16px}
+#pager,#lane-note {border-top:1px solid var(--line);color:var(--muted);font-size:12px;padding:10px 21px}
+#pager {justify-content:flex-end}
+footer {color:var(--muted);padding:17px 1px 30px;font-size:12px;flex-wrap:wrap}
+footer .icon {width:15px}
+dialog {width:min(460px,92vw);max-height:90dvh;padding:0;color:inherit;overflow:auto;box-shadow:0 25px 95px #0006}
+dialog::backdrop {background:#030509a8;backdrop-filter:blur(3px)}
+dialog .bar {position:sticky;top:0;background:var(--panel);z-index:1}
+.dialog-body {padding:22px}
+#detail-title {font-size:21px;line-height:1.35;letter-spacing:-.03em;overflow-wrap:anywhere;margin-bottom:12px}
+#detail-summary {font-size:13px;margin:12px 0}
+dl {display:grid;grid-template-columns:auto 1fr;gap:9px 14px;margin:19px 0;font-size:13px}
+dt {color:var(--muted)}
+dd {margin:0;text-align:right;overflow-wrap:anywhere}
+#report {padding:11px 13px;background:var(--raised);border-radius:8px;font-size:12px;margin-bottom:18px}
+#report code {display:block;margin-top:5px;color:var(--accent);overflow-wrap:anywhere}
+.discussion {padding:14px;margin:14px 0;border:1px solid #363b44;border-radius:10px;background:#191c22;overflow-wrap:anywhere;font-size:13px}
+.discussion p {white-space:pre-wrap;margin-top:6px;unicode-bidi:plaintext}
+.discussion h3 {margin-bottom:5px}
+.discussion button.link {color:var(--accent);margin-top:10px;text-decoration:underline;text-underline-offset:3px}
+.discussion textarea {display:block;width:100%;min-height:68px;margin:6px 0 12px;padding:10px;color:inherit;font:inherit;resize:vertical;border:1px solid #424954;background:var(--bg);border-radius:7px}
+.discussion textarea:focus-visible {outline:2px solid var(--accent)}
+.discussion label {display:block;margin:15px 0 5px}
+.decision {margin-top:12px;align-items:stretch}
+.decision button {flex:1;min-height:42px;height:auto;padding:9px;font-size:13px;text-align:center;white-space:normal}
+#decision-message {color:var(--amber);font-size:13px;overflow-wrap:anywhere}
+#decision-message:empty {display:none}
+#detail-body:has(.discussion) #report {display:none}
+.discussion .reason {color:var(--amber)}
+.discussion code {display:block;margin-top:6px}
+.discussion details {margin-top:10px}
+.discussion summary {cursor:pointer;color:var(--accent)}
+#detail-body .history .discussion {margin:8px 0;background:var(--panel)}
+.waiting_owner.has-work {border-color:#916044}
+.review-ref {font:12px var(--mono);color:var(--accent);white-space:nowrap;letter-spacing:-.02em}
+#details {width:min(1150px,95vw);max-height:92dvh}
+#details .bar {gap:18px;z-index:2}
+#detail-id {overflow:hidden;min-width:0}
+#detail-id .review-ref {font-size:14px}
+#detail-id .subject {text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#details .review-body {display:grid;grid-template-columns:minmax(252px,28%) minmax(0,1fr)}
+#details .review-body>div,#path {min-width:0;overflow-y:auto;height:calc(92dvh - 250px);min-height:250px;scrollbar-width:thin}
+#path {padding:20px 15px;background:#101216;border-right:1px solid var(--line)}
+#path>h3 {padding:0 8px 13px}
+.step {position:relative;display:flex;width:100%;padding:12px;gap:12px;align-items:flex-start;justify-content:flex-start;border:1px solid transparent;border-radius:10px;isolation:isolate}
+.step+.step::before {content:"";position:absolute;width:1px;bottom:calc(100% - 12px);height:calc(100% - 24px);left:27px;background:#434954;z-index:-1}
+.step .tile {width:30px;height:30px;border-radius:50%;color:var(--tone,#abb2c0);background:color-mix(in srgb,var(--tone,#abb2c0) 16%,#171a20)}
+.step .tile .icon {width:16px}
+.step .content {display:grid;gap:3px;min-width:0;font-size:13px;overflow-wrap:anywhere}
+.step .content strong {font-size:13px}
+.step .content small {display:block;font-size:11px;color:var(--tone,var(--muted))}
+.step:hover {background:#ffffff09}
+.step[aria-pressed=true] {background:#20271c;border-color:#52653d}
+.step[aria-pressed=true]::before {display:none}
+#path .muted {padding:13px 8px 0;font-size:12px}
+.decision-key {padding:11px 20px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);gap:7px 16px;flex-wrap:wrap}
+.decision-key button {gap:6px}
+.decision-key button:hover {color:white}
+.decision-key .icon {width:14px;height:14px}
+.decision-key strong {font-weight:550;color:var(--green)}
+.decision-key .retry {color:var(--amber)}
+.phase-label {font-size:12px;color:var(--muted);margin-bottom:8px}
+@media(max-width:740px) {
+  #details .review-body {display:block}
+  #details .review-body>div {overflow:visible;max-height:none}
+  #path {max-height:none;overflow-x:auto;display:flex;gap:7px;border-bottom:1px solid var(--line);padding:10px}
+  #path h3,#path .muted,.step+.step::before {display:none}
+  .step {min-width:165px;padding:8px;gap:7px}
+  .step .content span {display:none}
+  .decision-key {padding:10px 14px}
+  .tabs {gap:14px;flex-wrap:wrap}
+}
+.timeline {padding-top:18px;border-top:1px solid var(--line)}
+#timeline .event {padding:9px 0}
+#timeline .event+.event::before {height:16px}
+#confirm p {margin-bottom:20px}
+#confirm .row {justify-content:flex-end}
+@media(max-width:1190px) {
+  .wrap {width:94vw}
+  .overview {grid-template-columns:minmax(0,2.3fr) minmax(292px,1fr);gap:14px}
+  #map {padding:22px 4%;grid-template-columns:23% 24% 32%}
+  .major {padding:13px}
+  #outcomes .node {gap:7px;padding:11px}
+  .usage {gap:15px}
+  td,th {padding-inline:15px}
+}
+@media(max-width:1010px) {
+  .overview {grid-template-columns:1fr}
+  #feed {height:235px;flex:none}
+  #map {min-height:312px;grid-template-columns:21% 23% 31%}
+  .bar {padding:0 17px}
+  .hero {padding:25px 0 20px}
+}
+@media(max-width:740px) {
+  .wrap {width:calc(100% - 32px)}
+  #synced,.tabs .icon,.hint,.hide-narrow {display:none}
+  header .wrap {height:60px}
+  .mode {font-size:12px;margin-left:2px;padding-left:10px}
+  .brand {font-size:19px;gap:6px}
+  .mark {width:27px}
+  .hero {align-items:flex-start;flex-direction:column;gap:16px}
+  #control {width:100%}
+  #map {padding:22px 5%;grid-template-columns:35% 49%;grid-template-rows:1fr 1fr;grid-template-areas:"ready out" "running out";min-height:290px}
+  #outcomes {grid-area:out;gap:12px}
+  #outcomes .node {font-size:12px;padding:11px 9px;gap:7px;line-height:1.2;min-height:53px}
+  #outcomes .number {font-size:17px}
+  .tile {width:27px;height:27px}
+  .tile .icon {width:16px}
+  .major {max-width:160px;padding:13px;font-size:13px}
+  .major .number {font-size:26px}
+  .major .row {gap:6px}
+  .node.ready {grid-area:ready;align-self:end;margin-bottom:18px}
+  .node.running {grid-area:running;align-self:start;margin-top:18px}
+  .node.ready::after,.node.running::before {left:50%;transform:translateX(-50%)}
+  .node.ready::after {top:auto;bottom:-6px}
+  .node.running::before {top:-6px}
+  .usage {gap:8px 14px;padding:10px 14px;font-size:11px}
+  .usage .period {display:none}
+  .records .bar {flex-wrap:wrap;padding:0 14px;gap:0}
+  .tabs {gap:16px;overflow:auto}
+  .tabs button {height:51px;font-size:13px;gap:5px}
+  .count {padding:1px 5px}
+  .select {margin:10px 0}
+  td,th {padding:12px}
+  .task-cell {width:auto}
+  td .row {flex-wrap:wrap;gap:5px}
+  .arrow {padding-left:0}
+  .table-wrap .badge {padding:4px 8px;font-size:11px}
+  #unlock {padding:24px}
+}
+@media(max-width:420px) {
+  #map {padding-inline:4%}
+  .major {padding:12px 9px}
+  .major .tile {width:22px;height:24px}
+  #outcomes .tile {width:20px;height:23px}
+  .usage .icon,.mode .icon {display:none}
+  .usage {justify-content:space-between}
+  .tabs {gap:12px}
+  .priority-col {display:none}
+}
+#journey {display:flex;align-items:center;gap:26px;overflow:auto;padding:20px 22px;min-height:114px;border-bottom:1px solid var(--line);
+  background:radial-gradient(#282d33 .8px,transparent .9px) center/15px 15px #101216;scrollbar-width:thin}
+.hop {flex:1 0 132px;max-width:205px;position:relative;display:grid;gap:6px;justify-content:stretch;padding:12px;
+  background:#1b1e24;border:1px solid #383e48;border-radius:10px}
+.hop+.hop::before {content:"";position:absolute;right:100%;width:26px;border-top:1px solid #686e79;top:50%}
+.hop+.hop::after {content:"";position:absolute;right:calc(100% + 4px);top:calc(50% - 3px);width:6px;height:6px;
+  transform:rotate(45deg);border-top:1.5px solid #9fa6b1;border-right:1.5px solid #9fa6b1}
+.hop .row {gap:7px;font-weight:600;font-size:13px;white-space:nowrap}
+.hop small {color:var(--tone,var(--muted));font-size:11px}
+.hop .icon {color:var(--tone,var(--muted));width:16px;height:16px}
+.hop:hover,.hop[aria-pressed=true] {border-color:var(--accent);background:#232b1e;box-shadow:0 0 0 3px #bef66a12}
+.hop.owner_denied+.hop::before {border-top:2px dashed var(--amber)}
+.hop.owner_denied+.hop::after {border-color:var(--amber)}
+#review-tools {display:flex;gap:20px;align-items:center;overflow-x:auto;padding:0 21px;border-bottom:1px solid var(--line)}
+#review-tools button {height:49px;color:var(--muted);font-size:13px;white-space:nowrap;border-radius:0;border-bottom:2px solid transparent}
+#review-tools button[aria-pressed=true] {color:var(--ink);border-color:var(--accent)}
+#review-tools button.jump {margin-left:auto;color:#ffab80}
+#review-tools button:hover {color:var(--accent)}
+.thread-item {border-left:2px solid #485263;margin:18px 0;padding:0 0 0 16px;overflow-wrap:anywhere}
+.thread-item.owner {border-color:var(--amber)}
+.thread-item small {display:block;margin:5px 0}
+.thread-item p,.thread-item li {white-space:pre-wrap;unicode-bidi:plaintext;margin-top:6px}
+.thread-item button,.link {color:var(--accent);font-size:13px}
+.thread-item li {margin-left:10px}
+.result-line {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.result-line small {display:block}
+.result-line button:hover {color:var(--accent)}
+.check-set {margin-top:20px}
+.check-set h3 {font-size:16px}
+.check-set p {margin:7px 0;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.check-set .warning {color:var(--amber)}
+.check-set a {color:var(--accent)}
+.passed,.submitted {--tone:var(--green)}
+.pending,.not_run,.skipped {--tone:var(--amber)}
+.blocked,.timeout,.cancelled {--tone:var(--red)}
+.diff {font:12px/1.7 var(--mono);white-space:pre;overflow:auto;background:#0f1115;border:1px solid var(--line);border-radius:10px}
+.diff-line {display:block;min-width:100%;width:max-content;padding:0 12px;tab-size:4;unicode-bidi:isolate}
+.diff-line.add {color:#9bf3bc;background:#174a303d}
+.diff-line.remove {color:#ffb3ae;background:#6f212a47}
+.diff-line.hunk {color:#99cbfd;background:#1b2a3b}
+.diff-line.filename {color:#eceff5;background:#252932;font-weight:600;padding-block:4px}
+.revision {display:flex;gap:8px;flex-wrap:wrap;margin:15px 0}
+.revision button[aria-pressed=true] {color:var(--accent);border-color:#628344}
+.overview-tools {display:flex;gap:10px;align-items:stretch}
+#alerts {position:relative}
+#alerts.has-alerts {color:var(--amber)}
+#alerts-panel {padding:18px 22px;margin:0 0 18px}
+#alerts-list {max-height:260px;overflow:auto}
+#alerts-list .entry {margin-top:8px}
+#inbox-hint {font-size:12px;color:var(--muted);margin-top:6px}
+#create-form {display:grid;gap:14px}
+#create-form label {display:grid;gap:6px;font-size:13px}
+#create-form input,#create-form select,#create-form textarea {padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid #363a43;font:inherit;color:var(--ink);width:100%}
+#create-error {color:var(--red)}
+#create-error:empty {display:none}
+#create-form .row {justify-content:flex-end}
+#usage-note {font-size:12px;color:var(--muted);padding:0 21px 12px}
+#usage-note:empty {display:none}
+@media(max-width:740px) {
+  #details .review-body>div,#path {height:auto;min-height:0}
+  #owner-banner {padding:14px}
+  #owner-banner .owner-item {display:grid;grid-template-columns:auto 1fr;gap:8px}
+  #owner-banner .owner-item button {grid-column:1/-1}
+  #owner-list {max-height:220px}
+  #record-guide {padding:10px 14px;font-size:12px}
+  .records .tabs {flex-wrap:wrap;row-gap:0;overflow:visible}
+  .records .tabs button {flex:none;height:43px}
+  .records .bar {min-width:0}
+  .decision {display:grid;grid-template-columns:1fr 1fr}
+  .decision .primary {grid-column:1/-1}
+  .record-title {min-width:0}
+  .record-title .row {margin-bottom:5px}
+  .records table.cards,.cards tbody {display:block}
+  .cards thead,.cards .arrow {display:none}
+  .cards tr {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px 6px;padding:14px;border-top:1px solid var(--line)}
+  .cards td {padding:0;border:0;white-space:normal}
+  .cards .route-cell,.cards .ci-cell {grid-column:1/-1}
+  .cards .route-cell {grid-row:2}
+  .cards .status-cell {grid-row:1;grid-column:2}
+  .cards .ci-meter {width:100%}
+  .cards .ci-cell:has(.no-ci) {display:none}
+  .route {gap:2px}
+  .route button {padding:6px 2px}
+  .route button .icon {display:none}
+  #details .review-body>div {padding:16px}
+  #journey {padding:14px;min-height:96px}
+  #path {display:none}
+  #review-tools {padding:0 15px;gap:18px}
+  #review-tools button {height:45px}
+  .overview-tools {width:100%}
+  #tools {gap:4px}
+  #tools .ghost {padding:6px 9px}
+  #tools .ghost .icon {display:none}
+  #usage-note {padding:0 14px 12px}
+  #review-tools .icon {display:none}
+  .mode {display:none}
+}
+@media(prefers-reduced-motion:reduce) {* {animation:none!important;transition:none!important}}
+.merged {--tone:var(--green)}
+.open,.fixing {--tone:var(--blue)}
+.route {flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap between">
+    <div class="row">
+      <div class="brand row">
+        <svg class="mark" viewBox="0 0 36 36" fill="currentColor" aria-hidden="true">
+          <path d="M3 4h8v28H3zM13 17 23 4h10L22 17l11 15H23L13 19z"/>
+          <path opacity=".54" d="m13 24 6 8h-6z"/>
+        </svg>KikiOps
+      </div>
+      <div class="mode row"><span data-icon="cube"></span><span id="mode">Local dashboard</span></div>
+    </div>
+    <div class="row" id="tools" hidden>
+      <span class="row" id="synced"><i class="dot"></i><span id="timestamp"></span></span>
+      <button class="icon-button" id="refresh" aria-label="Refresh dashboard" title="Refresh dashboard" data-icon="refresh"></button>
+      <button class="ghost" id="alerts" aria-expanded="false" aria-controls="alerts-panel"><span data-icon="bell"></span>Alerts <span id="alert-count"></span></button>
+      <button class="ghost" id="lock"><span data-icon="lock"></span>Lock</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="panel" id="unlock">
+    <div class="lock-art"><span data-icon="lock"></span></div>
+    <h1>Unlock dashboard</h1>
+    <p class="muted">Enter the private access token printed in the terminal where you started KikiOps.</p>
+    <form id="unlock-form">
+      <label for="access-token">Access token</label>
+      <input id="access-token" type="password" placeholder="Paste your token" autocomplete="off" spellcheck="false" required>
+      <button type="submit" class="primary">Unlock dashboard <span data-icon="right"></span></button>
+    </form>
+    <p id="auth-error" role="status"></p>
+  </section>
+  <div id="workspace" hidden>
+    <section class="hero between">
+      <div>
+        <div class="row"><h1>Control center</h1><span class="badge" id="phase" role="status"></span></div>
+        <p id="health"></p>
+      </div>
+      <div class="overview-tools"><button class="primary" id="control"></button></div>
+    </section>
+    <p id="notice" role="alert" hidden></p>
+    <section id="owner-banner" aria-labelledby="owner-title" hidden>
+      <h2><span data-icon="bell"></span><span id="owner-title" role="alert"></span></h2>
+      <div id="owner-list"></div>
+      <button id="owner-all" hidden>View all waiting tasks</button>
+    </section>
+    <section class="panel" id="alerts-panel" hidden>
+      <div class="between"><h2>Needs your attention</h2><button class="icon-button" id="close-alerts" aria-label="Close alerts" data-icon="close"></button></div>
+      <p id="inbox-hint" role="status"></p><div id="alerts-list"></div>
+    </section>
+    <section class="panel records" aria-label="Queue records">
+      <div class="bar between">
+        <div class="row tabs" role="group" aria-label="Record type">
+          <button data-tab="reviews"><span data-icon="branch"></span>Overview <span id="review-count" class="count"></span></button>
+          <button data-tab="tasks"><span data-icon="list"></span>Tasks by stage <span id="task-count" class="count"></span></button>
+          <button data-tab="ci"><span data-icon="shield"></span>CI progress <span id="ci-count" class="count"></span></button>
+          <button data-tab="roles"><span data-icon="users"></span>Agents</button>
+          <button data-tab="integration"><span data-icon="merge"></span>Integration</button>
+        </div>
+        <label class="select" id="filter-wrap">
+          <select id="filter" aria-label="Filter tasks by status">
+            <option value="all">All statuses</option>
+            <option value="ready">Ready</option>
+            <option value="running">Running</option>
+            <option value="waiting_ci">Waiting on CI</option>
+            <option value="waiting_owner">Owner review</option>
+            <option value="complete">Complete</option>
+            <option value="attention">Needs attention</option>
+            <option value="failed">Failed</option>
+            <option value="interrupted">Interrupted</option>
+            <option value="submitted">Reported</option>
+            <option value="superseded">Superseded</option>
+          </select>
+          <span data-icon="down"></span>
+        </label>
+      </div>
+      <div id="record-guide"></div>
+      <div class="table-wrap" id="record-scroll"><table id="record-table"><thead id="columns"></thead><tbody id="records"></tbody></table></div>
+      <div class="empty" id="empty" hidden></div>
+      <div id="pager" class="row" hidden>
+        <span id="range"></span><button class="icon-button" id="prev" aria-label="Previous page" data-icon="left"></button>
+        <button class="icon-button" id="next" aria-label="Next page" data-icon="right"></button>
+      </div>
+      <p id="lane-note" hidden></p>
+    </section>
+    <div class="overview">
+      <section class="panel" aria-label="Process map">
+        <div class="bar between">
+          <h2><span data-icon="branch"></span>Task queue</h2>
+          <span class="row hint"><span data-icon="pointer"></span>Select a stage to inspect</span>
+        </div>
+        <div id="map">
+          <svg id="wires" aria-hidden="true"></svg>
+          <div id="outcomes"></div>
+        </div>
+        <div class="row decision-key">
+          <button id="inspect-owner">Owner review <span data-icon="right"></span><strong>Approve</strong> <span data-icon="right"></span> Continue</button>
+          <button id="inspect-rework"><strong class="retry">Deny &amp; rework</strong> <span data-icon="refresh"></span> Owner review</button>
+          <button id="inspect-dropped"><strong class="drop">Deny &amp; drop</strong> <span data-icon="right"></span> No follow-up</button>
+        </div>
+        <div class="usage row">
+          <span class="row"><span data-icon="chip"></span>Model dispatches <b id="models"></b></span>
+          <span class="row"><span data-icon="terminal"></span>Local dispatches <b id="locals"></b></span>
+          <span class="row period"><span data-icon="clock"></span>Last 24 hours</span>
+        </div>
+        <div id="usage-note"></div>
+      </section>
+      <section class="panel" id="inspector" aria-labelledby="side-title">
+        <div class="bar between">
+          <h2 id="side-title" tabindex="-1"></h2>
+          <button class="icon-button" id="close-stage" aria-label="Back to activity" title="Back to activity" data-icon="close"></button>
+        </div>
+        <div id="feed"></div>
+      </section>
+    </div>
+    <footer class="between">
+      <span class="row"><span data-icon="shield"></span>Local dashboard · Lock when you step away</span>
+      <span id="marker"></span>
+    </footer>
+  </div>
+</main>
+<dialog id="details" aria-labelledby="detail-id">
+  <div class="bar between"><h2 id="detail-id"></h2><button class="icon-button" aria-label="Close task details" id="close-detail" data-icon="close"></button></div>
+  <nav id="journey" aria-label="Change flow"></nav>
+  <nav id="review-tools" aria-label="Review sections"></nav>
+  <div class="review-body">
+    <nav id="path" aria-label="Change history"></nav>
+    <div class="dialog-body" id="detail-body"></div>
+  </div>
+</dialog>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <div class="dialog-body">
+    <h2 id="confirm-title">Start KikiOps?</h2>
+    <p id="confirm-text" class="muted"></p>
+    <div class="row"><button class="ghost" id="cancel">Cancel</button><button class="primary" id="start">Start KikiOps</button></div>
+  </div>
+</dialog>
 <script>
-let data;
-const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};
-const statusName=s=>s.replaceAll('_',' ');
-function render(){
-const c=data.counts, health=document.querySelector('#health');health.textContent=data.paused?'Dispatch paused — inspect CLI status for details':(c.running||0)>0?'Task execution recorded in queue':'Dispatch enabled · no task recorded running';
-if(data.recovery_pending){health.textContent='Recovery required — verify abandoned workers have stopped before resuming.'}
-if(data.controller_observed_at){health.textContent+=' · Last recorded: '+data.controller_state+' '+new Date(Number(data.controller_observed_at)*1000).toLocaleString();}
-if(data.controller_stop_reason){health.textContent+=' · '+data.controller_stop_reason;}
-const stats=document.querySelector('#stats');stats.replaceChildren();for(const [label,n] of [['Ready',c.ready||0],['Running',c.running||0],['Waiting',(c.waiting_ci||0)+(c.waiting_owner||0)],['Complete',c.complete||0],['Needs attention',(c.failed||0)+(c.interrupted||0)],['Model dispatches (24h)',data.dispatches_last_24h||0],['Local dispatches (24h)',data.local_dispatches_last_24h||0]]){const e=el('div',undefined,'metric');e.append(el('span',label,'muted'),el('b',n));stats.append(e)}
-const needs=document.querySelector('#needs');needs.replaceChildren();for(const n of data.needs_you||[]){const item=el('div',undefined,'event');item.append(el('strong',n.title),el('p',n.project+' · finding '+n.id+' · '+n.note,'muted'));needs.append(item)}if(!needs.children.length)needs.append(el('p','Nothing right now.','muted'));
-const changes=document.querySelector('#changes');changes.replaceChildren();for(const c of data.changes||[]){const item=el('div',undefined,'event');item.append(el('span',c.text),el('p',c.project+' · '+new Date(c.created*1000).toLocaleString(),'muted'));changes.append(item)}if(!changes.children.length)changes.append(el('p','No changes yet.','muted'));
-const train=data.integration_train||{entries:[],truncated:false},lane=document.querySelector('#integration');lane.replaceChildren();
-for(const t of train.entries){const tr=el('tr'),repo=el('td'),candidate=el('td'),priority=el('td'),state=el('td');repo.append(el('span',t.repository,'task'),el('span',t.target,'muted'));candidate.append(el('span','PR #'+t.pr,'task'),el('span','Ticket #'+t.id,'muted'));priority.append(el('span',t.severity,'badge'));state.append(el('span',statusName(t.status),'badge '+t.status));tr.append(repo,candidate,priority,state,el('td',new Date(t.updated*1000).toLocaleString(),'muted'));lane.append(tr)}
-if(!train.entries.length){const tr=el('tr'),td=el('td','No active integration tickets recorded.','muted');td.colSpan=5;tr.append(td);lane.append(tr)}
-document.querySelector('#integration-note').textContent=(train.truncated?'Showing the first 200 active tickets. ':'')+'Use the merge-train CLI to inspect exact revisions and current remote evidence. A reservation is not merge approval.';
-const tbody=document.querySelector('#tasks');tbody.replaceChildren();const selected=document.querySelector('#filter').value;const ts=data.tasks.filter(t=>!selected||t.status===selected);for(const t of ts){const tr=el('tr'),task=el('td'),pri=el('td'),st=el('td');task.append(el('span','#'+t.id+' '+t.title,'task'),el('span',t.project+' · '+t.role,'muted'));if(t.has_report)task.append(el('p','Private report available via CLI: report '+t.id,'muted'));pri.append(el('span',t.severity,'badge'));st.append(el('span',statusName(t.status),'badge '+t.status));tr.append(task,pri,st);tbody.append(tr)}if(!ts.length){const tr=el('tr'),td=el('td','No tasks match this view.','muted');td.colSpan=3;tr.append(td);tbody.append(tr)}
-const roles=document.querySelector('#roles');roles.replaceChildren();for(const r of data.roles||[]){const item=el('div',undefined,'event');item.append(el('strong',r.role),el('p',r.running+' running · '+r.ready+' ready · '+r.waiting+' waiting','muted'));roles.append(item)}if(!roles.children.length)roles.append(el('p','No active agent queues.','muted'));
-const events=document.querySelector('#events');events.replaceChildren();for(const e of data.events.slice(0,20)){const item=el('div',undefined,'event'),row=el('div',undefined,'event-row');row.append(el('strong',statusName(e.kind)),el('span',new Date(e.created*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),'muted'));item.append(row);if(e.task_id)item.append(el('p','Task #'+e.task_id,'muted'));events.append(item)}if(!data.events.length)events.append(el('p','No recorded activity.','muted'))
+"use strict";
+const $=id=>document.getElementById(id);
+const el=(tag,text,cls)=>{
+  const node=document.createElement(tag);
+  if(text!==undefined) node.textContent=text;
+  if(cls) node.className=cls;
+  return node;
+};
+const paths={
+  bell:"M5 10a7 7 0 1 1 14 0v4l2 3H3l2-3zM10 21h4",
+  lock:"M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 15v2",
+  cube:"m12 2 9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5",
+  right:"m9 6 6 6-6 6",left:"m15 6-6 6 6 6",down:"m6 9 6 6 6-6",close:"m6 6 12 12M18 6 6 18",
+  refresh:"M20 5v5h-5 M4 19v-5h5 M5 8a8 8 0 0 1 15 2M4 14a8 8 0 0 0 15 2",
+  play:"M5 4q0-2 2-1l14 8q1 1 0 2L7 21q-2 1-2-1Z",stop:"M5 5H19V19H5Z",
+  branch:"M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3m3-6h-1q-2 0-2 2v8q0 2 2 2h1",
+  pointer:"m3 3 7 18 2.5-8.5L21 10Z",
+  ready:"m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5",
+  running:"M12 2v4m7-1-3 3m6 4h-4m1 7-3-3m-4 6v-4m-7 1 3-3m-6-4h4m-1-7 3 3",
+  waiting_owner:"M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2",
+  clock:"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M12 6v6l4 2",
+  complete:"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0m-14 0 3 3 6-6",
+  attention:"m10.3 4-8 14q-1 2 1.8 2h15.8q2.8 0 1.8-2l-8-14q-1.7-3-3.4 0ZM12 10v4m0 3h.01",
+  superseded:"M4 8h16m-4-4 4 4-4 4m4 4H4m4 4-4-4 4-4",
+  chip:"M5 5h14v14H5zM9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
+  terminal:"M3 4h18v16H3z M7 9l3 3-3 3m6 0h4",
+  activity:"M2 12h5l3-9 4 18 3-9h5",list:"M4 6h.1M4 12h.1M4 18h.1M9 6h11M9 12h11M9 18h11",
+  users:"M14 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M3 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2 M18 5a4 4 0 0 1 0 7m1 3q3 1 3 5",
+  merge:"M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0M6 8v8m0-8q3 10 10 10m6 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+  shield:"m12 2 8 3v7q0 6-8 10-8-4-8-10V5z M8 12l3 3 5-6",
+  plus:"M5 12h14M12 5v14",priority:"M5 19v-4m5 4v-8m5 8V7m5 12V3"
+};
+function svg(tag,attrs) {
+  const node=document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for(const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
+  return node;
+}
+function icon(name) {
+  const node=svg("svg",{viewBox:"0 0 24 24",class:"icon","aria-hidden":"true",fill:"none",stroke:"currentColor",
+    "stroke-width":1.8,"stroke-linecap":"round","stroke-linejoin":"round"});
+  node.append(svg("path",{d:paths[name]||paths.activity}));
+  return node;
+}
+document.querySelectorAll("[data-icon]").forEach(node=>{
+  if(node.tagName==="BUTTON") node.append(icon(node.dataset.icon));
+  else node.replaceWith(icon(node.dataset.icon));
+});
+
+const stages={
+  ready:["Ready","Queued by priority, then by arrival. Only eligible tasks can start."],
+  running:["Running","KikiOps claimed this work. Open a task for its latest recorded step."],
+  complete:["Complete","These tasks finished. A completed task does not authorize a merge."],
+  waiting_ci:["Waiting on CI","These tasks need check evidence. Other work can continue."],
+  waiting_owner:["Owner review","Open a task to approve it, request rework or drop it."],
+  attention:["Needs attention","Inspect failures and interruptions before retrying. Check unconfirmed drafts separately."],
+  submitted:["Reported","The backend has a report to evaluate. Only findings in the owner banner need your decision."],
+  superseded:["Superseded","The evidence changed or the proposal was withdrawn."]
+};
+const labels={...Object.fromEntries(Object.entries(stages).map(([k,v])=>[k,v[0]])),
+  failed:"Failed",interrupted:"Interrupted",queued:"Queued",reserved:"Reserved",started:"Task started",
+  session_started:"Session started",session_stopped:"Session stopped",provider_selected:"Provider selected",
+  checking_inputs:"Checking inputs",preparing_snapshot:"Preparing snapshot",calling_agent:"Calling agent",
+  checking_result:"Checking result",local_validation_started:"Local validation started",
+  pr:"Pull request",issue:"Issue",manual:"Manual analysis",demo:"Simulation",local_validation:"Local validation",
+  owner_approved:"Owner approved",owner_denied:"Rework requested",owner_dropped:"Dropped",rework_requested:"Rework requested",
+  publication_unknown:"Publication unconfirmed",draft_created:"Draft PR created",retry_approved:"Retry approved",
+  requeued:"Requeued"};
+const label=key=>labels[key]||key.charAt(0).toUpperCase()+key.slice(1).replaceAll("_"," ");
+const time=seconds=>new Date(seconds*1000).toLocaleTimeString([],{hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const stamp=seconds=>new Date(seconds*1000).toLocaleString();
+const plural=n=>n===1?"task":"tasks";
+const reference=id=>"R-"+String(id).padStart(4,"0");
+const reviewId=task=>data.review_ids[task]?reference(data.review_ids[task]):"Task #"+task;
+const tone=kind=>({queued:"ready",requeued:"ready",started:"running",session_stopped:"superseded"}[kind]||kind);
+const symbol=kind=>({submitted:"list",waiting_ci:"clock",queued:"plus",requeued:"refresh",started:"play",failed:"attention",
+  session_started:"play",session_stopped:"stop",interrupted:"attention",provider_selected:"chip",
+  owner_approved:"complete",owner_denied:"refresh",denied:"refresh",owner_dropped:"close",dropped:"close",publishing:"merge",draft_created:"merge",
+  publication_unknown:"attention",rework_requested:"refresh"}[kind]||kind);
+function tile(kind) {
+  const item=el("span",undefined,"tile "+tone(kind));
+  item.append(icon(symbol(kind)));
+  return item;
+}
+function badge(status) {
+  const item=el("span",undefined,"badge "+status);
+  item.append(el("i",undefined,"dot"),label(status));
+  return item;
+}
+let data,accessToken="",generation=0,request,commandPending=false,tab="reviews",stage="",page=0,taskId=0,taskScope=0;
+const initialMode=$("mode").textContent;
+const keys=Object.keys(stages);
+function createMap() {
+  for(const key of keys) {
+    const major=key==="ready"||key==="running";
+    const node=el("button",undefined,"node "+key+(major?" major":""));
+    node.id="stage-"+key;
+    node.setAttribute("aria-controls","inspector");
+    node.onclick=()=>selectStage(key===stage?"":key);
+    const count=el("span","","number");
+    if(major) {
+      const heading=el("span",undefined,"row");
+      heading.append(tile(key),label(key));
+      const value=el("span");
+      value.append(count,el("small"));
+      node.append(heading,value);
+      $("map").insertBefore(node,$("outcomes"));
+    } else {
+      node.append(tile(key),label(key),count);
+      $("outcomes").append(node);
+    }
+  }
+}
+createMap();
+
+function drawWires() {
+  if(!data||$("workspace").hidden) return;
+  const map=$("map").getBoundingClientRect();
+  const rect=key=>$("stage-"+key).getBoundingClientRect();
+  const y=r=>r.top+r.height/2-map.top;
+  const x=r=>r.left+r.width/2-map.left;
+  const running=rect("running"),ready=rect("ready");
+  const wires=$("wires");
+  wires.replaceChildren();
+  function connect(d,flow=false) {
+    wires.append(svg("path",{d,class:"wire"}));
+    if(flow) wires.append(svg("path",{d,class:"wire flow"}));
+  }
+  const narrow=matchMedia("(max-width:740px)").matches;
+  const moving=$("stage-running").classList.contains("executing");
+  connect(narrow?`M${x(ready)} ${ready.bottom-map.top} L${x(running)} ${running.top-map.top}`:
+    `M${ready.right-map.left} ${y(ready)} H${running.left-map.left}`,moving);
+  const from=running.right-map.left;
+  for(const node of $("outcomes").children) {
+    if(node.hidden) continue;
+    const end=node.getBoundingClientRect(),to=end.left-map.left,mid=(from+to)/2;
+    const startY=y(running),endY=y(end),direction=Math.sign(endY-startY);
+    const r=Math.min(15,(to-from)/3,Math.abs(endY-startY)/2);
+    connect(`M${from} ${startY} H${mid-r} Q${mid} ${startY} ${mid} ${startY+r*direction} V${endY-r*direction} Q${mid} ${endY} ${mid+r} ${endY} H${to}`);
+  }
+}
+new ResizeObserver(drawWires).observe($("map"));
+function renderMap() {
+  const c=data.counts;
+  for(const key of keys) {
+    const count=key==="attention"?(c.failed||0)+(c.interrupted||0)+(c.publication_unknown||0):c[key]||0;
+    const node=$("stage-"+key);
+    node.hidden=["superseded","submitted"].includes(key)&&!count&&key!==stage;
+    node.classList.toggle("has-work",!!count);
+    node.setAttribute("aria-pressed",String(key===stage));
+    node.setAttribute("aria-label",label(key)+", "+count+" "+plural(count));
+    node.querySelector(".number").textContent=count;
+    const unit=node.querySelector("small");
+    if(unit) unit.textContent=plural(count);
+  }
+  $("stage-running").classList.toggle("executing",!!c.running&&["running","stopping"].includes(data.session.phase));
+  const {model_limit,local_limit}=data.session;
+  const usage=(count,limit)=>limit?count+" / "+limit+" · "+Math.max(0,limit-count)+" left":count;
+  $("models").textContent=usage(data.dispatches_last_24h,model_limit);
+  $("locals").textContent=usage(data.local_dispatches_last_24h,local_limit);
+  $("usage-note").textContent=data.truncated?"Showing up to 1,000 recent tasks and findings.":"";
+  drawWires();
 }
 
-let accessToken="",generation=0,refreshing=false;
-const unlock=document.querySelector("#unlock"),workspace=document.querySelector("#workspace"),error=document.querySelector("#auth-error"),field=document.querySelector("#access-token");
-function lock(message=""){
-  generation++;accessToken="";data=undefined;field.value="";refreshing=false;
-  workspace.hidden=true;unlock.hidden=false;error.textContent=message;
-  for(const id of ["needs","changes","stats","tasks","events","roles","integration","integration-note"])document.getElementById(id).replaceChildren();
-  document.querySelector("#health").textContent="Dashboard locked.";
+function renderControl() {
+  const {mode,phase,error}=data.session;
+  const monitor=mode==="monitor"||mode==="review",active=phase!=="stopped"&&!monitor;
+  const recorded=["starting","dispatching","idle","intake"].includes(data.controller_state);
+  const external=!active&&(recorded||data.running);
+  const blocked=data.recovery_pending||(data.paused&&!data.session.operator_paused);
+  const ended=external&&phase==="stopped";
+  const control=$("control"),health=$("health");
+  $("mode").textContent=monitor?"Monitor only":"Live · Mac + VM";
+  const status=data.recovery_pending?"Recovery required":active?label(phase):data.paused?"Paused":
+    external?"Last recorded · "+label(data.controller_state):monitor?"Monitoring":"Stopped";
+  $("phase").className="badge "+(blocked?"paused":phase==="running"?"active":phase);
+  if($("phase").textContent!==status) $("phase").replaceChildren(el("i",undefined,"dot"),status);
+  control.hidden=monitor;
+  control.disabled=commandPending||phase==="stopping";
+  control.classList.toggle("stop",active);
+  control.replaceChildren(icon(active?"stop":"play"),phase==="stopping"?"Stopping…":active?"Stop KikiOps":"Start KikiOps");
+  const errors={attention:"Autopilot reported a problem. Check the private change log.",
+    session_failed:"Autopilot could not finish. Check the private log and whether another cycle is already running."};
+  let notice=errors[error]||"";
+  if(data.recovery_pending) notice="A step was interrupted and part of it may still run. Start KikiOps to continue if the VM has restarted since. Otherwise verify abandoned workers and containers have stopped before acknowledging recovery in the CLI.";
+  else if(data.paused&&data.session.operator_paused) notice="New work is paused. Start KikiOps to resume.";
+  else if(data.paused) notice="KikiOps paused itself, for example at a usage limit. It continues once per daily cycle. Start KikiOps to try now, or inspect the cause with kikiops status.";
+  else if(ended&&!notice) notice="The last session ended without finishing. Start KikiOps to continue its work.";
+  else if(external&&!notice) notice="This dashboard does not own the recorded session. Check its terminal for current process status.";
+  $("notice").textContent=notice;
+  $("notice").hidden=!notice;
+  if(phase==="stopping") health.textContent="Finishing the current work. No new tasks will start.";
+  else if(data.running) {
+    const current=el("button",reviewId(data.running.id)+" · "+data.running.title);
+    current.onclick=()=>openTask(data.running.id);
+    const latest=data.events.find(e=>e.task_id===data.running.id);
+    health.replaceChildren((active?"Current task":"Last recorded task")+" · ",current,latest?" · "+label(latest.kind):"");
+    if(active) health.append(el("span","","elapsed"));
+  } else if(active) {
+    health.textContent=phase==="starting"?"Acquiring the controller lock…":
+      data.controller_state==="intake"?"Reading configured GitHub sources…":
+      data.controller_state==="idle"?"Watching for eligible work. No task is running.":"Checking the queue for eligible work…";
+  } else if(monitor) health.textContent="Monitoring the local queue.";
+  else health.textContent="Start runs the enrolled autopilot under your existing rules. Eligible changes can publish and merge.";
+  renderElapsed();
+  $("marker").textContent=data.controller_observed_at?
+    "Recorded "+(data.controller_stop_reason||data.controller_state)+" · "+stamp(data.controller_observed_at):"";
 }
-async function refresh(){
-  if(!accessToken||refreshing)return;
-  const current=generation;refreshing=true;
-  try{
-    const response=await fetch("/api/status",{cache:"no-store",credentials:"omit",redirect:"error",headers:{Authorization:"Bearer "+accessToken}});
-    if(current!==generation)return;
-    if(!response.ok){lock(response.status===401?"Invalid or expired token. Check the terminal.":"Local queue unavailable. Try again.");return}
-    const next=await response.json();if(current!==generation)return;
-    data=next;render();unlock.hidden=true;workspace.hidden=false;error.textContent="";
-  }catch{if(current===generation)lock("Local queue unavailable. Try again.")}
-  finally{if(current===generation)refreshing=false}
+function renderElapsed() {
+  const timer=$("health").querySelector(".elapsed");
+  if(timer&&data?.running) {
+    const seconds=Math.max(0,Math.floor(Date.now()/1000-data.running.updated));
+    timer.textContent=" · "+Math.floor(seconds/60)+"m "+seconds%60+"s";
+  }
 }
-document.querySelector("#unlock-form").addEventListener("submit",event=>{
-  event.preventDefault();const entered=field.value.trim();lock();
-  if(!entered)return;accessToken=entered;refresh();
+
+function eventItem(event,link) {
+  const item=el(link&&event.task_id?"button":"div",undefined,"event");
+  const content=el("span",undefined,"content");
+  content.append(el("strong",label(event.kind)));
+  if(link) {
+    const task=data.tasks.find(t=>t.id===event.task_id);
+    content.append(el("small",event.task_id?reviewId(event.task_id)+(task?" · "+task.title:""):"Controller"));
+    if(event.task_id) item.onclick=()=>openTask(event.task_id);
+  } else content.append(el("small",new Date(event.created*1000).toLocaleDateString()));
+  const when=el("time",time(event.created));
+  when.title=stamp(event.created);
+  item.append(tile(event.kind),content,when);
+  return item;
+}
+function renderInspector() {
+  const feed=$("feed"),heading=$("side-title");
+  $("close-stage").hidden=!stage;
+  feed.replaceChildren();
+  if(!stage) {
+    for(const change of data.changes.slice(0,10)) {
+      const item=el(change.author_task?"button":"div",undefined,"entry");
+      const note=el("span",undefined,"content");
+      note.append(el("strong",change.text),el("small",stamp(change.created)));
+      item.append(tile("complete"),note);
+      if(change.author_task) item.onclick=()=>openTask(change.author_task,true);
+      feed.append(item);
+    }
+    heading.replaceChildren(icon("activity"),"Activity");
+    for(const event of data.events) feed.append(eventItem(event,true));
+    if(!data.events.length&&!data.changes.length) feed.append(el("p","No events recorded yet.","empty"));
+    return;
+  }
+  heading.replaceChildren(tile(stage),label(stage),el("span",data.total,"number"));
+  feed.append(el("p",stages[stage][1],"muted"));
+  if(!data.tasks.length) feed.append(el("p","No tasks at this stage.","empty"));
+  if(data.total>data.page_size) feed.append(el("p","Showing the current queue page.","muted"));
+  for(const task of data.tasks) {
+    const item=el("button",undefined,"entry"),content=el("span",undefined,"content");
+    content.append(el("strong",task.title),el("small",reviewId(task.id)+" · "+task.project+" · "+label(task.role)+" · "+label(task.status)));
+    item.append(content,icon("right"));
+    item.onclick=()=>openTask(task.id);
+    feed.append(item);
+  }
+}
+
+let section="step",version=0,patchRequest,followChange=false,milestone="",detailScope=0;
+const drafts=new Map();
+function rememberDraft() {
+  const key=$("detail-body").dataset.revision;
+  if(key&&$("feedback")) {
+    drafts.set(key,{feedback:$("feedback").value});
+  }
+}
+const selectedSection=key=>{
+  section=key;
+  if(key!=="code") version=0;
+  $("detail-body").scrollTop=0;
+  renderDetail();
+};
+function renderJourney(review,milestones) {
+  const journey=$("journey"),bar=$("review-tools");
+  const proof=data.evidence;
+  const steps=milestones.map(m=>({...m}));
+  const pr=proof?.pr;
+  if(pr) steps.push({id:pr.task,name:"PR #"+pr.number+" · CI",shape:"merge",remote:true,
+      status:pr.listed?ciStatus(pr.progress):"unknown"});
+  const picked=section==="checks"&&pr?steps.at(-1):
+    steps.find(s=>s.id===taskId&&s.name===milestone)||steps.findLast(s=>s.id===taskId&&!s.remote);
+  journey.replaceChildren();
+  for(const s of steps) {
+    const hop=el("button",undefined,"hop "+s.status);
+    const top=el("span",undefined,"row");
+    top.append(icon(s.shape),s.name);
+    hop.append(top,el("small",label(s.status)));
+    hop.setAttribute("aria-pressed",String(s===picked));
+    hop.title=s.remote?"Open GitHub evidence":s.title+" · "+stamp(s.when);
+    s.button?.setAttribute("aria-pressed",String(s===picked));
+    hop.onclick=()=>s.remote?selectedSection("checks"):openTask(s.id,false,s.name);
+    journey.append(hop);
+  }
+  bar.replaceChildren();
+  function add(key,symbol,text) {
+    const btn=el("button");
+    btn.append(icon(symbol),text);
+    btn.setAttribute("aria-pressed",String(section===key));
+    btn.onclick=()=>selectedSection(key);
+    bar.append(btn);
+  }
+  add("step","list","Step details");
+  if(proof) {
+    add("discussion","users","Discussion · "+proof.thread.length);
+    if(proof.patches.length) add("code","terminal","Code changes");
+    add("checks","shield","CI & checks");
+  } else if(ciFor(review.id)) {
+    add("checks","shield","CI progress");
+  }
+  const gate=review.steps.find(s=>s.status==="waiting_owner");
+  if(gate&&(section!=="step"||gate.id!==taskId||picked?.name!=="Owner decision")) {
+    const jump=el("button","Owner review","jump");
+    jump.append(icon("right"));
+    jump.onclick=()=>openTask(gate.id,false,"Owner decision");
+    bar.append(jump);
+  }
+  requestAnimationFrame(()=>{
+    if(!$("details").open) return;
+    const selected=journey.querySelector("[aria-pressed=true]");
+    if(selected&&(selected.offsetLeft<journey.scrollLeft||selected.offsetLeft+selected.offsetWidth>journey.scrollLeft+journey.clientWidth)) {
+      journey.scrollLeft=selected.offsetLeft-journey.clientWidth/2+selected.offsetWidth/2;
+    }
+    const current=$("path").querySelector(".step[aria-pressed=true]");
+    if(current&&current.offsetTop> $("path").scrollTop+$("path").clientHeight)
+      $("path").scrollTop=current.offsetTop-220;
+  });
+}
+function renderThread(body,proof) {
+  body.append(el("h2","Discussion"),el("p","Agent reports and owner decisions, in order of the work.","muted"));
+  if(proof.truncated) body.append(el("p","Showing the origin, selected task and recent reports.","muted"));
+  if(!proof.thread.length) body.append(el("p","Waiting for the first agent report.","empty"));
+  for(const post of proof.thread) {
+    const item=el("article",undefined,"thread-item");
+    const heading=el("button",label(post.role)+" · "+label(post.phase)+" #"+post.task);
+    heading.onclick=()=>openTask(post.task);
+    item.append(heading,el("small",stamp(post.when)),el("p",post.summary||"No shareable summary."));
+    if(post.feedback) item.prepend(el("p","Owner feedback · "+post.feedback,"muted"));
+    if(post.findings.length) {
+      const list=el("ul");
+      for(const finding of post.findings) list.append(el("li",finding));
+      item.append(list);
+    }
+    if(post.next&&post.next!=="Fixture processed") item.append(el("p",post.next,"muted"));
+    body.append(item);
+    if(post.action) {
+      const owner=el("article",undefined,"thread-item owner");
+      owner.append(el("strong",decisionLabel(post.action)),el("small",stamp(post.decided)));
+      if(post.feedback) owner.append(el("p",post.feedback));
+      body.append(owner);
+    }
+  }
+}
+async function renderPatch(body,proof) {
+  body.append(el("h2","Code changes"));
+  const patches=proof.patches;
+  if(!patches.length) {
+    body.append(el("p","No local proposal has been recorded for this change. GitHub intake alone contains no patch.","empty"));
+    return;
+  }
+  const preferred=patches.find(p=>p.task===version)||patches.findLast(p=>p.task<=taskId)||patches.at(-1);
+  const choices=el("div",undefined,"revision");
+  for(const [index,p] of patches.entries()) {
+    const btn=el("button","Patch "+(index+1)+" · #"+p.task,"ghost");
+    btn.setAttribute("aria-pressed",String(preferred===p));
+    btn.onclick=()=>{version=p.task;selectedSection("code")};
+    choices.append(btn);
+  }
+  const status=el("p","Checking the recorded patch…","muted");
+  body.append(choices,status);
+  const current=patchRequest=new AbortController();
+  try {
+    const response=await api("/api/patch/"+preferred.task,"GET",current.signal);
+    if(current!==patchRequest) return;
+    if(response.status===401) return lock("Token expired. Check the terminal.");
+    if(!response.ok) throw Error();
+    const patch=await response.json();
+    if(current!==patchRequest) return;
+    if(preferred.digest!==patch.digest) throw Error();
+    const diff=el("pre",undefined,"diff");
+    diff.tabIndex=0;
+    const lines=patch.text.split("\n");
+    let added=0,removed=0;
+    for(const line of lines) {
+      const kind=line.startsWith("--- a/")||line.startsWith("+++ b/")?"filename":
+        line.startsWith("@@")?"hunk":line.startsWith("+")?"add":line.startsWith("-")?"remove":"";
+      if(kind==="add") added++;
+      if(kind==="remove") removed++;
+      diff.append(el("span",line||" ","diff-line "+kind));
+    }
+    status.textContent=(patch.demo?"Simulation":"Verified patch · "+patch.digest.slice(0,12))+" · "+added+" added · "+removed+" removed";
+    body.append(diff,el("small","− Before    + After    ·    Context lines are unchanged"));
+  } catch {
+    if(current===patchRequest) status.textContent="Patch unavailable. It may have changed or contain sensitive data. Check the private artifact.";
+  }
+}
+function ciFor(id) {
+  return data.ci.entries.find(c=>c.review_id===id);
+}
+function ciStatus(ci) {
+  if(ci?.waiting) return "pending";
+  if(!ci?.total) return "unknown";
+  const c=ci.counts;
+  if(c.failed||c.timeout||c.blocked||c.interrupted) return "failed";
+  if(c.cancelled) return "cancelled";
+  if(c.running) return "running";
+  if(c.queued||c.pending) return "pending";
+  if(c.unknown) return "unknown";
+  return c.passed===ci.total?"passed":"finished";
+}
+function ciMeter(ci,compact=false) {
+  const meter=el(compact?"button":"div",undefined,"ci-meter "+ciStatus(ci));
+  const counts=Object.entries(ci.counts).filter(([,n])=>n).map(([state,n])=>n+" "+label(state).toLowerCase()).join(" · ");
+  const summary=ci.waiting?"Waiting":ci.total?ci.finished+" / "+ci.total+" finished":"No checks reported";
+  const bar=el("progress");
+  bar.max=ci.total||1;bar.value=ci.finished;
+  bar.setAttribute("aria-label","CI checks finished");
+  meter.append(el("span",summary));
+  if(ci.total) meter.append(bar,el("small",counts));
+  if(ci.blocked) meter.append(el("small","GitHub sync blocked"));
+  if(compact) {
+    meter.title=ci.waiting||"Open CI progress · "+reference(ci.review_id);
+    meter.onclick=event=>{event.stopPropagation();openTask(ci.task,false,"","checks",ci.review_id)};
+  }
+  return meter;
+}
+function syncNote() {
+  return "Offline checks in the VM. Progress shows the latest run on the fix or merge candidate.";
+}
+function renderChecks(body,proof) {
+  if(!proof) {
+    const ci=ciFor(data.review.id);
+    body.append(el("h2","CI progress"));
+    if(ci) body.append(ciMeter(ci),el("p","Observed "+stamp(ci.observed)+" · "+syncNote(),"muted"));
+    return;
+  }
+  body.append(el("h2","CI & checks"));
+  const progress=ciFor(data.review.id);
+  if(progress) body.append(ciMeter(progress),el("p",syncNote(),"muted"));
+  if(!proof.checks.length) body.append(el("p","Waiting for the first recorded check."));
+  let previous,box;
+  for(const c of [...proof.checks].reverse()) {
+    if(c.task!==previous) {
+      box=el("section",undefined,"check-set");
+      const name={regression:"Before fix · A failing test can prove the bug",correction:"After fix",candidate:"Merge candidate"}[c.variant]||"Local checks";
+      const task=el("button",name+" · #"+c.task,"task");
+      task.onclick=()=>openTask(c.task);
+      box.append(task);
+      body.append(box);
+      previous=c.task;
+    }
+    const row=el("div",undefined,"result-line");
+    row.append(el("span",c.name+(c.cached?" · Cached":"")),badge(c.status));
+    box.append(row);
+  }
+}
+function renderDecisions() {
+  const items=data.alerts.filter(t=>t.status==="waiting_owner");
+  const count=items[0]?.waiting_count||0;
+  const panel=$("owner-banner"),list=$("owner-list");
+  const key=JSON.stringify(items);
+  if(list.dataset.key===key) return;
+  list.dataset.key=key;
+  panel.hidden=!count;
+  $("owner-title").textContent=count===1?"Owner decision needed":count+" owner decisions needed";
+  $("owner-all").hidden=count<=items.length;
+  list.replaceChildren();
+  for(const item of items) {
+    const line=el("div",undefined,"owner-item");
+    const readOnly=data.session.mode==="monitor"||(data.session.mode==="local"&&!item.local_check);
+    const view=el("button",readOnly?"View review":"Review & decide");
+    view.append(icon("right"));
+    view.onclick=()=>openTask(item.id,false,"Owner decision","step",item.review_id);
+    const subject=el("span",item.change_title);
+    subject.append(el("small",item.project+" · Task #"+item.id+(item.title===item.change_title?"":" · "+item.title)));
+    line.append(el("strong",reference(item.review_id)),subject,view);
+    list.append(line);
+  }
+}
+function renderAlerts() {
+  renderDecisions();
+  const count=data.alerts.length;
+  $("alert-count").textContent=count===30?"30+":count;
+  $("alerts").classList.toggle("has-alerts",!!count);
+  const text=count?"Owner decisions, failures and interruptions. Select one to inspect.":"Nothing needs your attention.";
+  if($("inbox-hint").textContent!==text) $("inbox-hint").textContent=text;
+  $("alerts-list").replaceChildren();
+  for(const item of data.alerts) {
+    const btn=el("button",undefined,"entry");
+    const content=el("span",undefined,"content");
+    content.append(el("strong",(item.review_id?reference(item.review_id):"Task #"+item.id)+" · "+item.title),el("small",stamp(item.updated)));
+    btn.append(tile(item.status),content,badge(item.status));
+    btn.onclick=()=>openTask(item.id,false,"","step",item.review_id);
+    $("alerts-list").append(btn);
+  }
+  document.title=(count?"("+count+") ":"")+"KikiOps · Control center";
+}
+function toggleAlerts(show) {
+  $("alerts-panel").hidden=!show;
+  $("alerts").setAttribute("aria-expanded",String(show));
+}
+$("alerts").onclick=()=>toggleAlerts($("alerts-panel").hidden);
+$("close-alerts").onclick=()=>toggleAlerts(false);
+const phaseIcon={final_review:"shield",rework:"refresh",discovery:"pointer",implementation:"terminal",validation:"shield",review:"list",analysis:"activity"};
+const phaseName={final_review:"Final review",rework:"Rework",discovery:"Discover",implementation:"Implement",validation:"Validate",review:"Review",analysis:"Analyze"};
+const decisionLabel=action=>({approve:"Owner approved",deny:"Owner denied · Rework requested",drop:"Owner denied · Dropped without rework"}[action]);
+function changePath(review) {
+  const path=$("path");
+  path.replaceChildren(el("h3","Change history"));
+  const milestones=[];
+  const step=(id,name,title,status,when,shape)=>{
+    const button=el("button",undefined,"step "+status);
+    button.onclick=()=>openTask(id,false,name);
+    const picture=el("span",undefined,"tile"),text=el("span",undefined,"content");
+    picture.append(icon(shape));
+    text.append(el("strong",name),el("span",title),el("small",label(status)+" · "+time(when)));
+    button.title=stamp(when);
+    button.append(picture,text);
+    milestones.push({button,when,id,name,title,status,shape});
+  };
+  const revisions=new Set(review.steps.filter(s=>s.followup&&s.action==="deny").map(s=>s.followup));
+  for(const s of review.steps) {
+    let name=label(s.phase);
+    if(s.phase==="review") name="Agent review";
+    if(revisions.has(s.id)) name="Rework · "+name;
+    const outcome=s.status==="waiting_owner"||s.action;
+    const status=outcome?"submitted":s.status;
+    step(s.id,name,s.title,status,s.started||s.created,phaseIcon[s.phase]);
+    if(outcome) {
+      const what=({deny:"owner_denied",approve:"owner_approved",drop:"owner_dropped"})[s.action]||"waiting_owner";
+      const reviewer=review.steps.find(r=>r.parent===s.id&&r.phase==="review");
+      const pending=reviewer&&["ready","running"].includes(reviewer.status);
+      step(s.id,"Owner decision",s.action?decisionLabel(s.action):pending?"Waiting for agent review":"Decision needed",
+           pending?"pending":what,s.decided_at||Math.max(s.updated,reviewer?.updated||0),"waiting_owner");
+    }
+    if(s.pr||["publishing","publication_unknown"].includes(s.status)) {
+      step(s.id,"Draft PR",s.pr?"PR #"+s.pr:"Publisher handoff",s.pr?"draft_created":s.status,s.published||s.updated,"merge");
+    }
+  }
+  if(review.merged) step(review.current,"Merged","PR #"+review.pr,"complete",review.merged,"merge");
+  for(const milestone of milestones.sort((a,b)=>a.when-b.when)) path.append(milestone.button);
+  renderJourney(review,milestones);
+  path.append(el("p",review.truncated?"Showing the origin, selected step and latest recorded work.":
+    "Only recorded steps are shown. Select a step for details.","muted"));
+}
+function discussion(view) {
+  const box=el("section",undefined,"discussion");
+  const report=view.report;
+  box.append(el("h3","Owner decision · Finding "+view.finding),el("p",report.summary));
+  if(!view.revision) {
+    box.append(el("p","This dashboard is monitoring only."));
+    return box;
+  }
+  box.append(el("p","Approve returns the finding to autopilot for implementation, checks, review and eligible merge. A paused queue stays paused.","reason"));
+  const prompt=el("label","Reason for denial (optional)");
+  prompt.htmlFor="feedback";
+  const feedback=el("textarea");
+  feedback.id="feedback";feedback.maxLength=1000;feedback.spellcheck=false;
+  feedback.placeholder="What should change, or why are you dropping this task?";
+  const controls=el("div",undefined,"row decision");
+  const approve=el("button","Approve & continue","primary");
+  const deny=el("button","Deny & rework","deny");
+  const drop=el("button","Deny & drop","drop");
+  const message=el("p");
+  message.id="decision-message";message.setAttribute("role","alert");
+  approve.onclick=()=>decide("approve",view,"");
+  deny.onclick=()=>decide("deny",view,feedback.value);
+  drop.onclick=()=>decide("drop",view,feedback.value);
+  if(view.can_deny) {
+    controls.append(drop,deny);
+    box.append(prompt,feedback,el("small","Drop ends this finding. Rework asks for a fresh recommendation and brings it back for your decision."));
+  }
+  controls.append(approve);
+  box.append(controls,message);
+  return box;
+}
+async function decide(action,view,feedback) {
+  if(commandPending||!taskId) return;
+  const current=generation,id=taskId;
+  commandPending=true;
+  request?.abort();request=undefined;
+  for(const button of document.querySelectorAll(".decision button")) button.disabled=true;
+  $("decision-message").textContent="Recording decision…";
+  const fields={revision:view.revision,feedback};
+  let ok=false,withheld=false;
+  try {
+    const response=await api("/api/findings/"+view.finding+"/"+action,"POST",undefined,fields);
+    if(current!==generation) return;
+    if(response.status===401) {lock("Token expired. Check the terminal.");return}
+    ok=response.ok;
+    withheld=response.status===422;
+  } catch {
+    // An uncertain write must never be retried automatically.
+  }
+  if(current!==generation) return;
+  commandPending=false;
+  if(ok) {
+    if($("feedback")) $("feedback").value="";
+    followChange=action!=="drop";milestone="";section="step";
+  }
+  await refresh(true);
+  if(!ok&&current===generation&&data&&taskId===id) {
+    const message=$("decision-message")||$("notice");
+    message.hidden=false;
+    message.textContent=withheld?"Your note looks like it contains a credential, so nothing was recorded. Remove it and decide again.":
+      "Decision not confirmed. Check the latest finding and wait for the active cycle to finish.";
+  }
+}
+function renderDetail() {
+  const t=data.detail,body=$("detail-body");
+  rememberDraft();
+  patchRequest?.abort();patchRequest=undefined;
+  const same=body.dataset.task===String(taskId);
+  const fields=same?[$("feedback")].filter(Boolean):[];
+  const focused=document.activeElement;
+  const expanded=same&&body.querySelector(".history")?.open;
+  body.dataset.task=String(taskId);
+  const revision=data.owner?.revision||"";
+  body.dataset.revision=revision;
+  if(!same) { $("details").scrollTop=0;body.scrollTop=0 }
+  $("path").replaceChildren();
+  $("journey").replaceChildren();$("review-tools").replaceChildren();
+  $("detail-id").textContent="Task #"+taskId;
+  if(!t) {
+    body.replaceChildren(el("h3","Task unavailable"));
+    return;
+  }
+  if(data.review) {
+    $("detail-id").replaceChildren(el("span",reference(data.review.id),"review-ref"),el("span",data.review.title,"subject"));
+    changePath(data.review);
+  }
+  if(data.review&&(section==="checks"||(data.evidence&&section!=="step"))) {
+    body.replaceChildren();
+    if(section==="discussion") renderThread(body,data.evidence);
+    if(section==="code") renderPatch(body,data.evidence);
+    if(section==="checks") renderChecks(body,data.evidence);
+    return;
+  }
+  const title=el("h3",t.title);
+  title.id="detail-title";
+  const meta=el("dl");
+  for(const [name,value] of [["Project",t.project],["Role",label(t.role)],["Type",label(t.kind)],["Task","#"+taskId],
+    ["Priority",t.severity],["Queued",stamp(t.created)],["Last change",stamp(t.updated)]]) {
+    meta.append(el("dt",name),el("dd",value));
+  }
+  const summary=el("p",t.status==="publication_unknown"?"Publication is unconfirmed. Check private receipts and GitHub before taking further action.":
+    t.status==="waiting_owner"&&!data.owner?"Held by the controller. Check the latest change for the next step.":(stages[t.status]||stages.attention)[1],"muted");
+  summary.id="detail-summary";
+  const current=data.review?.steps.find(s=>s.id===taskId);
+  const reportOnly=milestone&&milestone!=="Owner decision"&&milestone!=="Draft PR"&&(current?.action||t.status==="waiting_owner");
+  const phaseName=current?label(current.phase):label(t.kind);
+  body.replaceChildren(el("p",phaseName+" · Task #"+t.id,"phase-label"),title,badge(reportOnly?"submitted":t.status),summary);
+  if(reportOnly) summary.textContent="Agent report · Select Owner decision for the outcome.";
+  else if(t.status==="waiting_owner"&&data.owner) summary.hidden=true;
+  if(t.status==="ready"&&data.session.phase==="stopped") {
+    summary.textContent=data.paused?"Queued. Dispatch is paused.":data.session.mode==="review"?
+      "Queued for a separate controller.":"Queued. Start KikiOps to run eligible work.";
+  }
+  if(t.status==="running"&&t.events.length) summary.textContent="Latest activity · "+label(t.events[0].kind);
+  if(data.review) {
+    const review=data.review;
+    const outcome=el("p","Change · "+label(review.state)+(review.pr?" · PR #"+review.pr:"")+(review.approved?" · Owner approved":""),"phase-label");
+    body.append(outcome);
+    if(review.note&&!data.owner) body.append(el("p",review.note,"muted"));
+  }
+  if(t.feedback) body.append(el("p","Owner feedback · "+t.feedback,"muted"));
+  if(t.summary) body.append(el("p",t.summary));
+  if(t.next) body.append(el("p",t.next,"muted"));
+  if(t.recorded&&!data.owner) {
+    summary.textContent="Backend status · "+t.recorded+" · Autopilot evaluates this report. Only a held finding needs your decision.";
+  }
+  if(data.owner&&!reportOnly) {
+    body.append(discussion(data.owner));
+    const draft=drafts.get(revision);
+    if(draft&&$("feedback")) $("feedback").value=draft.feedback||"";
+    for(const prior of fields) {
+      const input=$(prior.id);
+      if(!input) continue;
+      if(focused===prior) {
+        input.focus({preventScroll:true});
+        input.setSelectionRange(prior.selectionStart,prior.selectionEnd);
+      }
+    }
+    if(expanded&&body.querySelector(".history")) body.querySelector(".history").open=true;
+  }
+  body.append(meta);
+  if(!data.review&&t.checks) for(const c of t.checks) body.append(el("p",c.name+" · "+label(c.status)));
+  const timeline=el("div",undefined,"timeline");
+  timeline.id="timeline";
+  timeline.append(el("h3",t.truncated?"Latest 100 events":"Task history"));
+  for(const event of t.events) timeline.append(eventItem(event,false));
+  body.append(timeline);
+}
+
+function showTasks(id=0) {
+  taskScope=id;tab="tasks";stage="";page=0;
+  $("record-scroll").scrollTop=0;
+  $("filter").value="all";
+  refresh(true);
+}
+function renderRecords() {
+  const records=$("records"),tasks=tab==="tasks",roles=tab==="roles",reviews=tab==="reviews",ci=tab==="ci";
+  const train=data.integration_train;
+  for(const btn of document.querySelectorAll("[data-tab]")) btn.setAttribute("aria-pressed",String(btn.dataset.tab===tab));
+  $("task-count").textContent=tasks?data.total:Object.values(data.counts).reduce((sum,n)=>sum+n,0);
+  $("review-count").textContent=data.reviews.total;
+  $("ci-count").textContent=data.ci.entries.length+(data.ci.truncated?"+":"");
+  $("filter-wrap").hidden=!tasks;
+  const guide=$("record-guide");
+  guide.replaceChildren();
+  if(reviews) guide.append(el("strong","One row per change"),"Open a review to follow the whole change, or select its task count to see each job.");
+  if(tasks) {
+    guide.append(el("strong",taskScope?"Tasks for "+reference(taskScope):"One row per agent task"),
+      "Select a task to inspect that step. Select its review ID to see the whole change.");
+    if(taskScope) {
+      const clear=el("button","Show all tasks");
+      clear.onclick=()=>showTasks();
+      guide.append(clear);
+    }
+  }
+  if(ci) guide.append(el("strong","Checks by change"),syncNote());
+  guide.hidden=!(reviews||tasks||ci);
+  $("record-table").className=reviews||ci?"cards":"";
+  const columns=reviews?["Change","Stage progress","CI progress","Status",""]:tasks?["Task","Project","Agent","Priority","Status",""]:ci?
+    ["Review & PR","Last observed","Check progress","Result",""]:roles?
+    ["Agent","Ready","Running","Waiting"]:["Repository / target","Candidate","Priority","Reservation","Updated"];
+  const heading=el("tr");
+  const colClass=i=>reviews||ci?["change-cell","route-cell","ci-cell","status-cell","arrow"][i]:
+    tasks?["task-cell","hide-narrow","hide-narrow","priority-col","","arrow"][i]:"";
+  columns.forEach((name,i)=>heading.append(el("th",name,colClass(i))));
+  $("columns").replaceChildren(heading);
+  records.replaceChildren();
+  function add(cells,open) {
+    const row=el("tr");
+    cells.forEach((value,i)=>{
+      const cell=el("td",undefined,colClass(i));
+      cell.append(value);
+      row.append(cell);
+    });
+    if(open) {row.className="clickable";row.onclick=open}
+    records.append(row);
+    return row;
+  }
+  function titleCell(id,title,subtitle,open) {
+    const cell=el("div",undefined,"record-title");
+    const info=el("div",undefined,"row");
+    info.append(id,subtitle);
+    const button=el("button",title,"task");
+    button.setAttribute("aria-label",open+" "+title);
+    cell.append(info,button);
+    return cell;
+  }
+  if(reviews) {
+    for(const r of data.reviews.entries) {
+      const ref=reference(r.review_id);
+      const count=el("button",r.steps+" "+plural(r.steps),"task-link");
+      count.setAttribute("aria-label","Show "+r.steps+" "+plural(r.steps)+" for "+ref);
+      count.onclick=e=>{e.stopPropagation();showTasks(r.review_id)};
+      const cell=titleCell(el("span",ref,"review-ref"),r.title,count,"Open review "+ref);
+      cell.firstChild.append(el("small",r.project));
+      const route=el("div",undefined,"route");
+      for(const s of r.stages) {
+        if(route.children.length) route.append(icon("right"));
+        const state=s.status==="waiting_owner"?"submitted":s.status;
+        const button=el("button",undefined,state);
+        button.append(icon(state==="complete"?"complete":phaseIcon[s.phase]),phaseName[s.phase]);
+        button.title=phaseName[s.phase]+" · "+label(s.status)+" · Task #"+s.id;
+        button.setAttribute("aria-label",button.title);
+        button.onclick=e=>{e.stopPropagation();openTask(s.id,false,s.phase==="review"?"Agent review":label(s.phase),"step",r.review_id)};
+        route.append(button);
+      }
+      const progress=ciFor(r.review_id);
+      const status=badge(r.status);
+      if(r.status==="waiting_owner") status.replaceChildren(el("i",undefined,"dot"),"Owner decision");
+      if(r.waiting) status.title=r.waiting;
+      add([cell,route,progress?ciMeter(progress,true):el("span","—","muted no-ci"),status,icon("right")],
+        ()=>openTask(r.id,true,"","step",r.review_id));
+    }
+  } else if(tasks) {
+    for(const phase of Object.keys(phaseName)) {
+      const group=data.tasks.filter(t=>(data.phases[t.id]||"analysis")===phase);
+      if(!group.length) continue;
+      const row=el("tr",undefined,"stage-heading"),heading=el("th");
+      heading.colSpan=columns.length;
+      heading.append(icon(phaseIcon[phase]),phaseName[phase],el("small",group.length+" "+plural(group.length)+(data.total>data.page_size?" on page":"")));
+      row.append(heading);
+      records.append(row);
+      for(const t of group) {
+        const ref=el("button",reviewId(t.id),"review-ref");
+        ref.title="Open the whole change";
+        ref.onclick=e=>{e.stopPropagation();openTask(t.id,true)};
+        const cell=titleCell(el("span","#"+t.id,"task-id"),t.title,ref,"Open task #"+t.id);
+        const priority=el("span",undefined,"priority "+t.severity.toLowerCase());
+        priority.append(icon("priority"),t.severity);
+        add([cell,t.project,label(t.role),priority,badge(t.status),icon("right")],()=>openTask(t.id));
+      }
+    }
+  } else if(ci) {
+    for(const c of data.ci.entries) {
+      const ref=reference(c.review_id);
+      const cell=titleCell(el("span",ref,"review-ref"),c.number?"PR #"+c.number:"Check the fix",c.project,"Open CI for "+ref);
+      add([cell,stamp(c.observed),ciMeter(c,true),badge(ciStatus(c)),icon("right")],()=>openTask(c.task,false,"","checks",c.review_id));
+    }
+  } else if(roles) {
+    for(const r of data.roles) add([label(r.role),r.ready,r.running,r.waiting]);
+  } else {
+    for(const t of train.entries) add([t.repository+" · "+t.target,"PR #"+t.pr+" · Ticket #"+t.id,
+      t.severity,badge(t.status),stamp(t.updated)]);
+  }
+  $("empty").hidden=!!records.children.length;
+  $("empty").replaceChildren(icon(tasks||reviews?"list":roles?"users":ci?"shield":"merge"),reviews?"No changes recorded yet.":tasks?"No tasks match this view.":
+    ci?"No local checks recorded on a fix yet.":
+    roles?"No active agent queues.":"No active integration tickets.");
+  $("lane-note").hidden=tab!=="integration";
+  $("lane-note").textContent=(train.truncated?"Showing the first 200 tickets. ":"")+
+    "Local records only. Inspect revisions and current evidence with the merge-train CLI. Reservations do not authorize merges.";
+  const total=reviews?data.reviews.total:data.total;
+  $("pager").hidden=!(tasks||reviews)||total<=data.page_size;
+  const first=(reviews?data.reviews.page:data.page)*data.page_size;
+  $("range").textContent=(first+1)+"–"+Math.min(first+data.page_size,total)+" of "+total;
+  $("prev").disabled=first===0;
+  $("next").disabled=first+data.page_size>=total;
+}
+
+function lock(message="") {
+  generation++;
+  request?.abort();
+  request=undefined;
+  accessToken="";
+  commandPending=false;
+  data=undefined;
+  stage="";tab="reviews";page=0;taskId=0;taskScope=0;
+  $("owner-banner").hidden=true;
+  delete $("owner-list").dataset.key;
+  patchRequest?.abort();patchRequest=undefined;
+  section="step";followChange=false;version=0;milestone="";drafts.clear();
+  delete $("detail-body").dataset.revision;
+  document.title="KikiOps · Control center";
+  toggleAlerts(false);
+  detailScope=0;
+  $("details").close();$("confirm").close();
+  $("workspace").hidden=true;$("tools").hidden=true;$("unlock").hidden=false;
+  $("access-token").value="";$("filter").value="all";
+  $("mode").textContent=initialMode;
+  $("auth-error").textContent=message;
+  for(const id of ["timestamp","phase","health","notice","control","models","locals","side-title","feed","task-count",
+    "columns","records","range","lane-note","marker","detail-id","detail-body","confirm-text","wires","path","review-count",
+    "journey","review-tools","usage-note","alert-count","alerts-list","inbox-hint",
+    "record-guide","ci-count","owner-title","owner-list"]) $(id).replaceChildren();
+  delete $("detail-body").dataset.task;
+  for(const node of document.querySelectorAll(".node")) {
+    node.querySelector(".number").textContent="";
+    node.removeAttribute("aria-label");
+    node.removeAttribute("aria-pressed");
+    node.classList.remove("executing");
+    const unit=node.querySelector("small");
+    if(unit) unit.textContent="";
+  }
+}
+function api(path,method="GET",signal,body) {
+  return fetch(path,{method,signal,cache:"no-store",credentials:"omit",redirect:"error",
+    body:body?JSON.stringify(body):undefined,
+    headers:{Authorization:"Bearer "+accessToken,...(body?{"Content-Type":"application/json"}:{})}});
+}
+async function refresh(force=false) {
+  if(!accessToken||commandPending||(request&&!force)) return;
+  request?.abort();
+  const current=request=new AbortController();
+  const filter=$("filter").value;
+  const scope=taskId?detailScope:taskScope;
+  const url=filter==="all"&&!page&&!taskId&&!taskScope?"/api/status":"/api/status/"+filter+"/"+page+"/"+taskId+(scope?"/"+scope:"");
+  try {
+    const response=await api(url,"GET",current.signal);
+    if(current!==request) return;
+    if(!response.ok) {
+      if(response.status===503&&data&&!force) {
+        $("timestamp").textContent="Disconnected · Retrying";
+        $("notice").textContent="The VM is unavailable. Showing the last recorded snapshot.";
+        $("notice").hidden=false;
+        return;
+      }
+      lock(response.status===401?"Invalid or expired token. Check the terminal.":"Local queue unavailable. Try again.");
+      return;
+    }
+    const next=await response.json();
+    if(current!==request) return;
+    if($("timestamp").textContent.startsWith("Disconnected")) force=true;
+    $("timestamp").textContent="Updated "+time(Date.now()/1000);
+    if(!force&&JSON.stringify(data)===JSON.stringify(next)) {renderElapsed();return}
+    const opening=!data;
+    const taskKey=d=>JSON.stringify([d?.detail,d?.owner,d?.review,d?.evidence,d?.session.phase,d?.paused,
+      d?.ci.entries.find(c=>c.review_id===d?.review?.id)]);
+    const updateTask=force||taskKey(data)!==taskKey(next);
+    data=next;
+    page=tab==="reviews"?data.reviews.page:data.page;
+    $("workspace").hidden=false;$("tools").hidden=false;$("unlock").hidden=true;
+    renderControl();renderMap();renderInspector();renderRecords();renderAlerts();
+    if(opening) window.scrollTo(0,0);
+    if(taskId) {
+      if(followChange&&section==="step"&&data.review&&!$("feedback")?.value) {
+        if(data.review.current!==taskId) return openTask(data.review.current,true);
+      }
+      if(updateTask) renderDetail();
+      if(!$("details").open) $("details").showModal();
+    }
+  } catch {
+    if(current===request) lock("Unable to load the local dashboard. Check the terminal and try again.");
+  } finally {
+    if(current===request) request=undefined;
+  }
+}
+async function selectStage(key) {
+  stage=key;tab="tasks";page=0;taskScope=0;
+  $("record-scroll").scrollTop=0;
+  $("filter").value=key||"all";
+  $("feed").scrollTop=0;
+  await refresh(true);
+  if(data&&stage===key&&key==="waiting_owner"&&!$("owner-banner").hidden) {
+    $("owner-banner").scrollIntoView({block:"nearest"});
+  } else if(data&&stage===key&&matchMedia("(max-width:1010px)").matches) {
+    $("side-title").focus({preventScroll:true});
+    $("inspector").scrollIntoView({block:"nearest"});
+  }
+}
+function openTask(id,follow=false,point="",panel="step",scope=0) {
+  if(commandPending) return;
+  detailScope=scope||(taskId?data.review?.id:taskScope)||0;
+  milestone=point;
+  $("detail-body").scrollTop=0;
+  followChange=follow;version=0;section=panel;
+  taskId=id;
+  refresh(true);
+}
+async function command(action) {
+  if(commandPending||!data) return;
+  commandPending=true;
+  const current=generation;
+  request?.abort();request=undefined;
+  $("control").disabled=true;
+  let failed=false;
+  try {
+    const response=await api("/api/"+action,"POST");
+    if(current!==generation) return;
+    if(response.status===401) {lock("Token expired. Check the terminal.");return}
+    failed=!response.ok;
+  } catch {
+    failed=true;
+  }
+  if(current!==generation) return;
+  commandPending=false;
+  await refresh(true);
+  if(failed&&current===generation&&data&&$("notice").hidden) {
+    $("notice").textContent="Command could not be confirmed. Check the current session state before trying again.";
+    $("notice").hidden=false;
+  }
+}
+$("unlock-form").onsubmit=event=>{
+  event.preventDefault();
+  const token=$("access-token").value.trim();
+  lock();
+  if(token) {accessToken=token;refresh()}
+};
+$("lock").onclick=()=>lock();
+$("refresh").onclick=()=>refresh(true);
+$("control").onclick=()=>{
+  const s=data.session;
+  if(s.phase!=="stopped") return command("stop");
+  $("confirm-text").textContent="This starts one live autopilot cycle using your configured agents and local checks. Eligible changes can publish and merge. Stop pauses new dispatch after current work. Closing the browser leaves the cycle running.";
+  $("confirm").showModal();
+};
+$("cancel").onclick=()=>$("confirm").close();
+$("start").onclick=()=>{$("confirm").close();command("start")};
+$("close-stage").onclick=()=>selectStage("");
+$("inspect-owner").onclick=()=>selectStage("waiting_owner");
+$("inspect-rework").onclick=()=>showTasks();
+$("inspect-dropped").onclick=()=>document.querySelector('[data-tab="reviews"]').click();
+$("owner-all").onclick=async()=>{
+  await selectStage("waiting_owner");
+  $("record-guide").scrollIntoView({block:"start"});
+};
+function clearDetail() {
+  if($("details").open) return;
+  if(!taskId) return;
+  taskId=0;
+  patchRequest?.abort();patchRequest=undefined;
+  followChange=false;version=0;section="step";milestone="";drafts.clear();
+  delete $("detail-body").dataset.revision;
+  $("journey").replaceChildren();$("review-tools").replaceChildren();
+  $("detail-id").replaceChildren();$("detail-body").replaceChildren();$("path").replaceChildren();
+  refresh(true);
+};
+function closeDetail() {
+  $("details").close();
+  clearDetail();
+}
+$("close-detail").onclick=closeDetail;
+$("details").onclose=clearDetail;
+$("details").oncancel=event=>{event.preventDefault();closeDetail()};
+for(const dialog of document.querySelectorAll("dialog")) dialog.addEventListener("click",event=>{
+  const r=dialog.getBoundingClientRect();
+  if(event.target===dialog&&(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)) {if(dialog===$("details")) closeDetail();else dialog.close()}
 });
-document.querySelector("#lock").onclick=()=>lock();
-document.querySelector("#refresh").onclick=refresh;
-document.querySelector("#filter").onchange=()=>{if(data)render()};
+$("filter").onchange=()=>{
+  page=0;stage="";$("feed").scrollTop=0;
+  $("record-scroll").scrollTop=0;
+  refresh(true);
+};
+for(const button of document.querySelectorAll("[data-tab]")) button.onclick=()=>{
+  tab=button.dataset.tab;
+  page=0;taskScope=0;
+  $("record-scroll").scrollTop=0;
+  stage="";$("filter").value="all";
+  refresh(true);
+};
+$("prev").onclick=()=>{page--;refresh(true)};
+$("next").onclick=()=>{page++;refresh(true)};
 window.addEventListener("pagehide",()=>lock());
-setInterval(refresh,5000);
-</script></body></html>
+setInterval(()=>refresh(),5000);
+setInterval(renderElapsed,1000);
+</script>
+</body>
+</html>

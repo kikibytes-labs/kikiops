@@ -14,7 +14,7 @@ from unittest.mock import patch
 from kikiops.config import (Config, Project, ProviderPolicy, ROLES, load,
                             provider_for, provider_authorized, live_providers_authorized)
 from kikiops.controller import drain
-from kikiops.providers import Pause, CLAUDE_FLAGS, invoke_claude, resolve_adapter, bounded_exchange, terminate
+from kikiops.providers import AgentMayRun, Pause, CLAUDE_FLAGS, invoke_claude, resolve_adapter, bounded_exchange, terminate
 from kikiops.runner import git, run_analysis, snapshot
 from kikiops.store import Queue
 
@@ -428,6 +428,17 @@ if sys.argv[4]=="wait":time.sleep(15)
         self.assertEqual(self.q.usage_count(),1)
         self.assertEqual(self.q.snapshot()["counts"],{"interrupted":1,"ready":1})
         self.assertEqual(drain(self.q,self.cfg,lambda task:self.fail("unexpected dispatch"),live=True),(0,"paused"))
+
+    def test_only_an_agent_that_may_still_run_needs_a_check_before_work_goes_on(self):
+        for error,recovery in ((AgentMayRun("Provider process-group cleanup failed; inspect before recovery"),"1"),(Pause("Usage limit"),"0")):
+            with self.subTest(error=error):
+                self.enqueue("reviewer",str(error))
+                def runner(task):raise error
+                self.assertEqual(drain(self.q,self.cfg,runner,live=True),(1,"paused"))
+                self.assertEqual(self.q.control("recovery_pending"),recovery)
+                if recovery=="1":
+                    with self.assertRaises(ValueError):self.q.resume()
+                self.q.resume(acknowledge_recovery=True)
 
     def test_second_interrupt_during_cleanup_keeps_restart_paused(self):
         self.enqueue("reviewer","interrupted-cleanup");self.enqueue("correctness","independent")

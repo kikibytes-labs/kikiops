@@ -60,19 +60,23 @@ def held_revision(db, row):
 
 
 def snapshot(db, state, project, plan, selected):
+    from kikiops import autonomy
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
     now = time.time()
     control = dict(db.execute("""SELECT key,value FROM control WHERE key IN
         ('paused','operator_paused','recovery_pending','controller_observed_at','controller_state')"""))
-    findings = [dict(row) for row in db.execute("""SELECT id,project,digest,title,source_task,author_task,status,note,updated,owner_approved
+    findings = [dict(row) for row in db.execute("""SELECT id,project,digest,title,source_task,author_task,status,note,updated,owner_approved,attempts,restarts,data
         FROM discovered_findings WHERE (? IS NULL OR project=?) ORDER BY (status='owner') DESC,updated DESC LIMIT ?""",
         (project, project, MAX_TASKS))]
     for finding in findings:
         if finding["status"] == "owner":
             finding["revision"] = held_revision(db, finding)
-        del finding["digest"]
+        if finding["status"] in ("open","fixing") or autonomy.gave_up(finding):
+            finding["binding"] = held_revision(db, finding)
+        finding["tries"] = finding.pop("attempts")
+        del finding["digest"],finding["restarts"],finding["data"]
         finding["title"] = clean(finding["title"], 220)
         finding["note"] = clean(finding["note"])
     tasks = []
@@ -175,6 +179,31 @@ def answer(queue, project, finding, action, revision, feedback):
     return True
 
 
+def end_pause(queue):
+    """The owner says go on. Only an interrupted step still has to be checked first. Limits apply when a run is claimed."""
+    queue.control("operator_paused", "0")
+    if queue.control("paused") == "1" and queue.control("recovery_pending") != "1":
+        queue.resume()
+
+
+def waits(config, target):
+    """The rules' own answer to what each finding waits for. Opens the queue read-only."""
+    from types import SimpleNamespace
+    from kikiops import autonomy
+    from kikiops.store import Queue
+    with closing(sqlite3.connect((config.state / "queue.sqlite").as_uri()+"?mode=ro", uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        def control(key):
+            row = db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else None
+        queue = SimpleNamespace(db=db, control=control)
+        queue.allowance_free_at = lambda table, limit: Queue.allowance_free_at(queue, table, limit)
+        try:
+            return autonomy.outlook(queue, config, target)
+        except (ValueError, OSError, KeyError, TypeError):
+            return {}
+
+
 def handle(config, target, request):
     from kikiops.autopilot import session_running
     from kikiops.local_validation import required_checks
@@ -204,6 +233,7 @@ def handle(config, target, request):
             pass
         view = read(config.state, target.name, checks, request["selected"])
         view["limits"] = [config.daily_max_jobs, config.daily_max_local_jobs]
+        view["waits"] = waits(config, target)
         return view
     if len(config.projects) != 1:
         raise ValueError("Controls require a dedicated project")
@@ -213,13 +243,24 @@ def handle(config, target, request):
             if request.get("cycle") or session_running(config):
                 queue.pause("Operator requested pause after active task", operator=True)
             return True
+        if action in ("continue", "retry"):
+            from kikiops import autonomy
+            row = queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND id=?", (target.name, request["finding"])).fetchone()
+            if not row or held_revision(queue.db, row) != request["revision"] or request["feedback"]:
+                return False
+            if not autonomy.put_first(queue, target, row["id"], again=action=="retry"):
+                return False
+            autonomy.write_log(queue)
+            if not session_running(config):
+                with controller_lock(config.state, wait=2):
+                    end_pause(queue)
+            return True
         with controller_lock(config.state):
+            if action == "recover":
+                from kikiops.controller import check_and_continue
+                return check_and_continue(queue, config)
             if action == "start":
-                if queue.control("operator_paused") == "1":
-                    # Ends only the owner's own pause. The session start decides about every other one.
-                    queue.control("operator_paused", "0")
-                    if queue.control("recovery_pending") != "1":
-                        queue.resume()
+                end_pause(queue)
                 return True
             applied = answer(queue, target, request["finding"], action, request["revision"], request["feedback"])
             return "held" if applied is True and queue.control("paused") == "1" else applied

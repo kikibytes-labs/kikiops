@@ -102,8 +102,8 @@ def make_server(page,read_status,port,*,host=None):
             return self.reply(200,data,"application/json; charset=utf-8")
 
         def do_POST(self):
-            decision=re.fullmatch(r"/api/findings/([1-9][0-9]{0,17})/(approve|deny|drop)",self.path)
-            if host is None or not decision and self.path not in ("/api/start","/api/stop"):
+            decision=re.fullmatch(r"/api/findings/([1-9][0-9]{0,17})/(approve|deny|drop|continue|retry)",self.path)
+            if host is None or not decision and self.path not in ("/api/start","/api/stop","/api/recover"):
                 return self.method_not_allowed()
             if not self.valid_origin() or not self.headers.get_all("Origin"):
                 return self.reply(403,b"Local origin required")
@@ -127,6 +127,7 @@ def make_server(page,read_status,port,*,host=None):
             except Exception:
                 return self.reply(503,b"Controller unavailable")
             if accepted=="withheld":return self.reply(422,b"Note resembles a credential")
+            if isinstance(accepted,str):return self.reply(409,accepted.encode())
             return self.reply(202,b"Accepted") if accepted else self.reply(409,b"State changed")
 
         def method_not_allowed(self):

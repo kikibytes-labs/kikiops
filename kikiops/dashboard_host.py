@@ -118,14 +118,24 @@ class AutopilotView:
             self.stop.set()
             return self.call("stop", cycle=self.running()) is True
         with self.commands:
-            if action != "start" or self.running():
+            if action not in ("start","recover") or self.running():
                 return False
             self.stop.clear()
-            return self.call("start") is True and self.start()
+            answer = self.call(action)
+            return self.start() if answer is True else answer
 
     def decide(self, finding, action, revision, feedback):
-        if action not in ("approve","deny","drop"):
+        if action not in ("approve","deny","drop","continue","retry"):
             return False
+        if action in ("continue","retry"):
+            # As explicit as Start, and a cycle that already runs simply goes on. A Stop from here on wins.
+            with self.commands:
+                if not self.running():
+                    self.stop.clear()
+                if self.call(action, finding=finding, revision=revision, feedback=feedback) is not True:
+                    return False
+                self.start()
+                return True
         outcome = self.call(action, finding=finding, revision=revision, feedback=feedback)
         if outcome == "withheld":
             return outcome

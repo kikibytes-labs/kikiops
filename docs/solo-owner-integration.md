@@ -21,6 +21,7 @@ removed code remains visible to the reviewer. Changed workflow configuration
 requires a renewed private spending-policy review.
 
 Every check in the approved local plan must have a current full candidate pass.
+The plan's `quick_checks` only decide what runs before the pull request.
 A partial plan is not a substitute for the repository's applicable checks; the
 operator must include platform, history, security and external evidence gates, and
 list the ones it cannot run as `known_gaps`. Those are shown to the reviewers as

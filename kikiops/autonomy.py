@@ -29,6 +29,7 @@ MAX_FIELD = 700
 TAG = re.compile(r"^\[F([1-9][0-9]*)\] ", re.M)
 ADDRESSED = "Addressed findings: "
 CHANGED = "Changed files: "
+WORDED = "Pull request wording: "
 MAX_RESTARTS = 3
 MAX_RETRIES = 2
 MAX_WAIT_DAYS = 7
@@ -392,7 +393,9 @@ def claims(queue, author_task):
         if not found or str(n) not in named:continue
         data = json.loads(found["data"]);tests = set(data["regression_paths"])
         if tests & changed and (set(data["paths"])-tests) & changed:addressed.append(n)
+    wording = json.loads(read(WORDED) or '{"title": "", "problems": []}')
     return {"offered": offered, "addressed": addressed, "evidence": defect["evidence"],
+            "title": wording["title"], "problems": {p["finding"]: p["wrong"] for p in wording["problems"]},
             "owner_approved": owner_approved(defect)}
 
 
@@ -528,16 +531,17 @@ def _checks_needed(queue, author):
 def _refused(queue, author):
     """A check or review already said no. Newer code never turns that into another chance."""
     if _said_no(queue, author):return True
+    undecided = _late_blame(queue, author) in ("base", "unknown")
     for table, key in (("continuations", "correction_task"), ("integrations", "validation_task")):
         row = queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
         task = json.loads(row["result"] or "{}").get(key) if row else None
         if task and queue.db.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()["status"] in ("waiting_owner", "failed"):
             # Not refused if the base breaks those checks itself, or nobody knows yet. The new code gets the same test.
-            if table == "integrations" or not json.loads(row["result"]).get("base_failing") and _blame(queue, row)[0] not in ("base", "unknown"):return True
+            if table == "integrations" and not undecided or table == "continuations" and not json.loads(row["result"]).get("base_failing") and _blame(queue, row)[0] not in ("base", "unknown"):return True
     for table in ("continuations", "publications", "integrations"):
         row = queue.db.execute(f"SELECT status,result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
         reason = json.loads(row["result"] or "{}") if row else {}
-        if row and row["status"] == "blocked" and not (reason.get("unsent") or reason.get("moved")):return True
+        if row and row["status"] == "blocked" and not (reason.get("unsent") or reason.get("moved") or table == "integrations" and undecided):return True
     return False
 
 
@@ -553,14 +557,15 @@ def _said_no(queue, author):
         if "risk" in report and (row["status"] != "complete" or report["risk"] not in ("LOW", "MEDIUM") or report.get("product_change") or report.get("decision", "merge") != "merge" or remarks):return True
     flow, integration = (queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone() for table in ("continuations", "integrations"))
     if not json.loads(flow["result"] or "{}").get("base_failing") and _blame(queue, flow)[0] == "fix":return True
-    return bool(integration) and any(status in BROKEN for status in _checked(queue, integration, "validation")[1].values())
+    return bool(integration) and _late_blame(queue, author) not in ("base", "unknown") and any(status in BROKEN for status in _checked(queue, integration, "validation")[1].values())
 
 
-def _start_over(queue, config, project, author, note, *, plan=None, base=None, needs=None):
+def _start_over(queue, config, project, author, note, *, plan=None, base=None, needs=None, failing=None):
     """Keep a finished patch and its first review, and redo everything after them.
 
     Its test must fail and pass again, and it gets a new PR and a new final review.
-    `plan` binds it to other checks, `base` to other code. With `needs` it waits until the checks change.
+    `plan` binds it to other checks, `base` to other code. With `needs` it waits until the checks change,
+    with `failing` until the base passes those checks.
     """
     from .correction import _block_integration
     integration = queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
@@ -573,14 +578,15 @@ def _start_over(queue, config, project, author, note, *, plan=None, base=None, n
             queue.db.execute("""UPDATE tasks SET status='superseded',updated=? WHERE id=? AND id!=? AND status IN ('ready','interrupted')
                 AND json_extract(payload,'$.kind')!='proposal_review'""", (time.time(), n, author))
         for table in ("correction_integrations", "correction_publications"):queue.db.execute(f"DELETE FROM {table} WHERE author_task=?", (author,))
-        flow = queue.db.execute("SELECT approval FROM correction_continuations WHERE author_task=?", (author,)).fetchone();approval = json.loads(flow["approval"])
+        flow = queue.db.execute("SELECT approval,result FROM correction_continuations WHERE author_task=?", (author,)).fetchone();approval = json.loads(flow["approval"])
+        status, result = ("waiting_checks", {"needs": needs}) if needs else ("validation_finished", {**json.loads(flow["result"]), "base_failing": failing}) if failing else ("enrolled", None)
         if plan:
             approval["validation_plan_digest"] = plan
             # These same checks may have been used before. Their old answers do not count.
             queue.recheck_locked([r["id"] for r in queue.db.execute("""SELECT id FROM tasks WHERE json_extract(payload,'$.correction.author_task')=?
                 AND json_extract(payload,'$.plan_digest')=? AND json_extract(payload,'$.base')=? AND status NOT IN ('ready','running')""", (author, plan, base)).fetchall()])
         queue.db.execute("UPDATE correction_continuations SET approval=?,status=?,result=?,updated=? WHERE author_task=?",
-                         (json.dumps(approval, sort_keys=True), "waiting_checks" if needs else "enrolled", json.dumps({"needs": needs}) if needs else None, time.time(), author))
+                         (json.dumps(approval, sort_keys=True), status, result and json.dumps(result), time.time(), author))
         if base:queue.db.execute("INSERT OR REPLACE INTO moved_fixes VALUES(?,?,?)", (author, base, time.time()))
         record(queue, project.name, note, author_task=author)
 
@@ -726,14 +732,14 @@ def _older(queue, first, second):
     return last(first) < last(second)
 
 
-def _blame(queue, flow):
+def _blame(queue, flow, variant="correction"):
     """Who breaks the checks that failed on the fix: the "fix", the "base", or "unknown". None if none failed.
 
     The regression run is the base plus the new test. A check that passed there was broken by
     the fix. One that failed there too may be the base's fault, the new test's own or a passing
     problem, so only the same check on the base alone, run after the fix's own, can tell.
     """
-    (_, red, _), (task, green, environment), (base_task, base, base_environment) = (_checked(queue, flow, v) for v in ("regression", "correction", "base"))
+    (_, red, _), (task, green, environment), (base_task, base, base_environment) = (_checked(queue, flow, v) for v in ("regression", variant, "base"))
     if base and (base_environment != environment or _older(queue, base_task, task)):base = {}
     failed = [n for n, status in green.items() if status in BROKEN]
     if not failed:return None, []
@@ -743,20 +749,27 @@ def _blame(queue, flow):
     return ("unknown", unknown) if unknown else ("base", failed)
 
 
-def _judge_checks(queue, config, project, author, group, flow, severity):
+def _late_blame(queue, author):
+    """The same for a failed full run on the merge candidate, if only the quick checks ran before the PR. Else None."""
+    flow, integration = (queue.db.execute(f"SELECT * FROM correction_{table} WHERE author_task=?", (author,)).fetchone() for table in ("continuations", "integrations"))
+    task = _checked(queue, flow, "correction")[0]
+    return _blame(queue, integration, "validation")[0] if integration and task and "checks" in json.loads(task["payload"]) else None
+
+
+def _judge_checks(queue, config, project, author, group, flow, severity, variant="correction"):
     """Act on failed checks. Returns None if there are none, else whether new work was queued."""
     from .validation_queue import enqueue_validation
     result = json.loads(flow["result"]);waiting = result.get("base_failing")
-    who, names = ("base", waiting) if waiting else _blame(queue, flow)
+    who, names = ("base", waiting) if waiting else _blame(queue, flow, variant)
     if who is None:return None
     listed = line(", ".join(names), 200)
     if who == "fix":
         _stop(queue, project, author, group, f"these checks fail with this change and pass without it: {listed}")
         return False
-    approved = json.loads(flow["approval"])["validation_plan_digest"]
+    approved = json.loads(flow["approval"])["validation_plan_digest"];table = "continuations" if variant == "correction" else "integrations"
     kept = {k: v for k, v in result.items() if k not in ("base_task", "base_failing")}
-    def save(value, *, status="validation_finished"):
-        queue.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?", (status, json.dumps(value), time.time(), author))
+    def save(value, *, status=flow["status"]):
+        queue.db.execute(f"UPDATE correction_{table} SET status=?,result=?,updated=? WHERE author_task=?", (status, json.dumps(value), time.time(), author))
     if waiting:
         known = _known(queue, project)
         if set(waiting) & set(known["failing"]):return False
@@ -768,12 +781,16 @@ def _judge_checks(queue, config, project, author, group, flow, severity):
         with queue.transaction():
             queue.recheck_locked([result["regression_task"], result["correction_task"]]);save(kept, status="validating")
         return True
+    task, _, _ = _checked(queue, flow, variant);commit = json.loads(task["payload"])["base"]
+    if who == "base" and variant != "correction":
+        _start_over(queue, config, project, author, f"Not merged yet: {line('; '.join(r['title'] for r in group), 200)} Some checks fail on the {project.base} branch even without this fix: {listed}. "
+                    "The fix waits until they pass there.", base=commit, failing=names)
+        return False
     if who == "base":
         # From here the fix follows what is known about the base, whichever run that comes from.
         save({**kept, "base_failing": names});return False
-    task, _, _ = _checked(queue, flow, "correction");base_task, _, _ = _checked(queue, flow, "base")
+    base_task, _, _ = _checked(queue, flow, "base")
     if not base_task:
-        commit = json.loads(task["payload"])["base"]
         result["base_task"], _ = enqueue_validation(queue, config, project.name, commit, commit, approved, checks=names, priority=severity)
         save(result);return True
     if base_task["status"] == "superseded" or _older(queue, base_task, task):
@@ -788,10 +805,12 @@ def _publish(queue, config, author, flow):
     from .correction import enroll_publication, publication_plan
     from .local_validation import read_receipt
     result = json.loads(flow["result"])
-    task = queue.db.execute("SELECT result FROM tasks WHERE id=?", (result["regression_task"],)).fetchone()
+    task = queue.db.execute("SELECT payload,result FROM tasks WHERE id=?", (result["regression_task"],)).fetchone()
     checks = json.loads(task["result"])["local_validation"]["checks"]
     failed = [c for c in checks if c["status"] == "failed"]
-    if len(failed) != 1 or any(c["status"] not in ("passed", "failed") for c in checks):raise ValueError("The new test did not fail in exactly one check before the fix")
+    if len(failed) != 1 or any(c["status"] not in ("passed", "failed") for c in checks):
+        only = f" (only the quick checks ran: {', '.join(c['name'] for c in checks)})" if "checks" in json.loads(task["payload"]) else ""
+        raise ValueError("The new test did not fail in exactly one check before the fix"+only)
     receipt = read_receipt(config.state/"validation", failed[0]["receipt"])
     marker = derive_marker((receipt or {}).get("output_tail"))
     if not marker:raise ValueError("The new test did not fail on a clear assertion before the fix")
@@ -825,7 +844,7 @@ def _taken(queue, author):
 def _linked(queue, author):
     """Every task this fix still depends on."""
     ids = {author, *(r["id"] for r in queue.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.author_task')=?", (author,)))}
-    for table, names in (("correction_continuations", ("regression_task", "correction_task", "base_task")), ("correction_integrations", ("validation_task", "review_task"))):
+    for table, names in (("correction_continuations", ("regression_task", "correction_task", "base_task")), ("correction_integrations", ("validation_task", "review_task", "base_task"))):
         row = queue.db.execute(f"SELECT result FROM {table} WHERE author_task=?", (author,)).fetchone()
         result = json.loads(row["result"] or "{}") if row else {}
         ids |= {result[n] for n in names if n in result}
@@ -883,11 +902,11 @@ def _track(queue, config, project, rules, checks):
             with queue.transaction():
                 for r in group:queue.db.execute("UPDATE discovered_findings SET status='open',author_task=NULL,updated=? WHERE id=?", (time.time(), r["id"]))
             continue
-        if _interrupted(queue, _linked(queue, author)):
+        if task["status"] == "interrupted":
             _stop(queue, project, author, group, "an agent run kept being interrupted", counted=False);continue
         if task["status"] != "waiting_owner":
             _stop(queue, project, author, group, "the fixing agent did not finish");continue
-        report = json.loads(task["result"]);done = claims(queue, author)["addressed"]
+        report = json.loads(task["result"]);claimed = claims(queue, author);done = claimed["addressed"]
         if not done:
             _stop(queue, project, author, group, "the fix did not include both a correction and a test for what it claimed");continue
         left = [r for r in group if r["id"] not in done]
@@ -900,6 +919,8 @@ def _track(queue, config, project, rules, checks):
         try:
             followed = _follow_plan(queue, config, project, author, group, flow, checks)
             if followed is not None:progressed |= followed;continue
+            if _interrupted(queue, _linked(queue, author)):
+                _stop(queue, project, author, group, "an agent or check run kept being interrupted", counted=False);continue
             blocked = [t for t in (flow, publication, integration) if t and t["status"] == "blocked"]
             if flow["status"] == "waiting_checks":
                 if time.time()-flow["updated"] >= MAX_WAIT_DAYS*86400:
@@ -908,6 +929,8 @@ def _track(queue, config, project, rules, checks):
                 _wait_for_checks(queue, config, project, author, group, needs)
             elif integration and json.loads(integration["result"] or "{}").get("merged_differently"):
                 _merged_otherwise(queue, project, author, group, json.loads(publication["result"])["receipt"]["number"])
+            elif blocked and _late_blame(queue, author):
+                if not checks_running(queue, author):progressed |= _judge_checks(queue, config, project, author, group, integration, task["severity"], "validation")
             elif blocked:
                 note, owner = _review_note(queue, author)
                 reason = json.loads(blocked[-1]["result"] or "{}")
@@ -919,7 +942,8 @@ def _track(queue, config, project, rules, checks):
                 number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)
                 with queue.transaction():
                     for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='',updated=? WHERE id=?", (time.time(), r["id"]))
-                    record(queue, project.name, f"Merged PR #{number}. Fixed: {line(names, 300)} What changed: {line(report['summary'], 200)} "
+                    title = f": {json.loads(publication['result'])['bundle']['plan']['title']}." if claimed["title"] else f". Fixed: {line(names, 300)}"
+                    record(queue, project.name, f"Merged PR #{number}{title} What changed: {line(report['summary'], 200)} "
                            "A new test failed before the fix and passes now, and two separate reviews agreed.", author_task=author)
             elif not publication and any(not r["owner_approved"] and _owned(rules, json.loads(r["data"])["paths"]) for r in group):
                 _stop(queue, project, author, group, OWNED, owner=True)

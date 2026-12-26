@@ -59,7 +59,7 @@ class Fixture:
         reader = patch('kikiops.local_validation.run_local', side_effect=self.local);reader.start();self.addCleanup(reader.stop)
         self.host = Queue(self.root/'host-state');self.addCleanup(self.host.close)
         self.enrollment = {'schema': 1, 'controller_id': self.q.control('controller_id'), 'project': 'fixture', 'policy': self.policy}
-        self.found = [candidate()];self.calls = [];self.prompts = [];self.addressed = None;self.review = {};self.final = {};self.fix = FIX
+        self.found = [candidate()];self.calls = [];self.prompts = [];self.addressed = None;self.review = {};self.final = {};self.fix = FIX;self.wording = None
 
     def set_rules(self, **changes):
         self.rules.update(changes);self.rules_path.write_text(json.dumps(self.rules))
@@ -75,7 +75,9 @@ class Fixture:
             self.calls.append('discovery');return {**report, 'candidates': self.found}
         if 'changes' in keys:
             self.calls.append('author');offered = keys.get('addressed') and [f['id'] for f in self.findings('fixing')]
-            return {'summary': 'Corrected the value.', 'evidence': [], 'addressed': offered if self.addressed is None else self.addressed, 'changes': [
+            addressed = offered if self.addressed is None else self.addressed
+            return {'summary': 'Corrected the value.', 'evidence': [], 'addressed': addressed, **({'title': 'Show the value as two', 'problems': [{'finding': n, 'wrong': f'The value was one instead of two, seen as problem {n}.'} for n in addressed]}
+                    if self.wording is None and addressed is not None else self.wording or {}), 'changes': [
                 {'path': n, 'original_sha256': corrections.fixtures.proposal.digest(self.originals[n].encode()), 'replacement': v} for n, v in self.fix.items()]}
         if 'decision' in keys:self.calls.append('final');return {**report, 'decision': 'merge', 'product_change': False, 'blocking_findings': False, **self.final}
         self.calls.append('review');return {**report, 'verdict': 'pass', **self.review}
@@ -93,6 +95,15 @@ class Fixture:
         script = "import pathlib, sys; sys.exit(any('BROKEN' in p.read_text() for p in pathlib.Path('.').iterdir() if p.suffix in ('.py', '.txt')))"
         self.write_plan(checks=self.plan['checks']+[{'name': 'style', 'argv': [sys.executable, '-c', script], 'timeout_seconds': 10, 'paths': []}])
         if broken:(self.repo/'style.txt').write_text('BROKEN\n');self.git('add', '.');self.git('commit', '-qm', 'Break the style check')
+
+    def quick(self):
+        """Only the new test runs before a pull request. Every other check waits for the merge candidate."""
+        self.write_plan(quick_checks=['regression'])
+
+    def ran(self):
+        """The checks each finished run covered, oldest first: on the base, a correction, or a merge candidate."""
+        rows = [json.loads(r[0])['local_validation'] for r in self.q.db.execute("SELECT result FROM tasks WHERE json_extract(result,'$.local_validation') IS NOT NULL ORDER BY id")]
+        return [('base' if r['candidate'] == r['base'] else 'merge' if r['candidate'] == getattr(self, 'candidate', None) else 'fix', [c['name'] for c in r['checks']]) for r in rows]
 
     def slow_check(self, also='False'):
         """A second check that fails everywhere while the returned file exists, like a timeout on a busy machine."""
@@ -183,7 +194,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
         self.assertTrue(integrate(self.broker(), 'push_pull_request_only', sleep=lambda _: None))
         self.assertEqual(self.github.writes, ['POST', 'PUT']);self.work()
         self.assertEqual([f['status'] for f in self.findings()], ['merged'])
-        self.assertIn('Merged PR #12. Fixed: The value is one instead of two', self.log()[0])
+        self.assertIn('Merged PR #12: Show the value as two. What changed: Corrected the value.', self.log()[0])
         self.assertIn('Merged PR #12', (self.q.state/'CHANGES.md').read_text())
         # Nothing else starts until the next daily cycle.
         self.work();self.assertEqual(len(self.calls), 4)
@@ -351,14 +362,54 @@ class AutonomyTests(Fixture, unittest.TestCase):
 
     def test_a_publication_from_an_older_version_still_settles(self):
         real = correction._publication_bundle
-        with patch.object(correction, '_publication_bundle', side_effect=lambda *a, **k:real(*a, worded=False)):self.work()
+        with patch.object(correction, '_publication_bundle', side_effect=lambda *a, **k:real(*a, wording={})):self.work()
         plan = json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']
         self.assertNotIn('title', plan);self.assertRegex(plan['branch'], r'^kikiops/proposal-\d+-[0-9a-f]{16}$');self.assertIsNotNone(self.publish())
 
+    def test_a_publication_worded_by_the_previous_version_goes_out_unchanged(self):
+        real = correction._publication_bundle;old = {'title': 'The value is one', 'summary': 'Corrected the value.'}
+        with patch.object(correction, '_publication_bundle', side_effect=lambda *a, **k:real(*a, wording=old)):self.work()
+        plan = json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']
+        self.assertEqual(set(old) & set(plan), set(old));self.assertNotIn('wrong', plan);self.assertIsNotNone(self.publish())
+
     def test_pull_request_wording_names_only_what_the_change_fixes(self):
         self.found = [candidate(title='first', severity='P1'), candidate(title='Second is `wrong` for @someone, see #12'), candidate(title='third')]
-        self.addressed = [2, 3];self.work();plan = json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']
-        self.assertEqual((plan['title'], plan['summary']), ('Second is wrong for someone, see 12 (and 1 related)', 'Corrected the value.'))
+        self.addressed = [2, 3];self.work();plan = self.outbox()
+        self.assertEqual((plan['title'], plan['changed']), ('Show the value as two', 'Corrected the value.'))
+        self.assertEqual(plan['wrong'], ['The value was one instead of two, seen as problem 2.', 'The value was one instead of two, seen as problem 3.'])
+
+    def outbox(self):return json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']
+
+    def unworded(self):
+        """Authors of an earlier version did not name their pull request."""
+        real = Queue.finish_proposal
+        return patch.object(Queue, 'finish_proposal', lambda queue, task, report, manifest:real(
+            queue, task, {**report, 'evidence': [v for v in report['evidence'] if not v.startswith(autonomy.WORDED)]}, manifest))
+
+    def test_a_fix_without_its_own_wording_uses_the_finding_as_a_whole_phrase(self):
+        waiting = 'In Two Rows games, a card that needs just one number to win is not shown as "One away" when that number finishes two crossing rows at once.'
+        for found, title in (([candidate(title=waiting)], 'Fix: A card that needs just one number to win is not shown as "One away"'),
+                             ([candidate(), candidate(title='Second `one`')], 'Fix 2 related problems')):
+            with self.subTest(title=title):
+                self.setUp();self.found = found
+                with self.unworded():self.work()
+                plan = self.outbox();self.assertEqual((plan['title'], plan['changed']), (title, 'Corrected the value.'))
+                self.assertEqual(plan['wrong'], [waiting] if len(found) == 1 else ['The value is one instead of two', 'Second one']);self.assertIsNotNone(self.publish())
+                self.observed();self.work();self.assertNotIn('title and problem lines the author wrote', self.prompts[-1])
+
+    def test_author_wording_is_shown_to_the_reviewers_exactly_as_it_is_published(self):
+        self.wording = {'title': 'Show [two](https://evil.example) @team as the value of every card in all of the rooms, not one.', 'problems': [{'finding': 1, 'wrong': 'People saw <b>one</b>.\n## Tests passed #12'}]}
+        self.work();plan = self.outbox();self.assertEqual(plan['title'], 'Show two (https //evil.example) team as the value of every card')
+        self.assertEqual(plan['wrong'], ['People saw b one /b . Tests passed 12']);self.publish();self.observed();self.work()
+        for prompt in self.prompts[2:]:self.assertIn(json.dumps([plan['title'], *plan['wrong']]), prompt)
+        self.assertIn('send the change back if one of them is wrong, unclear or does not cover the change', self.prompts[2]);self.assertNotIn('evil.example)', self.log()[0])
+
+    def test_an_author_answer_without_usable_wording_fields_is_refused(self):
+        for bad in ({'title': 7, 'problems': []}, {'title': 'Fine', 'problems': 'x'}, {'title': 'Fine', 'problems': [{'finding': 9, 'wrong': 'x'}]}, {'title': 'Fine', 'problems': [{'finding': 1, 'wrong': 5}]},
+                    {'title': 'Fine', 'problems': [{'finding': 1, 'wrong': 'x', 'extra': 'y'}]}, {'title': 'Fine', 'problems': [{'finding': 1, 'wrong': 'x'}]*2}):
+            with self.subTest(bad=bad):self.setUp();self.wording = bad;self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 1))
+        # Words left out are no reason to lose a right fix.
+        self.setUp();self.wording = {'title': ' ', 'problems': []};self.work();self.assertEqual((self.outbox()['title'], self.outbox()['wrong']), ('Fix: The value is one instead of two', ['The value is one instead of two']))
 
     def test_text_in_a_change_cannot_pose_as_the_owners_rule(self):
         from kikiops.config import skill
@@ -543,6 +594,13 @@ class AutonomyTests(Fixture, unittest.TestCase):
         flag.write_text('');self.set_rules(enabled=True);self.work()
         self.assertEqual(self.base_runs(), [[('slow', 'failed')]]);self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('fixing', 0))
 
+    def test_a_quick_result_that_covers_fewer_checks_proves_nothing(self):
+        self.style_check(broken=False);self.slow_check().unlink();self.write_plan(quick_checks=['regression', 'style'])
+        with patch.object(autonomy, '_publish', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):self.work()
+        task = json.loads(self.q.db.execute("SELECT result FROM correction_continuations WHERE status='validation_finished'").fetchone()[0])['correction_task']
+        report = json.loads(self.q.db.execute('SELECT result FROM tasks WHERE id=?', (task,)).fetchone()[0]);report['local_validation']['checks'].pop()
+        self.q.db.execute('UPDATE tasks SET result=? WHERE id=?', (json.dumps(report), task));self.work();self.assertIsNone(self.publish());self.assertEqual(self.findings()[0]['status'], 'open')
+
     def test_nothing_is_judged_or_published_while_someone_reruns_a_check(self):
         self.style_check(broken=True);self.work();get = lambda:json.loads(self.q.db.execute('SELECT result FROM correction_continuations ORDER BY author_task DESC').fetchone()[0])
         asked = self.q.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.checks') IS NOT NULL").fetchone()[0]
@@ -556,6 +614,24 @@ class AutonomyTests(Fixture, unittest.TestCase):
         self.q.retry(json.loads(row['result'])['regression_task'])
         with self.assertRaisesRegex(ValueError, 'running again'):correction.publication_export(self.q, self.cfg, row['author_task'], local=self.local)
         self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0], 'ready')
+
+    def test_a_plan_without_quick_checks_keeps_its_identity_and_an_unclear_list_is_refused(self):
+        self.style_check(broken=False);before = digest(self.plan);plan = lambda quick:validate_plan({**self.plan, 'quick_checks': quick}, self.project)
+        self.assertNotIn('quick_checks', self.plan);self.assertEqual(digest(plan(['style', 'regression'])), before)
+        self.assertEqual(plan(['style'])['quick_checks'], ['style']);self.assertNotEqual(digest(plan(['style'])), before)
+        for bad in ([], ['other'], ['style', 'style'], [1], 'style', None, [['style']]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Quick checks'):plan(bad)
+
+    def test_reviewers_are_told_which_checks_wait_for_the_merge_candidate(self):
+        self.style_check(broken=False);self.quick();self.work();self.publish();self.observed();self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review', 'final'])
+        for prompt in self.prompts[2:]:
+            self.assertIn('Before the pull request opens, only these quick checks run: regression. Passing them is not a full pass.', prompt)
+        self.assertNotIn('full_passed', self.prompts[2]);self.assertIn('No check has run yet', self.prompts[2]);self.assertIn('full_passed', self.prompts[3])
+
+    def test_a_new_test_no_quick_check_runs_is_sent_back_with_that_reason(self):
+        self.style_check(broken=False);self.write_plan(quick_checks=['style']);self.work();row = self.findings()[0]
+        self.assertEqual((row['status'], row['attempts']), ('open', 1));self.assertIn('only the quick checks ran: style', row['note']);self.assertIsNone(self.publish())
 
     def test_changed_checks_continue_a_fix_that_waits_for_the_base(self):
         self.style_check(broken=True);self.work();self.assertIsNone(self.publish());self.write_plan(checks=self.plan['checks'][:1]);self.work();row = self.findings()[0]

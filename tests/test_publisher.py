@@ -629,13 +629,72 @@ class EnrolledCorrectionPublicationTests(PublisherFixture):
     def worded(self,title,summary='Counts a shared square once.',suffix='-1798273829'):
         self.b['plan'].update(title=title,summary=summary,branch=self.b['plan']['branch']+suffix);self.b['plan_sha256']=digest(canonical(self.b['plan']))
 
-    def test_pull_request_says_in_plain_words_what_is_fixed(self):
+    def described(self,**changes):
+        self.b['plan'].update({'title':'Show the value as two','wrong':['People saw one.'],'changed':'It is two now.','branch':self.b['plan']['branch']+'-1798273829',**changes})
+        self.b['plan_sha256']=digest(canonical(self.b['plan']))
+
+    def sent(self):
+        api=NoHostedCIFake();self.go(api);return next(data for method,path,data in api.calls if method=='POST' and path.endswith('/pulls'))
+
+    def test_pull_request_is_short_and_says_what_was_wrong_what_changed_and_what_is_still_to_come(self):
+        self.described();sent=self.sent();self.assertEqual((sent['title'],sent['draft']),('Show the value as two',True))
+        self.assertEqual(sent['body'],'**What was wrong:** People saw one.\n\n**What changed:** It is two now.\n\n**How it was tested:** The new test failed without this change and passes with it.\n\n'
+            '**State when opened:** All configured checks passed, and a separate review accepted the change. The same checks on the exact merge result and a final review are still to come. KikiOps merges this only after both.')
+
+    def test_pull_request_for_a_group_has_one_line_per_problem(self):
+        self.described(wrong=['First.','Second.','Third.'],quick_checks=['unit']);body=self.sent()['body']
+        self.assertTrue(body.startswith('**What was wrong:**\n- First.\n- Second.\n- Third.\n\n**What changed:**'));self.assertIn('A check with the new tests failed',body)
+
+    def test_host_refuses_any_text_that_could_change_the_layout_or_reach_someone(self):
+        bad=('Closes #12','Hi @someone','https://evil.example','<b>x</b>','a\n\n**How it was tested:** by hand','[x](y)','`x`','',7,None,['x'])
+        cases=[{k:v} for k in ('title','changed') for v in bad]+[{'wrong':[v]} for v in bad]+[{'wrong':v} for v in ([],['x']*5,'x',None)]
+        cases+=[{'title':'x'*73},{'changed':'x'*301},{'wrong':['x'*241]},{'summary':'Both forms.'},{'extra':'x'}]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                case=EnrolledCorrectionPublicationTests();case.setUp()
+                try:
+                    case.described(**changes);api=NoHostedCIFake()
+                    with self.assertRaises(ValueError):case.go(api)
+                    self.assertFalse(any(method=='POST' for method,_,_ in api.calls))
+                finally:case.tearDown()
+
+    def test_a_shortened_title_is_always_a_whole_phrase(self):
+        import random
+        from kikiops.publisher import DANGLING,TITLE,phrase,plain
+        for text,wanted in (('Show One away when one number completes two crossing rows.','Show One away when one number completes two crossing rows'),
+            ('In some games, a card that needs just one number to win is not shown as "One away" when that number finishes two rows','A card that needs just one number to win is not shown as "One away"'),
+            ('The settings screen keeps an outdated value after a restart and never says so in the log or anywhere else','The settings screen keeps an outdated value'),
+            ('Coins shown in the summary row of the weekly season pass are the same as in the shop','Coins shown in the summary row of the weekly season pass'),('x'*200,''),
+            ('Show the right total for `archived rooms`, including rooms that have no players in them at all today','Show the right total for archived rooms'),
+            ('Keep the saved value of [daily limit], when the phone restarts in the middle of a purchase','Keep the saved value of daily limit')):
+            with self.subTest(text=text):self.assertEqual(phrase(text,TITLE),wanted)
+        pick=random.Random(2);words=['the','card','is','not','"One','away"','(when','full)','@x','#1','when','coins,','rows:','https://a.b','a','shown','…','two;','`rows`,','[limit],']
+        for _ in range(5_000):
+            text=' '.join(pick.choice(words) for _ in range(pick.randint(1,40)));got=phrase(text,TITLE)
+            self.assertLessEqual(len(got),TITLE);self.assertFalse(got.endswith('…'));self.assertEqual(plain(got,TITLE),got,text)
+            if len(plain(text.replace('…',' '),1000).rstrip(' .'))>TITLE and got:self.assertEqual((got.count('"')%2,got.count('(')-got.count(')')),(0,0),text)
+
+    def test_pull_request_worded_by_the_previous_version_still_says_what_is_fixed(self):
         self.worded('The value is one instead of two');api=NoHostedCIFake();self.go(api)
         sent=next(data for method,path,data in api.calls if method=='POST' and path.endswith('/pulls'))
         self.assertEqual(sent['title'],'Fix: The value is one instead of two')
         self.assertEqual(sent['body'].split('\n')[0],'What changed: Counts a shared square once.');self.assertIn('It stays a draft until',sent['body'])
         # The commit keeps its own fixed message, which also carries the skip instruction.
         self.assertEqual(api.commit_message,'KikiOps scoped proposal #1 [skip ci]')
+
+    def test_pull_request_names_the_quick_checks_and_says_the_rest_is_still_to_come(self):
+        def listed(case,names):case.described(quick_checks=names)
+        listed(self,['unit','format']);api=NoHostedCIFake();self.go(api)
+        body=next(data for method,path,data in api.calls if method=='POST' and path.endswith('/pulls'))['body']
+        self.assertIn('The quick checks passed (unit, format), and a separate review accepted the change. The full checks on the exact merge result and a final review are still to come.',body)
+        for names in ([],['@team'],['a b'],[1],'unit',['x']*21):
+            with self.subTest(names=names):
+                case=EnrolledCorrectionPublicationTests();case.setUp()
+                try:
+                    listed(case,names);api=NoHostedCIFake()
+                    with self.assertRaisesRegex(ValueError,'quick check names'):case.go(api)
+                    self.assertFalse(any(method=='POST' for method,_,_ in api.calls))
+                finally:case.tearDown()
 
     def test_host_refuses_wording_or_branches_that_are_not_plain(self):
         for title,summary,suffix in (('Closes #12','Fine.','-1798273829'),('Hello @someone','Fine.','-1798273829'),('Fine','See https://evil.example','-1798273829'),

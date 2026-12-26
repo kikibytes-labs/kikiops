@@ -77,7 +77,7 @@ def known_gaps(value):
 def validate_plan(raw, project):
     required={"schema","enabled","isolated_host_acknowledged","project","docker_socket","image_id",
               "environment_epoch","cache_hours","max_snapshot_mb","resources","full_paths","checks"}
-    optional={"workspace_exec","git_index","git_commit","git_history","known_gaps"}
+    optional={"workspace_exec","git_index","git_commit","git_history","known_gaps","quick_checks"}
     if (not isinstance(raw,dict) or not required<=set(raw) or set(raw)-required-optional
             or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA):
         raise ValueError("Invalid local validation plan schema")
@@ -144,6 +144,13 @@ def validate_plan(raw, project):
         raise ValueError("At least one always-run core check is required")
     if sum(c["timeout_seconds"] for c in parsed)>7200:
         raise ValueError("Total suite timeout exceeds two-hour maximum")
+    if "quick_checks" in raw:
+        # Only these run before a pull request. The exact merge candidate always gets every check.
+        quick=raw["quick_checks"]
+        if not isinstance(quick,list) or not quick or any(not isinstance(name,str) for name in quick) or len(set(quick))!=len(quick) or not set(quick)<=seen:
+            raise ValueError("Quick checks must be distinct names of checks in this plan")
+        raw={k:v for k,v in raw.items() if k!="quick_checks"}
+        if len(quick)<len(parsed):raw["quick_checks"]=[check["name"] for check in parsed if check["name"] in quick]
     return {**raw,"checks":parsed}
 
 

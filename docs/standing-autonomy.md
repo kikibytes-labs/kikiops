@@ -53,6 +53,44 @@ disk space is retried up to twice. A fix restarts if GitHub could not be reached
 before the approval expired. After three restarts the finding is dropped, and the
 log says why.
 
+## What a pull request says
+
+The title is one plain phrase of at most 72 characters that says what the change does.
+The description says what was wrong, what changed, how it was tested, and what had
+passed when it opened. A group has one line per problem.
+
+The author writes the title, one sentence per problem and the summary of what changed.
+Both reviewers see them, and the first one sends the change back if the title or a
+problem line is wrong or unclear. The layout, the test line and the state line come from
+KikiOps' own records. A fix from an older version has no such title, so its finding's
+title is used, shortened to a whole phrase.
+
+## Quick checks before the pull request
+
+Without this list, every fix runs the full validation plan twice: before its pull
+request and on the exact merge candidate. The plan may name the checks that are
+enough before the pull request:
+
+```json
+"quick_checks": ["unit", "format"]
+```
+
+- Before the pull request, only these checks run, on the new test alone and on the fix.
+- On the exact merge candidate every check runs, always. Quick results never count as
+  that full run, so nothing merges on them.
+- The pull request and both reviewers are told which checks came first and that this
+  is not a full pass.
+- One full run covers all findings fixed together in one pull request.
+
+The list must include a check that runs the new tests of every area in `areas`. A fix
+whose new test fails in none of them is sent back, and the log names the checks that ran.
+
+A check outside the list can now fail for the first time on the merge candidate. The VM
+then runs it on the base alone. If the base passes, the fix is sent back with the names
+of those checks. If the base fails it too, the fix waits as described
+[below](#when-the-base-branch-fails-its-own-checks). In both cases the draft is closed
+and its place in the merge lane is free at once.
+
 ## Checks that did not run
 
 The validation plan may list `known_gaps`: checks the operator knows it does not
@@ -108,7 +146,7 @@ push from someone else.
 
 A failed check sends a fix back only when the fix or its new test caused it. If
 the check passed on the base plus the new test, the fix broke it. If it failed
-there too, the VM runs that one check on the base alone. Only an answer from
+there too, or first ran on the merge candidate, the VM runs that one check on the base alone. Only an answer from
 after the fix's own run counts. This uses the local job allowance, not a model
 run.
 

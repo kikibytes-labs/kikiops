@@ -502,15 +502,19 @@ def bridge_request(queue,config,project,request):
         with controller_lock(config.state):return accept_candidate(queue,config,project,request['request'])
     if action in ('next_publication','next_abandoned','observe','changes') and set(request)=={'action'}:
         from . import autonomy,autopilot
+        from .validation_queue import project_plan
         if action=='next_abandoned':return autonomy.abandoned(queue,project)
         if action=='observe':return autopilot.observe(queue,config,project)
         if action=='changes':return {'text':autonomy.markdown(queue)}
-        row=queue.db.execute("""SELECT p.author_task,p.approval,t.status FROM correction_publications p JOIN tasks t ON t.id=p.author_task
+        row=queue.db.execute("""SELECT p.author_task,p.approval,t.status,c.approval AS checks FROM correction_publications p JOIN tasks t ON t.id=p.author_task
+            JOIN correction_continuations c ON c.author_task=p.author_task
             WHERE p.status='ready' AND json_extract(p.approval,'$.project')=? ORDER BY p.updated,p.author_task LIMIT 1""",(project.name,)).fetchone()
         if row is None:return None
         # Rotate on selection, so one PR that cannot be sent never starves the others.
         queue.db.execute('UPDATE correction_publications SET updated=? WHERE author_task=?',(time.time(),row['author_task']))
-        return {'author_task':row['author_task'],'approval_digest':digest(json.loads(row['approval'])),'withdrawn':row['status']!='waiting_owner'}
+        # Evidence from checks that have changed since authorizes nothing new. The host only settles what it already sent.
+        outdated=digest(project_plan(config,project))!=json.loads(row['checks'])['validation_plan_digest']
+        return {'author_task':row['author_task'],'approval_digest':digest(json.loads(row['approval'])),'withdrawn':outdated or row['status']!='waiting_owner'}
     if action=='publication_unsent' and set(request)=={'action','author_task','approval_digest'}:
         from .correction import block_unsent
         block_unsent(queue,project,integer(request['author_task'],1,2**63-1,'author_task'),request['approval_digest'])

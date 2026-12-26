@@ -31,10 +31,13 @@ ADDRESSED = "Addressed findings: "
 CHANGED = "Changed files: "
 MAX_RESTARTS = 3
 MAX_RETRIES = 2
+MAX_WAIT_DAYS = 7
 WITHHELD = "(withheld because it resembled a credential)"
 CLAIM = re.compile(r"owner\s+approved\s+finding", re.I)
 LIVE = ("ready", "running")
 BROKEN = ("failed", "timeout")
+# A fix that only waits for more checks takes up no place. New fixes to its files still wait for it, until newer code is merged.
+ACTIVE = "NOT EXISTS (SELECT 1 FROM correction_continuations c WHERE c.author_task=discovered_findings.author_task AND c.status='waiting_checks')"
 OWNER_LINE = "Owner approved finding "
 OWNER_TAG = re.compile(r"^Owner approved finding ([1-9][0-9]*) \(answer [0-9]+\)\.$", re.M)
 
@@ -317,7 +320,7 @@ def _base_passes(queue, config, project, rules, head):
 
 def _discover(queue, config, project, rules, head):
     """Start the day by looking for work, unless enough is already waiting."""
-    waiting = queue.db.execute("SELECT count(*) FROM discovered_findings WHERE project=? AND status IN ('open','fixing')", (project.name,)).fetchone()[0]
+    waiting = queue.db.execute(f"SELECT count(*) FROM discovered_findings WHERE project=? AND status IN ('open','fixing') AND {ACTIVE}", (project.name,)).fetchone()[0]
     if waiting >= rules["max_waiting_findings"]:return
     if queue.db.execute("""SELECT 1 FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND (r.ingested=0 OR r.created>=? AND t.status!='superseded')""",
                         (project.name, cycle_start(rules))).fetchone():return
@@ -396,7 +399,7 @@ def claims(queue, author_task):
 def _start_fix(queue, config, project, rules, head):
     """Discovery hands over to one grouped fix per daily cycle; unfinished fixes come first."""
     from .correction import GitCleanupUnconfirmed
-    active = queue.db.execute("SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing'", (project.name,)).fetchone()[0]
+    active = queue.db.execute(f"SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing' AND {ACTIVE}", (project.name,)).fetchone()[0]
     if active >= rules["max_open_fixes"]:return
     if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return
     if queue.db.execute("SELECT 1 FROM tasks WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal'",
@@ -491,25 +494,40 @@ def _contains(project, base, head):
     return True
 
 
-def _merged_otherwise(queue, project, author, group):
+def _merged_pr(queue, project, author, base):
+    """The PR of this fix that `base` contains, or None. Someone may merge a draft the fix no longer uses."""
+    rows = queue.db.execute("""SELECT json_extract(result,'$.receipt.number') AS pr,json_extract(result,'$.receipt.head') AS head FROM correction_publications
+        WHERE author_task=? AND status='published' UNION SELECT pr,head FROM abandoned_publications WHERE author_task=?""", (author, author)).fetchall()
+    return next((r["pr"] for r in rows if _contains(project, base, r["head"])), None)
+
+
+def _merged_otherwise(queue, project, author, group, number):
     """The fix is in, but not through KikiOps' own checked merge. Say exactly that."""
     _end_integration(queue, project, author, {"merged_differently": True})
-    number = json.loads(queue.db.execute("SELECT result FROM correction_publications WHERE author_task=?", (author,)).fetchone()["result"])["receipt"]["number"]
     with queue.transaction():
+        _note_draft(queue, project, author, merged=number)
         for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='merged differently',updated=? WHERE id=?", (time.time(), r["id"]))
         record(queue, project.name, f"PR #{number} is merged, but not exactly as KikiOps checked it. Someone merged it by hand, or merged other code at the same "
                f"moment. That combination was not tested. It covers: {line('; '.join(r['title'] for r in group), 300)}", author_task=author)
 
 
+def _lacks_checks(report):
+    """A final review that found nothing wrong with the fix, but wants more checks. That is not a refusal of the fix."""
+    return report.get("decision") == "checks_needed" and report["risk"] != "HIGH" and not report["product_change"]
+
+
+def _checks_needed(queue, author):
+    """What the current final review wants checked before this fix may merge, or None."""
+    row = queue.db.execute("SELECT result FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
+    task = json.loads(row["result"] or "{}").get("review_task") if row else None
+    review = queue.db.execute("SELECT result FROM tasks WHERE id=? AND status='complete'", (task,)).fetchone()
+    report = json.loads(review["result"]) if review else {}
+    return ("; ".join(report["findings"]) or report["summary"]) if _lacks_checks(report) else None
+
+
 def _refused(queue, author):
     """A check or review already said no. Newer code never turns that into another chance."""
-    # The answer may be recorded on its own task before an interrupted session acted on it.
-    for row in queue.db.execute("""SELECT status,result FROM tasks WHERE role='reviewer' AND result IS NOT NULL
-            AND json_extract(payload,'$.kind') IN ('proposal_review','integration_review') AND json_extract(payload,'$.author_task')=?""", (author,)):
-        report = json.loads(row["result"])
-        # A final reviewer may add remarks to an approval. Remarks on the patch itself always stop it.
-        remarks = report.get("blocking_findings") is not False if "decision" in report else bool(report.get("findings"))
-        if "risk" in report and (row["status"] != "complete" or report["risk"] not in ("LOW", "MEDIUM") or report.get("product_change") or report.get("decision", "merge") != "merge" or remarks):return True
+    if _said_no(queue, author):return True
     for table, key in (("continuations", "correction_task"), ("integrations", "validation_task")):
         row = queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
         task = json.loads(row["result"] or "{}").get(key) if row else None
@@ -523,13 +541,83 @@ def _refused(queue, author):
     return False
 
 
+def _said_no(queue, author):
+    """A reviewer refused the fix, or a check that ran failed because of it."""
+    # The answer may be recorded on its own task before an interrupted session acted on it.
+    for row in queue.db.execute("""SELECT status,result FROM tasks WHERE role='reviewer' AND result IS NOT NULL
+            AND json_extract(payload,'$.kind') IN ('proposal_review','integration_review') AND json_extract(payload,'$.author_task')=?""", (author,)):
+        report = json.loads(row["result"])
+        if _lacks_checks(report):continue
+        # A final reviewer may add remarks to an approval. Remarks on the patch itself always stop it.
+        remarks = report.get("blocking_findings") is not False if "decision" in report else bool(report.get("findings"))
+        if "risk" in report and (row["status"] != "complete" or report["risk"] not in ("LOW", "MEDIUM") or report.get("product_change") or report.get("decision", "merge") != "merge" or remarks):return True
+    flow, integration = (queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone() for table in ("continuations", "integrations"))
+    if not json.loads(flow["result"] or "{}").get("base_failing") and _blame(queue, flow)[0] == "fix":return True
+    return bool(integration) and any(status in BROKEN for status in _checked(queue, integration, "validation")[1].values())
+
+
+def _start_over(queue, config, project, author, note, *, plan=None, base=None, needs=None):
+    """Keep a finished patch and its first review, and redo everything after them.
+
+    Its test must fail and pass again, and it gets a new PR and a new final review.
+    `plan` binds it to other checks, `base` to other code. With `needs` it waits until the checks change.
+    """
+    from .correction import _block_integration
+    integration = queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
+    if integration and integration["status"] != "blocked":_block_integration(
+        queue, config, integration, {**json.loads(integration["result"] or "{}"), "moved": True}, note)
+    with queue.transaction():
+        _note_draft(queue, project, author)
+        for n in _linked(queue, author):
+            # Old checks and final reviews are finished with. The author and its first review stay.
+            queue.db.execute("""UPDATE tasks SET status='superseded',updated=? WHERE id=? AND id!=? AND status IN ('ready','interrupted')
+                AND json_extract(payload,'$.kind')!='proposal_review'""", (time.time(), n, author))
+        for table in ("correction_integrations", "correction_publications"):queue.db.execute(f"DELETE FROM {table} WHERE author_task=?", (author,))
+        flow = queue.db.execute("SELECT approval FROM correction_continuations WHERE author_task=?", (author,)).fetchone();approval = json.loads(flow["approval"])
+        if plan:
+            approval["validation_plan_digest"] = plan
+            # These same checks may have been used before. Their old answers do not count.
+            queue.recheck_locked([r["id"] for r in queue.db.execute("""SELECT id FROM tasks WHERE json_extract(payload,'$.correction.author_task')=?
+                AND json_extract(payload,'$.plan_digest')=? AND json_extract(payload,'$.base')=? AND status NOT IN ('ready','running')""", (author, plan, base)).fetchall()])
+        queue.db.execute("UPDATE correction_continuations SET approval=?,status=?,result=?,updated=? WHERE author_task=?",
+                         (json.dumps(approval, sort_keys=True), "waiting_checks" if needs else "enrolled", json.dumps({"needs": needs}) if needs else None, time.time(), author))
+        if base:queue.db.execute("INSERT OR REPLACE INTO moved_fixes VALUES(?,?,?)", (author, base, time.time()))
+        record(queue, project.name, note, author_task=author)
+
+
+def _wait_for_checks(queue, config, project, author, rows, needs):
+    """The fix is right as far as anyone could check. Keep it without another agent run until the checks change."""
+    _start_over(queue, config, project, author, f"Not merged yet: {line('; '.join(r['title'] for r in rows), 200)} The final reviewer found nothing wrong with the fix, but these checks are missing: "
+                f"{line(needs, 200)} The fix is kept until the validation plan changes, for up to {MAX_WAIT_DAYS} days.", needs=line(needs, 300))
+
+
+def _follow_plan(queue, config, project, author, rows, flow, plan):
+    """The operator changed the checks. Returns None if there is nothing to follow, or this fix has ended or was refused; else whether it moved on."""
+    from .correction import still_applies
+    from .runner import current_base
+    integration = queue.db.execute("SELECT result FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
+    # Checks that were edited and put back may have ended a step in between.
+    stopped = any(json.loads(row["result"] or "{}").get("checks_differed") for row in (flow, integration) if row)
+    if json.loads(flow["approval"])["validation_plan_digest"] == plan and not stopped:return None
+    settled = _settled(queue, author)
+    if queue.db.execute("SELECT 1 FROM correction_publications WHERE author_task=? AND status NOT IN ('enrolled','published','blocked')", (author,)).fetchone():
+        return False  # The host settles what it may already have sent first.
+    # A merge that is with the host, or done, is not started over either.
+    if settled or _taken(queue, author) or integration and json.loads(integration["result"] or "{}").get("merged_differently") or _said_no(queue, author):return None
+    base = current_base(project);manifest = json.loads(queue.db.execute("SELECT result FROM tasks WHERE id=?", (author,)).fetchone()["result"])["proposal"]
+    if not still_applies(project, manifest, base):
+        _stop(queue, project, author, rows, "newer code changed the same files", counted=None);return True
+    _start_over(queue, config, project, author, f"The project's checks were changed, so this fix is being checked again: {'; '.join(r['title'] for r in rows)}", plan=plan, base=base)
+    return True
+
+
 def move_fixes(queue, config, project, new):
     """New code is about to become the base. Keep every finished patch whose files it did not touch.
 
     A kept patch goes back to validation: its test must fail and pass again on the
     new code, and it gets a new PR and a new final review. Nothing else is reused.
     """
-    from .correction import _block_integration, still_applies
+    from .correction import still_applies
     authors = [r["author_task"] for r in queue.db.execute(
         "SELECT DISTINCT author_task FROM discovered_findings WHERE project=? AND status='fixing' ORDER BY author_task", (project.name,))]
     states = {author: _settled(queue, author) for author in authors}
@@ -537,40 +625,32 @@ def move_fixes(queue, config, project, new):
         sending = queue.db.execute("SELECT 1 FROM correction_publications WHERE author_task=? AND status NOT IN ('enrolled','published','blocked')", (author,)).fetchone()
         if states[author] == "sending" or sending and not states[author]:raise ValueError("A request to GitHub must settle before the base moves")
     for author in authors:
-        if states[author] or _refused(queue, author):continue
         rows = [dict(r) for r in queue.db.execute("SELECT * FROM discovered_findings WHERE author_task=? AND status='fixing' ORDER BY id", (author,))]
+        if states[author]:continue
+        if number := _merged_pr(queue, project, author, new):
+            _merged_otherwise(queue, project, author, rows, number);continue
+        # The final review may have been answered just before the session ended.
+        if needs := _checks_needed(queue, author):_wait_for_checks(queue, config, project, author, rows, needs)
+        if _refused(queue, author):continue
         task = queue.db.execute("SELECT * FROM tasks WHERE id=?", (author,)).fetchone()
         manifest = json.loads(task["result"] or "{}").get("proposal") if task["status"] == "waiting_owner" else None
-        published = queue.db.execute("SELECT result FROM correction_publications WHERE author_task=? AND status='published'", (author,)).fetchone()
-        if published and _contains(project, new, json.loads(published["result"])["receipt"]["head"]):
-            _merged_otherwise(queue, project, author, rows);continue
         if not manifest or not still_applies(project, manifest, new):
             _stop(queue, project, author, rows, "newer code changed first" if not manifest else "newer code changed the same files", counted=None)
             continue
-        integration = queue.db.execute("SELECT * FROM correction_integrations WHERE author_task=?", (author,)).fetchone()
-        if integration and integration["status"] != "blocked":_block_integration(
-            queue, config, integration, {**json.loads(integration["result"] or "{}"), "moved": True}, "Newer code was merged first")
-        with queue.transaction():
-            _note_draft(queue, project, author)
-            for n in _linked(queue, author):
-                # Old-base checks and reviews are finished with. The author and its first review stay.
-                queue.db.execute("""UPDATE tasks SET status='superseded',updated=? WHERE id=? AND id!=? AND status IN ('ready','interrupted')
-                    AND json_extract(payload,'$.kind')!='proposal_review'""", (time.time(), n, author))
-            for table in ("correction_integrations", "correction_publications"):queue.db.execute(f"DELETE FROM {table} WHERE author_task=?", (author,))
-            queue.db.execute("UPDATE correction_continuations SET status='enrolled',result=NULL,updated=? WHERE author_task=?", (time.time(), author))
-            queue.db.execute("INSERT OR REPLACE INTO moved_fixes VALUES(?,?,?)", (author, new, time.time()))
-            record(queue, project.name, f"Newer code was merged, so this fix is being checked again on top of it: {'; '.join(r['title'] for r in rows)}", author_task=author)
+        if queue.db.execute("SELECT 1 FROM correction_continuations WHERE author_task=? AND status='waiting_checks'", (author,)).fetchone():
+            queue.db.execute("INSERT OR REPLACE INTO moved_fixes VALUES(?,?,?)", (author, new, time.time()));continue  # Still the same missing checks.
+        _start_over(queue, config, project, author, f"Newer code was merged, so this fix is being checked again on top of it: {'; '.join(r['title'] for r in rows)}", base=new)
     # Questions about the old base are out of date.
     queue.db.execute("""UPDATE tasks SET status='superseded',updated=? WHERE project=? AND status IN ('ready','interrupted') AND json_extract(payload,'$.kind')='local_validation'
         AND json_extract(payload,'$.checks') IS NOT NULL AND json_extract(payload,'$.base')!=?""", (time.time(), project.name, new))
 
 
-def _note_draft(queue, project, author):
+def _note_draft(queue, project, author, merged=None):
     """Remember a published draft this work no longer uses, so it can be closed."""
     row = queue.db.execute("SELECT result FROM correction_publications WHERE author_task=? AND status='published'", (author,)).fetchone()
     if row:
         receipt = json.loads(row["result"])["receipt"]
-        queue.db.execute("INSERT OR IGNORE INTO abandoned_publications VALUES(?,?,?,?,0,NULL)", (project.name, receipt["number"], author, receipt["head"]))
+        if receipt["number"] != merged:queue.db.execute("INSERT OR IGNORE INTO abandoned_publications VALUES(?,?,?,?,0,NULL)", (project.name, receipt["number"], author, receipt["head"]))
 
 
 def abandoned(queue, project):
@@ -665,8 +745,7 @@ def _blame(queue, flow):
 
 def _judge_checks(queue, config, project, author, group, flow, severity):
     """Act on failed checks. Returns None if there are none, else whether new work was queued."""
-    from .validation_queue import enqueue_validation, project_plan
-    from .local_validation import digest as plan_digest
+    from .validation_queue import enqueue_validation
     result = json.loads(flow["result"]);waiting = result.get("base_failing")
     who, names = ("base", waiting) if waiting else _blame(queue, flow)
     if who is None:return None
@@ -675,10 +754,6 @@ def _judge_checks(queue, config, project, author, group, flow, severity):
         _stop(queue, project, author, group, f"these checks fail with this change and pass without it: {listed}")
         return False
     approved = json.loads(flow["approval"])["validation_plan_digest"]
-    if plan_digest(project_plan(config, project)) != approved:
-        # Otherwise a repaired check could leave the fix waiting for code that never comes.
-        _stop(queue, project, author, group, "the project's checks were changed", counted=None)
-        return False
     kept = {k: v for k, v in result.items() if k not in ("base_task", "base_failing")}
     def save(value, *, status="validation_finished"):
         queue.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?", (status, json.dumps(value), time.time(), author))
@@ -730,7 +805,7 @@ def _review_note(queue, author):
         AND json_extract(payload,'$.kind') IN ('proposal_review','integration_review') AND json_extract(payload,'$.author_task')=? ORDER BY id DESC""", (author,)).fetchall()
     for row in rows:
         report = json.loads(row["result"] or "{}")
-        if "risk" not in report:continue
+        if "risk" not in report or _lacks_checks(report):continue
         owner = report["risk"] == "HIGH" or report.get("product_change") is True or report.get("decision") == "escalate" or report["status"] == "waiting_owner"
         reason = "; ".join(report["findings"]) or report["summary"]
         if owner or report["findings"] or report.get("decision", "merge") != "merge" or report["risk"] == "UNKNOWN":
@@ -778,7 +853,17 @@ def retry_interrupted(queue, config):
                 except ValueError:continue  # Someone's own work now covers these files. This attempt ends uncounted.
 
 
-def _track(queue, config, project, rules):
+def _current_plan(config, project):
+    """The checks that count now. Nothing is judged while the private files disagree about them."""
+    from .integration import project_policy
+    from .local_validation import digest as plan_digest
+    from .validation_queue import project_plan
+    plan = plan_digest(project_plan(config, project))
+    if project_policy(project)["validation_plan_digest"] != plan:raise ValueError("The integration policy names another validation plan than the configured one")
+    return plan
+
+
+def _track(queue, config, project, rules, checks):
     """Move each fix to its next stage. Returns whether a stage was newly enrolled."""
     from .correction import GitCleanupUnconfirmed, checks_running, enroll_integration, integration_plan
     rows = [dict(r) for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='fixing' ORDER BY id", (project.name,))]
@@ -813,9 +898,16 @@ def _track(queue, config, project, rules):
             group = [r for r in group if r not in left]
         flow, publication, integration = (get("correction_"+t, author) for t in ("continuations", "publications", "integrations"))
         try:
+            followed = _follow_plan(queue, config, project, author, group, flow, checks)
+            if followed is not None:progressed |= followed;continue
             blocked = [t for t in (flow, publication, integration) if t and t["status"] == "blocked"]
-            if integration and json.loads(integration["result"] or "{}").get("merged_differently"):
-                _merged_otherwise(queue, project, author, group)
+            if flow["status"] == "waiting_checks":
+                if time.time()-flow["updated"] >= MAX_WAIT_DAYS*86400:
+                    _stop(queue, project, author, group, f"nobody added the checks it still needs within {MAX_WAIT_DAYS} days: {json.loads(flow['result'])['needs']}", final=True, counted=None)
+            elif needs := _checks_needed(queue, author):
+                _wait_for_checks(queue, config, project, author, group, needs)
+            elif integration and json.loads(integration["result"] or "{}").get("merged_differently"):
+                _merged_otherwise(queue, project, author, group, json.loads(publication["result"])["receipt"]["number"])
             elif blocked:
                 note, owner = _review_note(queue, author)
                 reason = json.loads(blocked[-1]["result"] or "{}")
@@ -840,6 +932,8 @@ def _track(queue, config, project, rules):
                 enroll_integration(queue, config, plan["plan"], plan["plan_digest"]);progressed = True
         except GitCleanupUnconfirmed:raise
         except (ValueError, KeyError, TypeError, OSError) as error:
+            # Changed checks are no failed attempt. The next pass starts this fix over.
+            if _current_plan(config, project) != checks:progressed = True;continue
             _stop(queue, project, author, group, line(error, 200))
     return progressed
 
@@ -884,8 +978,8 @@ def advance_autonomy(queue, config):
         try:
             rules = policy(project)
             if not rules:continue
-            head = current_base(project);_learn(queue, config, project, head)
-            progressed |= _track(queue, config, project, rules)
+            head = current_base(project);checks = _current_plan(config, project);_learn(queue, config, project, head)
+            progressed |= _track(queue, config, project, rules, checks)
             _ingest(queue, config, project, rules)
             _workflows_current(project, head)
             if _base_passes(queue, config, project, rules, head):

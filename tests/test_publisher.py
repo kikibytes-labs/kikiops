@@ -626,6 +626,49 @@ class EnrolledCorrectionPublicationTests(PublisherFixture):
         self.assertEqual(self.go(api),result)
         self.assertEqual(api.calls,before)
         self.assertEqual(self.vm_calls,[1]*4)
+    def worded(self,title,summary='Counts a shared square once.',suffix='-1798273829'):
+        self.b['plan'].update(title=title,summary=summary,branch=self.b['plan']['branch']+suffix);self.b['plan_sha256']=digest(canonical(self.b['plan']))
+
+    def test_pull_request_says_in_plain_words_what_is_fixed(self):
+        self.worded('The value is one instead of two');api=NoHostedCIFake();self.go(api)
+        sent=next(data for method,path,data in api.calls if method=='POST' and path.endswith('/pulls'))
+        self.assertEqual(sent['title'],'Fix: The value is one instead of two')
+        self.assertEqual(sent['body'].split('\n')[0],'What changed: Counts a shared square once.');self.assertIn('It stays a draft until',sent['body'])
+        # The commit keeps its own fixed message, which also carries the skip instruction.
+        self.assertEqual(api.commit_message,'KikiOps scoped proposal #1 [skip ci]')
+
+    def test_host_refuses_wording_or_branches_that_are_not_plain(self):
+        for title,summary,suffix in (('Closes #12','Fine.','-1798273829'),('Hello @someone','Fine.','-1798273829'),('Fine','See https://evil.example','-1798273829'),
+                                     ('Fine','<b>bold</b>','-1798273829'),('Fine','a\n# b','-1798273829'),('x'*121,'Fine.','-1798273829'),('','Fine.','-1798273829'),
+                                     (7,'Fine.','-1798273829'),('Fine','Fine.',''),('Fine','Fine.','-other'),('Fine','Fine.','-1798273829\n')):
+            with self.subTest(title=title,summary=summary,suffix=suffix):
+                case=EnrolledCorrectionPublicationTests();case.setUp()
+                try:
+                    case.worded(title,summary,suffix);api=NoHostedCIFake()
+                    with self.assertRaises(ValueError):case.go(api)
+                    self.assertFalse(any(method=='POST' for method,_,_ in api.calls))
+                finally:case.tearDown()
+
+    def test_model_text_loses_everything_github_would_act_on(self):
+        from kikiops.publisher import plain
+        text=plain('Fixes #12 and GH-34, closes octo/repo#5 for @team: see [x](https://evil.example) _www.evil.example_ <img src=x> `run` :tada: [skip ci] '
+                   +'\u202e|a|b| $x$ ~~no~~ **bold**\n- item',300)
+        for sign in '#@[]<>`*_|~$\n\u202e':self.assertNotIn(sign,text)
+        for sign in ('://','www.','GH-3',':tada'):self.assertNotIn(sign,text)
+        self.assertEqual(plain(text,300),text);self.assertEqual(plain('One away isn’t shown, 2 of 3 times.',90),'One away isn’t shown, 2 of 3 times.')
+        self.assertIn('withheld',plain('uses ghp_'+'a'*36,90));self.assertLessEqual(len(plain('word '*100,90)),90)
+
+    def test_cleaning_wording_again_changes_nothing(self):
+        import random
+        from kikiops.publisher import plain
+        cut='x'*88+': the user sees an old number';self.assertTrue(plain(cut,90).endswith(':…'));self.assertEqual(plain(plain(cut,90),120),plain(cut,90))
+        signs=['#','@','[',']','<','>','`','*','_','|','~','$','\n','\u202e','\u200b','＠','www.','GH-12','gh-',':',':tada:','://','/','…','é','²','٣','🙂']
+        pick=random.Random(1);texts=['ab '*n+sign+rest for sign in signs for n in range(5) for rest in ('word','1',' x',':y','…')]
+        texts+=[''.join(pick.choice(signs+list('ab 1.-')) for _ in range(pick.randint(1,14))) for _ in range(20_000)]
+        for text in texts:
+            for limit in (3,5,8,13):
+                once=plain(text,limit);self.assertEqual(plain(once,limit),once,(text,limit))
+
     def test_base_advanced_during_authorization_stops_the_next_write(self):
         for changed_at in (1,2,3,4):
             with self.subTest(changed_at=changed_at):

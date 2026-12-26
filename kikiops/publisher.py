@@ -26,6 +26,22 @@ MAX_BUNDLE=400_000
 PR_BODY={False:"Owner-approved draft only. No test, merge, or release certification. Review actual diff and required CI independently.",
          True:"KikiOps correction. A separate review accepted it, and its new test fails before the fix and passes after it. It stays a draft until the exact merge result is validated and reviewed again."}
 
+def plain(text,limit):
+    """Model text as harmless words for GitHub: no mention, link, markup or issue reference survives."""
+    from .autonomy import line
+    text="".join(c if c.isalnum() or c in " .,;:!?'\"()%+-/’“”–—…" else " " for c in line(text,2000))
+    # An address, a shortcode such as :name:, and an issue such as GH-12 need no special character.
+    # A colon before the "…" of a cut stays, because the host requires that cleaning again changes nothing.
+    return line(re.sub(r"(?i)\bwww\.|\bgh-(?=\d)|:(?=[^\s\d…])"," ",text),limit)
+
+def _wording(queue,row):
+    """What the PR says is fixed: the findings this change delivers, and the author's reviewed summary."""
+    from .autonomy import claims
+    done=(claims(queue,row["id"]) or {}).get("addressed")
+    titles=[queue.db.execute("SELECT title FROM discovered_findings WHERE id=?",(n,)).fetchone()["title"] for n in done or []] or [row["title"]]
+    more=f" (and {len(titles)-1} related)" if len(titles)>1 else ""
+    return {"title":(plain(titles[0],90) or "a defect")+more,"summary":plain(json.loads(row["result"])["summary"],300) or "see the diff."}
+
 def canonical(obj):
     return json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
 
@@ -71,12 +87,12 @@ def materialize_replacements(originals,patch):
 def prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False):
     return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=no_hosted_ci)
 
-def prepare_correction_bundle(queue,config,task_id,now=None,*,regression_check,assertion_marker,local=None):
+def prepare_correction_bundle(queue,config,task_id,now=None,*,regression_check,assertion_marker,local=None,worded=True):
     from .correction import publication_evidence
     proof=publication_evidence(queue,config,task_id,regression_check,assertion_marker,local=local)
-    return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=True,correction=proof)
+    return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=True,correction=proof,worded=worded)
 
-def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correction=None):
+def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correction=None,worded=False):
     if type(no_hosted_ci) is not bool:raise ValueError("Explicit publication mode required")
     row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
     if not row or row["status"]!="waiting_owner" or row["role"]=="reviewer" or not row["result"]:
@@ -124,6 +140,8 @@ def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correctio
         plan.update(format=2, workflow_tree_digest=workflow_digest(tree_entries(project,base)))
     if correction is not None:
         plan.update(format=3,correction=correction,expires_at=min(plan["expires_at"],correction["expires_at"]))
+        # The same patch may be published again on the same base, so each publication has its own branch.
+        if worded:plan.update(_wording(queue,row),branch=f"{plan['branch']}-{int(time.time() if now is None else now)}")
     return {"plan":plan,"plan_sha256":digest(canonical(plan))}
 
 def save_bundle(state,bundle):
@@ -157,8 +175,13 @@ def _verified_bundle_identity(bundle,approved):
         raise ValueError("Invalid draft plan")
     if plan["format"] in (2,3):fields.add("workflow_tree_digest")
     if plan["format"]==3:fields.add("correction")
+    # Publications prepared by an older version have no wording of their own and still settle.
+    worded=plan["format"]==3 and "title" in plan
+    if worded:fields|={"title","summary"}
     if set(plan)!=fields:
         raise ValueError("Invalid draft plan")
+    if worded and any(not isinstance(plan[k],str) or not plan[k] or plan[k]!=plain(plan[k],limit) for k,limit in (("title",120),("summary",300))):
+        raise ValueError("Plain bounded PR wording required")
     if plan["format"] in (2,3) and (not isinstance(plan["workflow_tree_digest"],str) or not HEX64.fullmatch(plan["workflow_tree_digest"])):
         raise ValueError("Exact reviewed workflow tree required")
     if not isinstance(approved,str) or not HEX64.fullmatch(approved) or approved!=bundle["plan_sha256"] or approved!=digest(canonical(plan)):
@@ -176,7 +199,9 @@ def _verified_bundle_identity(bundle,approved):
         raise ValueError("Invalid task independence")
     branch=f"kikiops/proposal-{plan['author_task']}-{plan['proposal_digest'][:16]}"
     branches=(branch,branch+"-"+plan["base_sha"][:12]) if plan["format"]==3 else (branch,)
-    if plan["risk"] not in (("LOW","MEDIUM") if plan["format"]==3 else ("LOW",)) or plan["branch"] not in branches or plan["branch"]==plan["base_branch"]:
+    name=re.sub(r"-[0-9]{10}\Z","",plan["branch"]) if worded and isinstance(plan["branch"],str) else plan["branch"]
+    if (plan["risk"] not in (("LOW","MEDIUM") if plan["format"]==3 else ("LOW",)) or name not in branches
+            or worded and name==plan["branch"] or plan["branch"]==plan["base_branch"]):
         raise ValueError("Invalid branch or risk")
     if type(plan["expires_at"]) is not int or plan["expires_at"]<=0:
         raise ValueError("Invalid draft approval expiry")
@@ -500,7 +525,9 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
         raise ValueError("Created branch outcome uncertain; stop without retry")
     verified(ref_step,ref_identity)
 
-    send("pr","/pulls",{"title":f"KikiOps scoped proposal #{plan['author_task']}","body":PR_BODY[plan["format"]==3],"head":plan["branch"],"base":plan["base_branch"],"draft":True})
+    title,body=f"KikiOps scoped proposal #{plan['author_task']}",PR_BODY[plan["format"]==3]
+    if "title" in plan:title,body=f"Fix: {plan['title']}",f"What changed: {plan['summary']}\n\n{body}"
+    send("pr","/pulls",{"title":title,"body":body,"head":plan["branch"],"base":plan["base_branch"],"draft":True})
     return _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=plan["base_sha"])
 
 

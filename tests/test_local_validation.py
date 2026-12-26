@@ -436,6 +436,44 @@ class LocalValidationTest(unittest.TestCase):
         self.assertEqual(result["status"],"timeout")
         cleanup.assert_called_once_with("fixture")
 
+    def stopped(self,stub,*,during="wait",cleaned=True):
+        """Run one check through the real executor and stop it like Ctrl-C or SIGTERM does."""
+        import subprocess as processes
+        (self.root/"fake_docker.py").write_text(stub);local=self.docker_fixture();real=processes.Popen.wait;left=[1]
+        def wait(process,timeout=None):
+            if left and timeout==10:left.pop();raise KeyboardInterrupt
+            return real(process,timeout=timeout)
+        def executor(plan,root):
+            local.root=root;return local
+        popen=processes.Popen
+        def start(command,*args,**options):
+            if "run" in command:raise KeyboardInterrupt
+            return popen(command,*args,**options)
+        where={"wait":patch.object(processes.Popen,"wait",wait),"archive":patch.object(local,"_archive",side_effect=KeyboardInterrupt),
+               "start":patch("kikiops.local_executor.subprocess.Popen",side_effect=start)}[during]
+        with patch.object(local,"fingerprint",return_value={"engine":"fixture"}),patch.object(local,"cleanup",return_value=cleaned),where,self.assertRaises(KeyboardInterrupt):
+            run_local(self.project,self.state,self.plan,self.head,self.base,execute=True,executor_factory=executor)
+        return (self.state/"validation"/"active.json").exists()
+
+    def test_ordinary_stop_forgets_the_container_only_once_it_is_gone(self):
+        sleeping="import sys,time\nif sys.argv[1]=='run': time.sleep(10)\n"
+        for during,cleaned,kept in (("wait",True,False),("archive",True,False),("wait",False,True),("start",True,True)):
+            with self.subTest(during=during,cleaned=cleaned):
+                self.assertEqual(self.stopped(sleeping,during=during,cleaned=cleaned),kept)
+                if kept:
+                    with self.assertRaisesRegex(ValueError,"cleanup is unconfirmed"):self.run_plan(retry_failed=True)
+                    (self.state/"validation"/"active.json").unlink()
+                else:self.assertEqual(self.run_plan(retry_failed=True)["status"],"full_passed")
+                for receipt in (self.state/"validation").glob("*.json"):receipt.unlink()
+
+    def test_known_gaps_are_bounded_operator_text(self):
+        gap={"name":"device-build","reason":"No device tools here","covered_by":"The release build"}
+        self.assertEqual(validate_plan({**self.plan,"known_gaps":[gap]},self.project)["known_gaps"],[gap])
+        self.assertNotIn("known_gaps",validate_plan({**self.plan,"known_gaps":[]},self.project))
+        for bad in (None,"none",[gap,gap],[{**gap,"reason":""}],[{**gap,"reason":"a\nb"}],[{**gap,"reason":"x"*301}],[{**gap,"passed":True}],[{"name":"x"}],
+                    [{**gap,"name":str(n)} for n in range(11)],[{**gap,"reason":7}]):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):validate_plan({**self.plan,"known_gaps":bad},self.project)
+
     def test_stalled_archive_consumer_times_out_and_private_archive_closes(self):
         stub=self.root/"fake_docker.py"
         stub.write_text("import sys,time\nif sys.argv[1]=='run': sys.stdin.buffer.read(1);time.sleep(10)\n")

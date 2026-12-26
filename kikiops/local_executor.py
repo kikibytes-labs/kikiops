@@ -317,12 +317,13 @@ class LocalDocker:
         return stopped and removed
 
     def run(self, source, check, *, name, index=None):
-        tail=bytearray();p=None
+        tail=bytearray();p=None;starting=False
         try:
             # A private regular file avoids blocking controller writes to a pipe
             # before the process timeout begins. Docker owns the inherited fd.
             with tempfile.TemporaryFile(dir=self.root) as archive:
                 self._archive(source,archive,index=index)
+                starting=True
                 p=subprocess.Popen(self.command(name,source,check,index=index),env=self.env,stdin=archive,
                                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
         except (OSError,ValueError,tarfile.TarError):
@@ -331,6 +332,10 @@ class LocalDocker:
             cleaned=True if p is None else self._stop(p,name)
             if p is not None and p.stdout is not None:p.stdout.close()
             return {"status":"blocked","exit_code":None,"output_tail":"","detail":"Private snapshot transfer or local executor unavailable","cleanup_confirmed":cleaned}
+        except BaseException as exc:
+            # Stopped while packing: no container was ever requested.
+            exc.cleanup_confirmed=not starting
+            raise
         def drain():
             with p.stdout:
                 while True:
@@ -349,6 +354,8 @@ class LocalDocker:
                         "output_tail":tail.decode(errors="replace"),
                         "detail":"Timeout; stopped container" if cleaned else "Container cleanup unconfirmed; stop validation",
                         "cleanup_confirmed":cleaned}
+            # The caller may forget this container only if it is certainly gone.
+            exc.cleanup_confirmed=cleaned
             raise
         thread.join(timeout=2)
         if thread.is_alive():

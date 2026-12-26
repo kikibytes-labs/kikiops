@@ -65,10 +65,19 @@ def paths(value):
     return list(dict.fromkeys(value))
 
 
+def known_gaps(value):
+    """Checks the operator knows this plan does not run. They inform reviewers and never count as evidence."""
+    if (not isinstance(value,list) or len(value)>10 or any(not isinstance(gap,dict) or set(gap)!={"name","reason","covered_by"}
+            or any(not isinstance(text,str) or not text.strip() or len(text)>300 or not text.isprintable() for text in gap.values()) for gap in value)
+            or len({gap["name"] for gap in value})!=len(value)):
+        raise ValueError("Known gaps must be up to ten distinct entries with a short name, reason and covered_by")
+    return value
+
+
 def validate_plan(raw, project):
     required={"schema","enabled","isolated_host_acknowledged","project","docker_socket","image_id",
               "environment_epoch","cache_hours","max_snapshot_mb","resources","full_paths","checks"}
-    optional={"workspace_exec","git_index","git_commit","git_history"}
+    optional={"workspace_exec","git_index","git_commit","git_history","known_gaps"}
     if (not isinstance(raw,dict) or not required<=set(raw) or set(raw)-required-optional
             or type(raw["schema"]) is not int or raw["schema"]!=SCHEMA):
         raise ValueError("Invalid local validation plan schema")
@@ -84,7 +93,9 @@ def validate_plan(raw, project):
     if type(commit) is not bool or (commit and raw.get("git_index") is not True):
         raise ValueError("Commit evidence requires explicit git_index and git_commit policies")
     # Preserve existing plan/cache identities when this capability is unused.
-    raw={k:v for k,v in raw.items() if k!="git_commit"}
+    gaps=known_gaps(raw.get("known_gaps",[]))
+    raw={k:v for k,v in raw.items() if k not in ("git_commit","known_gaps")}
+    if gaps:raw["known_gaps"]=gaps
     raw={**raw,"workspace_exec":raw.get("workspace_exec",False),"git_index":raw.get("git_index",False)}
     if commit:raw["git_commit"]=True
     if "git_history" in raw:
@@ -338,8 +349,10 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
             active=mark_active(folder,key,name)
             try:
                 execution=executor.run(snapshot,check,name=name,**({"index":index} if index is not None else {}))
-            except BaseException:
+            except BaseException as error:
                 save_receipt(folder,key,{**record,"status":"interrupted","finished_at":now(),"detail":"Execution interrupted; inspect local environment"})
+                if getattr(error,"cleanup_confirmed",None) is True:
+                    active.unlink();sync_directory(folder)
                 raise
             if (execution.get("status") not in {"passed","failed","blocked","timeout"} or
                     (execution["status"]=="passed" and (type(execution.get("exit_code")) is not int or execution["exit_code"]!=0 or execution.get("cleanup_confirmed") is not True))):

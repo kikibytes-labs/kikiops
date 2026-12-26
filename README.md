@@ -296,7 +296,7 @@ cp examples/validation.example.json ~/.config/kikiops/validation.local.json
 chmod 600 ~/.config/kikiops/validation.local.json
 ```
 
-Edit the example for the allowlisted project, actual test/lint/build commands, and existing trusted local Linux image ID. Example commands are illustrative, not a claim that they cover your project. Set `BASE_SHA` and `CANDIDATE_SHA` to the full, already-present local Git commit IDs. Preview the default full plan:
+Edit the example for the allowlisted project, actual test/lint/build commands, and existing trusted local Linux image ID. List checks this plan cannot run under the optional [`known_gaps`](docs/standing-autonomy.md#checks-that-did-not-run), so reviewers are told. Example commands are illustrative, not a claim that they cover your project. Set `BASE_SHA` and `CANDIDATE_SHA` to the full, already-present local Git commit IDs. Preview the default full plan:
 
 ```sh
 python3 -m kikiops validate-local example \
@@ -354,7 +354,7 @@ python3 -m kikiops validate-local example \
 
 This checks local engine/image identity and receipts, but never pulls an image or starts a test container. The report distinguishes `planned`, `targeted_passed`, `full_passed`, and `incomplete`. Full means that all **configured** checks passed, not all possible release checks. It also records whether the tested candidate contains the supplied base. Neither status is a remote check or a verified current-main merge decision; `merge_authorized` and `github_checks_verified` remain false. If remote required checks exist, KikiOps must not bypass them.
 
-All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. Any subsequent execution is refused regardless of candidate or retry flag. Inspect the named container on the approved local engine, stop/remove **only that container** if it remains, verify no work is running, and manually remove the private marker before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
+All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. An ordinary stop (Ctrl-C or SIGTERM) leaves nothing to clear once the container is confirmed gone. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. Any subsequent execution is refused regardless of candidate or retry flag. Inspect the named container on the approved local engine, stop/remove **only that container** if it remains, verify no work is running, and manually remove the private marker before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
 
 ### Queue owner-approved local validation work
 

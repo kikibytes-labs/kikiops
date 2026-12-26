@@ -20,14 +20,17 @@ Paths listed in `owner_paths` also wait.
    belong in one change. The rest return to the queue.
 3. A separate reviewer reads the patch. The new test must then fail before the
    fix and pass after it.
-4. The Mac opens a draft PR and reports the exact merge candidate. The VM runs
-   the full validation plan on it, and a second reviewer decides.
+4. The Mac opens a draft PR that says in plain words what it fixes, and reports the
+   exact merge candidate. The VM runs the full validation plan on it, and a second
+   reviewer decides.
 5. The Mac moves the draft to ready and merges it.
 
-Every agent must judge a change against the whole product: that the problem is
-real and reachable, that the fix agrees with the other parts that implement or
-describe the same rule, and that nothing it writes is a guess or incorrect. Both
-reviewers check this themselves, including the summary shown in the log.
+Every agent before the final review checks that the problem is real and reachable,
+and that the fix agrees with the other code and docs for the same rule. They read
+only what that takes, and may not state a guess as a fact. The first reviewer checks
+all of this itself. The final reviewer does not repeat it. It reads the whole diff
+and checks what changed since the first review, the check results and the summary
+shown in the log.
 
 The first reviewer answers with one verdict: `pass`, `send_back`,
 `business_logic` or `severe_harm`. Only the last two wait for the owner. Being
@@ -49,6 +52,54 @@ Interruptions are not failed attempts. A run cut short by a usage limit or low
 disk space is retried up to twice. A fix restarts if GitHub could not be reached
 before the approval expired. After three restarts the finding is dropped, and the
 log says why.
+
+## Checks that did not run
+
+The validation plan may list `known_gaps`: checks the operator knows it does not
+run, why, and what covers them later.
+
+```json
+"known_gaps": [{"name": "device-build", "reason": "The test image has no device tools",
+                "covered_by": "The release build"}]
+```
+
+Both reviewers see them as checks that did not run. An empty list is never shown as
+"everything was checked". The final reviewer must refuse a change that could break
+something only a missing check would catch.
+
+If it finds nothing wrong with the change itself, it answers `checks_needed` instead
+of `changes_requested`. Then:
+
+- The fix keeps its patch and first review, and this is not a failed attempt.
+- Its draft PR is closed, and it gives up its place in the merge lane. It does not count
+  towards `max_open_fixes` or `max_waiting_findings`. Its files stay reserved until
+  newer code is merged. After that a new fix may touch them too. If that fix merges
+  first, this one goes back to the queue, and that is not a failed attempt.
+- The log says which checks are missing. No agent works on it until the validation
+  plan changes. It then goes through all the new checks, a new PR and a new final
+  review, which may ask for more checks again.
+- After seven days without a changed plan it is given up, and the log says so.
+
+## When the validation plan or test image changes
+
+Change the validation plan, the integration policy and the host enrollment together,
+because all three name the plan. While the plan and the policy in the VM differ, no
+fix is judged and the log says so.
+
+A fix in progress keeps its patch, scope and first review. Everything after that
+starts over with the new plan: its test must fail and pass again, then a new PR, the
+full checks and the final review follow. The old draft is closed. This is not a failed
+attempt. Pause KikiOps before editing these files: if they are edited and put back
+while a pull request is being prepared, the fix can still lose an attempt. The move
+to the new plan waits until a publication or merge request that may already be at
+GitHub has settled. A fix that a check or reviewer already refused gets no second
+chance this way.
+
+## Pull requests merged by hand
+
+KikiOps recognises its own pull request when it is merged with a merge commit. After
+a squash or rebase merge it does not, because the commit is a different one. The
+finding then goes back to the queue, and that is not a failed attempt.
 
 ## When the base branch fails its own checks
 
@@ -78,8 +129,8 @@ It ends in one of three ways:
   new base before anything else starts.
 - **The failure was a passing one,** such as a timeout on a busy machine. Once per
   daily cycle the failed checks run on the base again.
-- **The owner changes the validation plan.** A waiting fix then returns to the
-  queue uncounted.
+- **The owner changes the validation plan.** A waiting fix then goes through the new
+  checks.
 
 After that, new work starts again, and all checks of a waiting fix start over. No
 earlier result is reused.
@@ -93,7 +144,7 @@ Nothing is judged or published while one of these checks is queued or running.
 | The base fails its own checks | they pass, or the validation plan changes |
 | Those checks are queued or running | they answer, or the local job allowance frees up |
 | Those checks cannot be run on newer code | they can, which is tried once per daily cycle |
-| `max_open_fixes` fixes are in progress, including waiting ones | one of them ends |
+| `max_open_fixes` fixes are in progress, including ones that wait for the base | one of them ends |
 | Today's discovery run or new fix has been used | the next daily cycle starts |
 | Every area has been examined on this code | newer code is merged |
 | The model allowance is used up | it frees up |
@@ -189,6 +240,11 @@ On the Mac, create a private file outside every source checkout:
 The broker configuration must include the reviewed `ready_events`. `checkout`
 lends Git objects it already has and shows which files are being edited. Nothing
 in it is changed.
+
+## Updating KikiOps
+
+Install a new version on the Mac before the VM, or on both together. An older Mac
+version refuses publications that a newer VM prepared.
 
 ## Commands
 

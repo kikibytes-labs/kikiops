@@ -4,7 +4,7 @@ For anyone changing this repository, person or agent. It covers KikiOps itself, 
 
 ## What KikiOps is
 
-A small factory for code fixes. Once a day a discovery agent files findings, an implementation agent groups related ones into one fix with a test, and a separate agent reviews it. Offline checks prove the fix, a draft pull request opens, a second review looks at the finished change, and KikiOps merges it. Each finished step starts the next.
+A small factory for code fixes. Once a day a discovery agent files findings, an implementation agent groups related ones into one fix with a test, and a separate agent reviews it. Offline checks prove the fix, a draft pull request opens, a second review looks at the finished change, and KikiOps merges it. Each finished step starts the next. If the base branch fails its own checks, KikiOps files a ticket for that itself and repairs it first.
 
 Unattended, it runs in two places. A **host** (the Mac) is the only side that talks to GitHub. A **guest** (a Linux VM) holds the queue and runs the agents and offline checks. They exchange small, checked JSON messages. Everything is Python 3.12+ with the standard library only, and state lives in SQLite.
 

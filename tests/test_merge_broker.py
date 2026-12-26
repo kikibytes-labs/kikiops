@@ -28,6 +28,16 @@ class BrokerTests(unittest.TestCase):
         self.envelope={'schema':1,'operation_id':self.op,'project':'fixture','target':'main','ticket':1,'revision':2,'evidence':self.evidence}
         self.vm=VM();self.remote=Remote();self.broker=Broker(self.q,self.enrollment,self.vm,self.remote,now=lambda:100)
 
+    def test_only_the_publication_request_may_take_minutes(self):
+        import subprocess
+        from unittest.mock import patch
+        from kikiops.merge_broker import LimaBridge
+        bridge=LimaBridge({'limactl':'/bin/limactl','source':'/src','config':'/config.json','vm':'vm','project':'example'});limits=[]
+        def run(argv,**options):limits.append(options['timeout']);return subprocess.CompletedProcess(argv,0,b'{}',b'')
+        with patch('subprocess.run',side_effect=run):
+            bridge.publication(1);bridge.next();bridge.next_candidate();bridge.call({'action':'observe'})
+        self.assertEqual(limits,[300,90,90,90])
+
     def test_merge_and_restart_reconcile_without_second_write(self):
         self.assertEqual(self.broker.step(self.envelope)['status'],'acknowledged')
         self.assertEqual(len(self.remote.writes),1)
@@ -36,6 +46,10 @@ class BrokerTests(unittest.TestCase):
         reopened=Queue(self.q.state);self.addCleanup(reopened.close)
         Broker(reopened,self.enrollment,self.vm,self.remote,now=lambda:100).step(self.envelope)
         self.assertEqual(len(self.remote.writes),1)
+
+    def test_the_merge_commit_carries_the_cleaned_pull_request_title(self):
+        self.remote.title='Show One away #12 for @team [skip ci]\nCo-authored-by: x';self.broker.step(self.envelope)
+        self.assertEqual(self.remote.writes[0][2]['commit_title'],'Show One away 12 for team skip ci Co-authored-by: x [skip ci]')
 
     def test_lost_response_is_read_only_reconciliation_after_restart(self):
         self.remote.lose_response=True
@@ -251,7 +265,7 @@ class Remote:
     def __init__(self):
         self.writes=[];self.lose_response=False;self.complete=True;self.merged=False
         self.base='a'*40;self.head='b'*40;self.account=101;self.workflow=False;self.merge_tree='d'*40
-        self.draft=False;self.runs=0;self.runs_after_ready=0;self.message='Fixture [skip ci]';self.node='PR_node12';self.lose_ready=False
+        self.draft=False;self.runs=0;self.runs_after_ready=0;self.message='Fixture [skip ci]';self.node='PR_node12';self.lose_ready=False;self.title=None
     def request(self,method,path,payload=None):
         if method!='GET':
             self.writes.append((method,path,payload))
@@ -265,7 +279,7 @@ class Remote:
         if path=='user':return {'id':self.account}
         suffix=path.removeprefix('repos/example/example')
         if suffix=='':return {'id':100,'full_name':'example/example','private':True,'archived':False,'allow_merge_commit':True}
-        if suffix=='/pulls/12':return {'number':12,'state':'closed' if self.merged else 'open','draft':self.draft,'mergeable':True,'node_id':self.node,
+        if suffix=='/pulls/12':return {'number':12,'state':'closed' if self.merged else 'open','draft':self.draft,'mergeable':True,'node_id':self.node,'title':self.title,
             'merged':self.merged,'merge_commit_sha':'e'*40 if self.merged else 'c'*40,'user':{'id':101},
             'head':{'sha':self.head,'repo':{'id':100}},'base':{'sha':self.base,'ref':'main','repo':{'id':100}}}
         if suffix=='/git/ref/heads/main':return {'object':{'sha':self.base}}

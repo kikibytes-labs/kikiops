@@ -247,6 +247,43 @@ class CorrectionIsolationTests(unittest.TestCase):
         self.git('hash-object','-w','--stdin',data=b'foreign\n',cwd=store)
         with self.assertRaisesRegex(ValueError,'object inventory'):self.execute()
 
+    def inspected(self,result):
+        """How often one inspection reads the whole copy again."""
+        real=correction._git;reads=[]
+        def git(root,*args,**options):
+            if args[0]=='fsck':reads.append(root)
+            return real(root,*args,**options)
+        with patch.object(correction,'_git',side_effect=git):
+            correction.inspect_candidates(self.q,self.cfg,self.project,self.author,['test_core.py'],Path(result['path']).parent.name)
+        return len(reads)
+
+    def test_an_unchanged_copy_is_read_in_full_only_once(self):
+        result=self.execute()
+        # So soon after the last write, a file's times prove nothing.
+        with patch.object(correction,'SETTLED_SECONDS',3600):self.assertEqual([self.inspected(result) for _ in range(2)],[1,1])
+        with patch.object(correction,'SETTLED_SECONDS',0):self.assertEqual([self.inspected(result) for _ in range(3)],[1,0,0])
+
+    def test_any_change_to_a_remembered_copy_is_found(self):
+        import os
+        oid=lambda r:r['correction_candidate'];blob=lambda r:Path(r['path'])/'objects'/oid(r)[:2]/oid(r)[2:]
+        def rewrite(r):
+            path=blob(r);info=path.stat();data=bytearray(path.read_bytes());data[-1]^=1;path.chmod(0o600);path.write_bytes(data);path.chmod(info.st_mode);os.utime(path,ns=(info.st_atime_ns,info.st_mtime_ns))
+        def replace_file(r):path=blob(r);data=path.read_bytes();path.unlink();path.write_bytes(data[:-1]+b'x');path.chmod(0o600)
+        def extra(r):self.git('hash-object','-w','--stdin',data=b'foreign\n',cwd=Path(r['path']))
+        def ref(r):self.git('update-ref','refs/heads/foreign',self.base,cwd=Path(r['path']))
+        for change in (rewrite,replace_file,extra,ref):
+            with self.subTest(change=change.__name__),patch.object(correction,'SETTLED_SECONDS',0):
+                self.setUp();result=self.execute();self.assertEqual([self.inspected(result) for _ in range(2)],[1,0]);change(result)
+                with self.assertRaises(ValueError):self.inspected(result)
+
+    def test_a_remembered_copy_never_outlives_its_approval(self):
+        with patch.object(correction,'SETTLED_SECONDS',0):
+            result=self.execute();self.assertEqual([self.inspected(result) for _ in range(2)],[1,0])
+            for bad in ('0'*64,'../x',None):
+                with self.subTest(bad=bad),self.assertRaises(ValueError):correction.inspect_candidates(self.q,self.cfg,self.project,self.author,['test_core.py'],bad)
+            self.q.db.execute("DELETE FROM executions WHERE task_id=?",(self.reviewer,))
+            with self.assertRaises(ValueError):self.inspected(result)
+
     def test_hardlinked_or_redirected_store_refuses(self):
         result=self.execute();store=Path(result['path'])
         (store/'foreign').symlink_to(self.repo)

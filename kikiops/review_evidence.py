@@ -11,7 +11,7 @@ import time
 from .config import REPO
 from .github import SHA, gh_json
 from .issues import remote_base
-from .local_validation import run_local, validate_plan, digest
+from .local_validation import run_local, required_checks, validate_plan, digest
 
 FIELDS="number,state,headRefOid,baseRefName,baseRefOid,isDraft,mergeable,reviewDecision,mergeStateStatus,statusCheckRollup,potentialMergeCommit"
 
@@ -98,9 +98,9 @@ def assess(project, state, plan, number, *, reader=read_pr, base_reader=remote_b
                   and local.get("project")==project.name and local.get("evidence_only") is True
                   and local.get("plan_digest")==digest(plan)
                   and isinstance(local.get("checks"),list)
-                  and len(local["checks"])==len(plan["checks"])
+                  and len(local["checks"])==len(required_checks(plan))
                   and all(isinstance(c,dict) and c.get("status")=="passed" and c.get("cached") is True
-                          and c.get("name")==definition["name"] for c,definition in zip(local["checks"],plan["checks"])))
+                          and c.get("name")==definition["name"] for c,definition in zip(local["checks"],required_checks(plan))))
     report["local_evidence_current"]=current_full
     if (local.get("candidate")==pr["headRefOid"] and local.get("base")==current and local.get("project")==project.name
             and type(local.get("includes_supplied_base")) is bool):

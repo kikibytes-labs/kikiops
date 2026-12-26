@@ -14,7 +14,7 @@ import tempfile
 import time
 from urllib.parse import quote
 from .config import NAME, REPO
-from .github import SHA
+from .github import SHA, Unreachable, request_failed
 from .proposal import build_patch, check_scope, checked_text, digest, load_verified, read_scoped, MAX_PATCH
 from .runner import current_base, git, validate
 from .privacy import require_clear
@@ -35,7 +35,7 @@ def plain(text,limit):
     return line(re.sub(r"(?i)\bwww\.|\bgh-(?=\d)|:(?=[^\s\d…])"," ",text),limit)
 
 TITLE=72
-WORDING=("title","summary","wrong","changed","quick_checks")
+WORDING=("title","summary","wrong","changed","quick_checks","repairs")
 # A part of a sentence is complete before punctuation or one of these words.
 CLAUSE=re.compile(r"[,;:.!?](?= |$)| (?=(?:when|while|because|if|after|before|although|unless|until|but)\b)",re.I)
 DANGLING=set("a an the and or but of to in on at for with by from as than that which who if when is are was were be been has have had do does did can could will would should must may not no it its one only all any each every this these those such same just very".split())
@@ -65,7 +65,8 @@ def _wording(queue,row,plan):
         title=f"Fix {len(found)} related problems" if len(found)>1 else "Fix: "+(phrase(next(iter(found.values())),TITLE-len("Fix: ")) or "a defect")
     return {"title":title,"wrong":[plain(record.get("problems",{}).get(n) or name,240) or "See the diff." for n,name in found.items()],
             "changed":plain(json.loads(row["result"])["summary"],300) or "See the diff.",
-            **({"quick_checks":plan["quick_checks"]} if "quick_checks" in plan else {})}
+            **({"quick_checks":plan["quick_checks"]} if "quick_checks" in plan else {}),
+            **({"repairs":record["repairs"]} if record.get("repairs") else {})}
 
 def _pr_text(plan):
     """The layout, the test line and the state are KikiOps' own words. Only the title and two cleaned texts come from a model."""
@@ -75,6 +76,7 @@ def _pr_text(plan):
     group=len(plan["wrong"])>1;quick=plan.get("quick_checks")
     wrong="**What was wrong:**\n"+"\n".join("- "+text for text in plan["wrong"]) if group else "**What was wrong:** "+plan["wrong"][0]
     tested=("A check with the new tests" if group else "The new test")+" failed without this change and passes with it."
+    if "repairs" in plan:tested="Without this change the base branch fails these checks, and with it they pass: "+", ".join(plan["repairs"])+"."
     state=(f"The quick checks passed ({', '.join(quick)}), and a separate review accepted the change. The full checks" if quick else
            "All configured checks passed, and a separate review accepted the change. The same checks")
     return plan["title"],"\n\n".join((wrong,"**What changed:** "+plan["changed"],"**How it was tested:** "+tested,
@@ -164,12 +166,12 @@ def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correctio
         raise ValueError("Only LOW review recommendations eligible for owner draft approval")
     raw=load_verified(config.state,manifest,row["project"])
     require_clear(raw)
-    originals=read_scoped(project,base,manifest["paths"],git)
+    originals=read_scoped(project,base,sorted(manifest["originals"]),git)
     if {p:digest(t.encode()) for p,t in originals.items()}!=manifest["originals"]:
         raise ValueError("Exact originals changed")
     changes=materialize_replacements(originals,raw)
     plan={"format":1,"repository":project.repository,"base_branch":project.base,"base_sha":base,
-          "scope":manifest["paths"],"proposal_digest":manifest["digest"],"patch":raw.decode(),
+          "scope":sorted(manifest["originals"]),"proposal_digest":manifest["digest"],"patch":raw.decode(),
           "author_task":task_id,"review_task":reviewer["id"],"review_digest":digest(canonical(report)),
           "risk":report["risk"],"branch":f"kikiops/proposal-{task_id}-{manifest['digest'][:16]}"+("" if base==manifest["head"] else "-"+base[:12]),
           "files":changes,"expires_at":int(time.time() if now is None else now)+86400}
@@ -219,7 +221,7 @@ def _verified_bundle_identity(bundle,approved):
     # Publications prepared by an older version have no wording of their own and still settle.
     worded=plan["format"]==3 and "title" in plan
     older=worded and "summary" in plan
-    if worded:fields|={"title"}|({"summary"} if older else {"wrong","changed"}|({"quick_checks"}&set(plan)))
+    if worded:fields|={"title"}|({"summary"} if older else {"wrong","changed"}|({"quick_checks","repairs"}&set(plan)))
     if set(plan)!=fields:
         raise ValueError("Invalid draft plan")
     if worded and not older and (not isinstance(plan["wrong"],list) or not 1<=len(plan["wrong"])<=4):
@@ -227,8 +229,8 @@ def _verified_bundle_identity(bundle,approved):
     texts=[(plan["title"],120),(plan["summary"],300)] if older else [(plan["title"],TITLE),(plan["changed"],300),*((text,240) for text in plan["wrong"])] if worded else []
     if any(not isinstance(text,str) or not text or text!=plain(text,limit) for text,limit in texts):
         raise ValueError("Plain bounded PR wording required")
-    if worded and "quick_checks" in plan and (not isinstance(plan["quick_checks"],list) or not 1<=len(plan["quick_checks"])<=20
-            or any(not isinstance(name,str) or not NAME.fullmatch(name) for name in plan["quick_checks"])):
+    if worded and any(not isinstance(plan[key],list) or not 1<=len(plan[key])<=20
+            or any(not isinstance(name,str) or not NAME.fullmatch(name) for name in plan[key]) for key in {"quick_checks","repairs"}&set(plan)):
         raise ValueError("Bounded quick check names required")
     if plan["format"] in (2,3) and (not isinstance(plan["workflow_tree_digest"],str) or not HEX64.fullmatch(plan["workflow_tree_digest"])):
         raise ValueError("Exact reviewed workflow tree required")
@@ -304,9 +306,9 @@ class GhTransport:
         try:
             r=subprocess.run(cmd,input=canonical(payload) if payload is not None else None,capture_output=True,env=env,timeout=60)
         except (OSError,subprocess.TimeoutExpired):
-            raise RuntimeError("GitHub request unavailable or outcome uncertain; do not retry blindly") from None
+            raise Unreachable("GitHub request unavailable or outcome uncertain; do not retry blindly") from None
         if r.returncode:
-            raise RuntimeError("GitHub request failed or outcome uncertain; inspect privately before any retry")
+            raise request_failed("GitHub request failed or outcome uncertain; inspect privately before any retry",r.stderr)
         return json.loads(r.stdout)
 
 def leaves(tree):

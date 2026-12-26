@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from .config import integer, read_private
-from .github import SHA
+from .github import SHA, Unreachable
 from .store import controller_lock
 
 PASSES = 30
@@ -41,6 +41,8 @@ def start_session(queue, config, config_path):
     from .config import live_providers_authorized
     if not live_providers_authorized(config):raise ValueError("Live agent runs are not enabled")
     if session_running(config):return {"started": False}
+    from .controller import heal_after_restart
+    with controller_lock(config.state):heal_after_restart(queue, config)
     resume_for_cycle(queue, config)
     if queue.control("paused") == "1":return {"started": False}
     fd = os.open(config.state/"session.log", os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW, 0o600)
@@ -63,7 +65,9 @@ def accept_base(queue, config, project, old, new, stream):
     from .correction import GitCleanupUnconfirmed, _base, _git
     from .host_security import storage_preflight
     if any(not isinstance(v, str) or not SHA.fullmatch(v) for v in (old, new)) or old == new:raise ValueError("Distinct exact commits required")
+    from .controller import heal_after_restart
     with controller_lock(config.state):
+        heal_after_restart(queue, config)
         if queue.control("recovery_pending") == "1":raise ValueError("Interrupted work must be inspected before the base moves")
         try:
             if _base(project) == new:return {"base": new}
@@ -90,6 +94,25 @@ def accept_base(queue, config, project, old, new, stream):
 
 
 # ---- Mac side --------------------------------------------------------------
+
+class PatientReads:
+    """Repeats a read that found no connection, for about two minutes in all. A write is only ever sent once.
+
+    Once that time is used up, later reads fail at once until one succeeds again.
+    """
+    DELAYS = (5, 15, 30, 60)
+
+    def __init__(self, transport, sleep=time.sleep):self.transport, self.sleep, self.left = transport, sleep, list(self.DELAYS)
+
+    def request(self, method, path, payload=None):
+        while True:
+            try:value = self.transport.request(method, path, payload)
+            except Unreachable:
+                if method != "GET" or not self.left:raise
+                self.sleep(self.left.pop(0));continue
+            self.left = list(self.DELAYS)
+            return value
+
 
 def unresolved(queue):
     row = queue.db.execute("SELECT * FROM broker_operations WHERE status!='acknowledged' ORDER BY rowid LIMIT 1").fetchone()
@@ -305,7 +328,7 @@ def run(path, *, approve=None, decline=None):
             if approve is not None or decline is not None:
                 bridge.call({"action": "decide", "finding": approve if approve is not None else decline, "approve": approve is not None})
             else:
-                broker = Broker(queue, settings["enrollment"], bridge, GhMergeTransport())
+                broker = Broker(queue, settings["enrollment"], bridge, PatientReads(GhMergeTransport()))
                 fetch = lambda repository, revisions:fetch_commits(state, repository, revisions, limit=MAX_COMMIT_BYTES)
                 checkout = Path(raw["checkout"]);vm_base = lambda:bridge.call({"action": "observe"})["base"]
                 failed = [0]
@@ -321,7 +344,7 @@ def run(path, *, approve=None, decline=None):
                         return True  # Someone pushed a moment ago. The next pass settles what it touched, then brings it in.
                     return session(bridge, bridge.start_session)
                 cycle([("merge", lambda:integrate(broker, events)),
-                       ("publish", lambda:publish(bridge, settings["enrollment"], folder, GhTransport(), lambda:remote_base(broker) != vm_base())),
+                       ("publish", lambda:publish(bridge, settings["enrollment"], folder, PatientReads(GhTransport()), lambda:remote_base(broker) != vm_base())),
                        ("update", update), ("tidy", lambda:close_abandoned(broker)),
                        ("check", lambda:observe_candidate(broker, fetch)), ("editing", lambda:report_editing(bridge, checkout, vm_base()))],
                       agents, notes.append)

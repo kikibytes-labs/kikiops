@@ -13,7 +13,7 @@ FIELDS={"evidence_type","expected","observed","contract_basis","reproduction","r
 
 def evidence(raw):
     if (not isinstance(raw,dict) or set(raw)!=FIELDS
-            or raw["evidence_type"] not in ("reproduced","contract_trace")):
+            or raw["evidence_type"] not in ("reproduced","contract_trace","failing_checks")):
         raise ValueError("Explicit defect evidence and expected/observed contract required")
     for k in FIELDS-{"evidence_type"}:
         value=raw[k]
@@ -24,6 +24,14 @@ def evidence(raw):
     if findings(json.dumps(raw,ensure_ascii=False).encode()):
         raise ValueError("Potential credential pattern in defect evidence")
     return dict(raw)
+
+def repaired_checks(defect):
+    """Names of the checks this work repairs because the base itself fails them. Only the controller files such work."""
+    if not isinstance(defect,dict) or defect["evidence"]["evidence_type"]!="failing_checks":return []
+    # The finding's tag comes first, as in every field.
+    names=json.loads(defect["evidence"]["regression_validation"].split(" ",1)[1])
+    if not isinstance(names,list) or not names or any(not isinstance(name,str) for name in names):raise ValueError("Named failing checks required")
+    return names
 
 def _unique(pairs):
     result={}
@@ -41,6 +49,7 @@ def load_evidence(path,config):
         raise ValueError("Defect evidence file must stay outside all source, managed projects and state")
     try:raw=json.loads(read_private(path,24_000),object_pairs_hook=_unique)
     except (ValueError,UnicodeError,RecursionError):raise ValueError("Invalid private defect evidence file") from None
+    if raw.get("evidence_type")=="failing_checks":raise ValueError("Only KikiOps files repairs of failing checks")
     return evidence(raw)
 
 def approval(project,role,head,paths,context):

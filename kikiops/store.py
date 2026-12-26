@@ -9,6 +9,7 @@ import hashlib
 from contextlib import contextmanager
 from pathlib import Path
 import fcntl
+from .host_security import boot_id
 
 STATES = ("ready", "running", "waiting_ci", "waiting_owner", "complete", "failed", "interrupted", "superseded")
 SEVERITY = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -124,6 +125,9 @@ class Queue:
 
     def _check_proposal_overlap(self,project,payload,exclude=None):
         if not isinstance(payload,dict) or payload.get("kind") not in ("proposal","defect_proposal"):return
+        # A repair of the base goes first. Once it is merged, unfinished work on the same files returns to the queue.
+        repair=lambda value:value.get("kind")=="defect_proposal" and value["defect"]["evidence"]["evidence_type"]=="failing_checks"
+        if repair(payload):return
         # Same-base scoped edits must not compete. Different projects and
         # non-overlapping files continue independently.
         from .proposal import check_scope
@@ -133,7 +137,7 @@ class Queue:
         for row in candidates:
             if row["id"]==exclude:continue
             prior=json.loads(row["payload"])
-            if prior.get("head")==payload.get("head") and paths&{p.casefold() for p in check_scope(prior.get("paths"))}:
+            if not repair(prior) and prior.get("head")==payload.get("head") and paths&{p.casefold() for p in check_scope(prior.get("paths"))}:
                 raise ValueError(f"Overlapping unresolved proposal task #{row['id']}; review or withdraw it first")
 
     def enqueue(self, project, role, key, severity, title, payload, *, revive_unstarted=False):
@@ -174,14 +178,18 @@ class Queue:
         row = self.db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
-    def pause(self, reason, *, recovery=False, operator=False):
+    def pause(self, reason, *, recovery=False, operator=False, boot=None):
         with self.transaction():
             # A person's pause outlives any later automatic one; only resume clears it.
             if operator:self.control("operator_paused","1")
-            self._pause_locked(reason,recovery=recovery)
+            self._pause_locked(reason,recovery=recovery,boot=boot)
 
-    def _pause_locked(self, reason, *, recovery=False):
-        if recovery:self.control("recovery_pending","1")
+    def _pause_locked(self, reason, *, recovery=False, boot=None):
+        if recovery:
+            # What may still run belongs to one start of the machine. Unless told otherwise, to this one.
+            boots=json.loads(self.control("recovery_boots") or "[]") if self.control("recovery_pending")=="1" else []
+            self.control("recovery_boots",json.dumps([*boots,boot_id() if boot is None else boot]))
+            self.control("recovery_pending","1")
         # Preserve the more serious crash gate across subsequent pauses.
         if self.control("recovery_pending")=="1":
             reason="Previous execution interrupted by unexpected controller exit; verify cleanup"
@@ -249,6 +257,7 @@ class Queue:
                     ORDER BY rank,id LIMIT 1""",(local_allowed,model_allowed)).fetchone()
             if row:
                 self.db.execute("UPDATE tasks SET status='running',updated=? WHERE id=?", (time.time(),row["id"]))
+                self.control("task_boot",boot_id())
                 payload=json.loads(row["payload"])
                 if isinstance(payload,dict) and payload.get("kind")=="local_validation":
                     self.db.execute("INSERT INTO local_usage(task_id,started) VALUES(?,?)",(row["id"],time.time()))
@@ -377,7 +386,7 @@ class Queue:
             if any(row["reserved"] for row in rows):
                 # A SIGKILL or OS crash may leave an external CLI or container
                 # alive. Never silently start another paid-capable execution.
-                self._pause_locked("Unconfirmed abandoned execution",recovery=True)
+                self._pause_locked("Unconfirmed abandoned execution",recovery=True,boot=self.control("task_boot") or "")
             return len(rows)
 
     def withdraw_proposal(self,task_id,by="Owner"):

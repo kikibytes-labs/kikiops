@@ -12,7 +12,7 @@ import time
 import uuid
 from urllib.parse import quote
 from .config import Project, integer
-from .github import SHA
+from .github import SHA, Unreachable, request_failed
 from .integration import BINDING, HEX, routine_policy, validate_binding, workflow_digest
 from .local_validation import digest
 from .publisher import leaves
@@ -130,6 +130,8 @@ class Broker:
                 raise ValueError('Unresolved draft transition; run --mark-ready to reconcile it before integration')
             # However this PR left draft, a head published without hosted CI must still have none.
             if self.skips_ci(envelope):self.no_hosted_runs(envelope)
+            from .publisher import plain
+            title=plain(self.api(envelope,f"/pulls/{envelope['evidence']['pr']}").get('title') or '',120) or 'Integrate reviewed candidate'
             # Persist BEFORE sending. Only the successful compare-and-set owner may send.
             with self.queue.transaction():
                 validate_export(envelope,self.enrollment,self.now())
@@ -137,7 +139,7 @@ class Broker:
             if changed:
                 response=self.api(envelope,f"/pulls/{envelope['evidence']['pr']}/merge-async",'PUT',
                     {'sha':envelope['evidence']['head'],'merge_method':'merge','merge_action':'direct_merge',
-                     'bypass_rules':False,'commit_title':'Integrate reviewed candidate [skip ci]'})
+                     'bypass_rules':False,'commit_title':title+' [skip ci]'})
                 self.response(envelope,response)
             row=self.row(op)
         if row['status']=='sent':
@@ -416,8 +418,8 @@ class GhMergeTransport:
         try:
             result=subprocess.run(command,input=json.dumps(payload).encode() if payload is not None else None,
                                   capture_output=True,env=env,timeout=60)
-        except (OSError,subprocess.TimeoutExpired):raise RuntimeError('GitHub outcome uncertain; reconcile with GET only') from None
-        if result.returncode or len(result.stdout)>8_000_000:raise RuntimeError('GitHub unavailable or outcome uncertain; retain lane')
+        except (OSError,subprocess.TimeoutExpired):raise Unreachable('GitHub outcome uncertain; reconcile with GET only') from None
+        if result.returncode or len(result.stdout)>8_000_000:raise request_failed('GitHub unavailable or outcome uncertain; retain lane',result.stderr)
         try:value=json.loads(result.stdout)
         except ValueError:raise RuntimeError('GitHub response unavailable; retain lane') from None
         if method=='POST' and (not isinstance(value,dict) or value.get('errors')):raise RuntimeError('Draft transition outcome uncertain; read the PR')
@@ -440,7 +442,9 @@ class LimaBridge:
     def call(self,request):
         data=json.dumps(request,sort_keys=True,allow_nan=False).encode()
         if len(data)>20_000:raise ValueError('Bridge request exceeds limit')
-        return self._run('integration-bridge',input=data,limit=402_000 if request.get('action') in ('publication','changes') else 20_000)
+        # The export may read the whole prepared history once, which takes over a minute for a large project.
+        return self._run('integration-bridge',input=data,limit=402_000 if request.get('action') in ('publication','changes') else 20_000,
+                         timeout=300 if request.get('action')=='publication' else 90)
 
     def start_session(self):return self._run('autopilot-session')
     def accept_base(self,old,new,pack):return self._run('accept-base','--from',old,'--to',new,stdin=pack,timeout=900)

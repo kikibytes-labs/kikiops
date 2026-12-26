@@ -15,6 +15,12 @@ class StorageUnavailable(ValueError):
     """Host capacity is insufficient/unknown; the controller must stop dispatch."""
 
 
+def boot_id():
+    """This start of the machine, or an empty text where the kernel does not tell."""
+    try:return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:return ""
+
+
 def storage_preflight(path, *, required_bytes=0, allocation_units=0):
     """Check the destination filesystem, including allocation slack and reserve.
 

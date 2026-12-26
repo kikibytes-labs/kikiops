@@ -47,6 +47,15 @@ def check_scope(paths):
         raise ValueError("Duplicate scope path")
     return sorted(clean)
 
+def check_files(paths,files,defect=None):
+    """The files a patch really covers: exactly its scope, or for a repair of the base any files within it."""
+    from .defects import repaired_checks
+    files=check_scope(files)
+    if repaired_checks(defect):
+        if any(not any(name==p or name.startswith(p+"/") for p in paths) for name in files):raise ValueError("Repair left its approved areas")
+    elif files!=check_scope(paths):raise ValueError("Patch files differ from the approved scope")
+    return files
+
 def checked_text(data):
     if len(data)>MAX_FILE or not data or not data.endswith(b"\n") or b"\x00" in data or b"\r" in data:
         raise ValueError("Only bounded, LF-terminated UTF-8 text files are supported")
@@ -95,6 +104,7 @@ def build_patch(originals,response):
         if change["original_sha256"]!=digest(old.encode()) or not isinstance(change["replacement"],str):
             raise ValueError("Original content digest mismatch")
         new=checked_text(change["replacement"].encode())
+        if not new.strip():raise ValueError("A patch cannot empty a file")
         if new==old:
             continue
         parts.extend(difflib.unified_diff(old.splitlines(keepends=True),new.splitlines(keepends=True),fromfile="a/"+p,tofile="b/"+p))
@@ -153,6 +163,7 @@ def persist(state,task,head,paths,patch,originals,*,defect=None):
     manifest={"digest":sha,"head":head,"paths":check_scope(paths),"project":task["project"],
               "author_task":task["id"],"originals":{p:digest(content.encode()) for p,content in originals.items()}}
     if defect is not None:manifest["defect"]=defect
+    check_files(manifest["paths"],list(originals),defect)
     return manifest
 
 def load_verified(state,manifest,project):
@@ -162,6 +173,7 @@ def load_verified(state,manifest,project):
     if "defect" in manifest:
         from .defects import validate_approval
         validate_approval(project,manifest["head"],manifest["paths"],manifest["defect"])
+    check_files(manifest["paths"],list(manifest["originals"]),manifest.get("defect"))
     sha=manifest["digest"]
     if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha):
         raise ValueError("Invalid patch digest")

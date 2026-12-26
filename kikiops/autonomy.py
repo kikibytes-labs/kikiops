@@ -17,6 +17,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import integer, read_private
+from .defects import repaired_checks
 from .privacy import findings as credential_findings
 from .proposal import MAX_FILES, check_path, check_scope, digest, read_scoped
 from .store import SEVERITY
@@ -33,6 +34,7 @@ WORDED = "Pull request wording: "
 MAX_RESTARTS = 3
 MAX_RETRIES = 2
 MAX_WAIT_DAYS = 7
+MAX_TICKETS = 3
 WITHHELD = "(withheld because it resembled a credential)"
 CLAIM = re.compile(r"owner\s+approved\s+finding", re.I)
 LIVE = ("ready", "running")
@@ -47,7 +49,7 @@ def policy(project):
     """The owner's standing rules, or None when this project is not autonomous."""
     if project.autonomy_policy is None:return None
     raw = json.loads(read_private(project.autonomy_policy, 32_000))
-    if (not isinstance(raw, dict) or set(raw) != {"schema", "enabled", "areas", "owner_paths", "max_open_fixes",
+    if (not isinstance(raw, dict) or set(raw)-{"nightly_start"} != {"schema", "enabled", "areas", "owner_paths", "max_open_fixes",
                                                   "max_waiting_findings", "max_object_mb", "daily_start", "timezone"}
             or type(raw["schema"]) is not int or raw["schema"] != 1 or type(raw["enabled"]) is not bool):
         raise ValueError("Invalid standing autonomy policy")
@@ -58,18 +60,18 @@ def policy(project):
     integer(raw["max_open_fixes"], 1, 10, "max_open_fixes")
     integer(raw["max_waiting_findings"], 1, 100, "max_waiting_findings")
     integer(raw["max_object_mb"], 1, 3072, "max_object_mb")
-    cycle_start(raw)
+    cycle_start(raw);cycle_start(raw, start="nightly_start" if "nightly_start" in raw else "daily_start")
     return raw if raw["enabled"] else None
 
 
-def cycle_start(rules, now=None):
+def cycle_start(rules, now=None, start="daily_start"):
     """When the current daily cycle began. A missed start begins as soon as KikiOps is running."""
-    if not isinstance(rules["daily_start"], str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", rules["daily_start"]):
-        raise ValueError("daily_start must be a 24-hour HH:MM time")
+    if not isinstance(rules[start], str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", rules[start]):
+        raise ValueError(f"{start} must be a 24-hour HH:MM time")
     try:zone = ZoneInfo(rules["timezone"])
     except (ZoneInfoNotFoundError, ValueError, TypeError, OSError, AttributeError):raise ValueError("Known timezone name required") from None
     now = time.time() if now is None else now;today = datetime.fromtimestamp(now, zone)
-    hour, minute = map(int, rules["daily_start"].split(":"))
+    hour, minute = map(int, rules[start].split(":"))
     # Real instants, first occurrence: a clock change neither repeats a day nor starts one early.
     at = lambda day:day.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0).timestamp()
     return at(today) if at(today) <= now else at(today-timedelta(days=1))
@@ -275,7 +277,9 @@ def _learn(queue, config, project, head):
     from .local_validation import digest as plan_digest
     from .validation_queue import project_plan
     known = _known(queue, project);old = json.dumps(known);plan = plan_digest(project_plan(config, project))
-    if known["plan"] != plan:known.update(plan=plan, event=0, head="", failing=[])
+    # Changed checks are asked again. Only the ones that are gone are no longer broken.
+    names = {c["name"] for c in project_plan(config, project)["checks"]}
+    if known["plan"] != plan:known.update(plan=plan, event=0, head="", failing=[n for n in known["failing"] if n in names])
     if known["head"] != head:known.update(head=head, answered=[])
     for row in _base_checks(queue, config, project):
         if row["answered"] <= known["event"]:continue
@@ -290,7 +294,7 @@ def _learn(queue, config, project, head):
 
 
 def _base_passes(queue, config, project, rules, head):
-    """Whether new work may start. KikiOps does not repair a base that fails its own checks, it only notices when that ends."""
+    """Whether ordinary work may start. A base that fails its own checks is repaired first."""
     from .validation_queue import enqueue_validation
     known = _known(queue, project);failing = known["failing"];rows = [r for r in _base_checks(queue, config, project) if r["base"] == head]
     checks = lambda row:set(json.loads(row["payload"])["checks"])
@@ -308,15 +312,100 @@ def _base_passes(queue, config, project, rules, head):
     if any(r["status"] in LIVE for r in rows):return False
     names = line(", ".join(failing), 200);text = ""
     if failing:
-        text = (f"The {project.base} branch fails its own checks ({names}), without any change from KikiOps. KikiOps does not repair that, so a push that fixes them is needed. "
-                "Until then no new work starts, and finished fixes wait.")
+        text = (f"The {project.base} branch fails its own checks ({names}), without any change from KikiOps. KikiOps repairs that first. "
+                "Until they pass, no other work starts and finished fixes wait.")
         if not set(failing) <= set(known["answered"]):
             text = f"The {project.base} branch failed its own checks ({names}), and they could not be run on its newest code. No new work starts until they pass there."
     if text != known["said"]:
         with queue.transaction():
             queue.control(f"base_checks:{project.name}", json.dumps({**known, "said": text}))
             record(queue, project.name, text or (f"The {project.base} branch passes the checks it failed before" if known["answered"] else "The project's checks were changed")+", so work goes on.")
+    if set(failing) <= set(known["answered"]):_keep_ticket(queue, config, project, rules, head, failing)
     return not failing
+
+
+def _nightly(queue, config, project, rules, head):
+    """Run the slow checks on the base once a night. A failure is then handled like any other."""
+    from .validation_queue import enqueue_validation, project_plan
+    names = project_plan(config, project).get("nightly_checks");key = f"nightly:{project.name}"
+    if not names or "nightly_start" not in rules or float(queue.control(key) or 0) >= cycle_start(rules, start="nightly_start"):return
+    task, new = enqueue_validation(queue, config, project.name, head, head, _known(queue, project)["plan"], checks=names, priority="P3")
+    with queue.transaction():
+        if not new and queue.db.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()["status"] not in LIVE:queue.recheck_locked([task])
+        queue.control(key, str(time.time()))
+
+
+# ---- Repairing the base ----------------------------------------------------
+
+def _failing_output(queue, config, project, head, names):
+    """The end of what each failing check printed on the base. Of Flutter's machine output only the errors."""
+    from .local_validation import read_receipt
+    receipts = {}
+    for row in _base_checks(queue, config, project):
+        for check in (json.loads(row["result"] or "{}").get("local_validation") or {}).get("checks", []) if row["base"] == head else []:
+            if check["name"] in names and check["status"] in BROKEN and check.get("receipt"):receipts[check["name"]] = check["receipt"]
+    result = []
+    for name in names:
+        rows = []
+        for text in ((read_receipt(config.state/"validation", receipts[name]) or {}).get("output_tail") or "").splitlines() if name in receipts else []:
+            try:event = json.loads(text)
+            except ValueError:event = None
+            if not isinstance(event, dict):rows.append(text)
+            elif event.get("type") == "error":rows += f"{event.get('error')}\n{event.get('stackTrace')}".splitlines()
+        kept = [];room = 3000//len(names)
+        for text in reversed([line(r, 300) for r in rows if r.strip()]):
+            room -= len(text.encode())+1
+            if room < 0:break
+            kept.insert(0, text)
+        result.append("\n".join([f"{name}:", *(kept or ["(no output was kept)"])]))
+    text = "\n".join(result)
+    return WITHHELD if credential_findings(text.encode()) else text
+
+
+def _named_files(project, head, output):
+    """Files of the project that the output names, also by the end of their path."""
+    from .correction import _git
+    tree = _git(project.path, "ls-tree", "-r", "--name-only", "-z", head).decode(errors="replace").split("\0");found = []
+    for token in list(dict.fromkeys(re.findall(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.[a-z]+", output)))[:200]:
+        matches = [name for name in tree if name == token or name.endswith("/"+token)]
+        try:
+            if len(matches) == 1 and matches[0] not in found:found.append(check_path(matches[0]))
+        except ValueError:continue  # Files KikiOps never changes.
+    return found[:MAX_FILES//2]
+
+
+def _keep_ticket(queue, config, project, rules, head, failing):
+    """One ordinary ticket of the highest severity for what the base fails now, and its fix. None if it passes."""
+    rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute(
+        "SELECT * FROM discovered_findings WHERE project=? AND json_extract(data,'$.checks') IS NOT NULL ORDER BY id DESC", (project.name,))]
+    ticket = None
+    for row in [r for r in rows if r["status"] in ("open", "fixing", "owner")]:
+        if row["data"]["checks"] == failing:ticket = row;continue
+        author = row["author_task"] if row["status"] == "fixing" else None
+        if author and _settled(queue, author):continue  # Its own merge is about to be recorded.
+        if author:
+            _end_integration(queue, project, author, {"moved": True})
+            if queue.db.execute("SELECT status FROM tasks WHERE id=?", (author,)).fetchone()["status"] in ("ready", "waiting_owner", "failed", "interrupted"):queue.withdraw_proposal(author, by="Controller")
+        with queue.transaction():
+            queue.db.execute("UPDATE discovered_findings SET status='dropped',note='closed',author_task=NULL,updated=? WHERE id=?", (time.time(), row["id"]))
+            record(queue, project.name, f"Closed the ticket \"{row['title']}\", because "+("other checks fail now." if failing else "that is no longer so."))
+    if not failing:return
+    if not ticket:
+        # The same failure gets a fresh ticket in the next daily cycle, or a few times a day when newer code arrives.
+        today = [r for r in rows if r["data"]["checks"] == failing and r["created"] >= cycle_start(rules)]
+        if len(today) >= MAX_TICKETS or any(r["data"]["head"] == head for r in today):return
+        output = _failing_output(queue, config, project, head, failing);named = _named_files(project, head, output);now = time.time()
+        title = line(f"The {project.base} branch fails {', '.join(failing)}", 160)
+        data = {"title": title, "checks": failing, "head": head, "paths": sorted([*named, *[a for a in rules["areas"] if a not in named]][:MAX_FILES]), "regression_paths": [], "evidence": {
+            "evidence_type": "failing_checks", "expected": f"These checks pass on the {project.base} branch: {', '.join(failing)}", "observed": output,
+            "contract_basis": "The project's own validation plan requires these checks.", "reproduction": f"KikiOps ran them on commit {head} alone.", "regression_validation": json.dumps(failing)}}
+        with queue.transaction():
+            n = queue.db.execute("""INSERT INTO discovered_findings(project,source_task,role,digest,title,severity,data,status,note,attempts,created,updated)
+                VALUES(?,0,?,?,?,'P0',?,'open','',0,?,?)""", (project.name, next(r for r in project.roles if r != "reviewer"), digest(json.dumps([failing, head, now]).encode()), title, json.dumps(data), now, now)).lastrowid
+            record(queue, project.name, f"New ticket, most urgent: {title}.")
+        ticket = {**dict(queue.db.execute("SELECT * FROM discovered_findings WHERE id=?", (n,)).fetchone()), "data": data}
+    # Someone who is editing a file the output names is probably repairing it.
+    if ticket["status"] == "open" and not _editing(queue, project.name, ticket["data"]["paths"]):_admit(queue, config, project, rules, head, [ticket], ticket["data"]["paths"], [])
 
 
 def _discover(queue, config, project, rules, head):
@@ -357,7 +446,7 @@ def _group(rows):
 
 def _combined(group):
     """One evidence record whose tags the controller, never model text, creates."""
-    result = {"evidence_type": "reproduced" if all(f["data"]["evidence"]["evidence_type"] == "reproduced" for f in group) else "contract_trace"}
+    result = {"evidence_type": "failing_checks" if "checks" in group[0]["data"] else "reproduced" if all(f["data"]["evidence"]["evidence_type"] == "reproduced" for f in group) else "contract_trace"}
     for key in EVIDENCE[1:]:
         rows = [f"[F{f['id']}] {f['data']['evidence'][key]}" for f in group]
         if key == "reproduction":
@@ -392,10 +481,11 @@ def claims(queue, author_task):
         found = queue.db.execute("SELECT data FROM discovered_findings WHERE id=?", (n,)).fetchone()
         if not found or str(n) not in named:continue
         data = json.loads(found["data"]);tests = set(data["regression_paths"])
+        if "checks" in data and changed:addressed.append(n)
         if tests & changed and (set(data["paths"])-tests) & changed:addressed.append(n)
     wording = json.loads(read(WORDED) or '{"title": "", "problems": []}')
     return {"offered": offered, "addressed": addressed, "evidence": defect["evidence"],
-            "title": wording["title"], "problems": {p["finding"]: p["wrong"] for p in wording["problems"]},
+            "repairs": repaired_checks(defect), "title": wording["title"], "problems": {p["finding"]: p["wrong"] for p in wording["problems"]},
             "owner_approved": owner_approved(defect)}
 
 
@@ -405,7 +495,7 @@ def _start_fix(queue, config, project, rules, head):
     active = queue.db.execute(f"SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing' AND {ACTIVE}", (project.name,)).fetchone()[0]
     if active >= rules["max_open_fixes"]:return
     if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return
-    if queue.db.execute("SELECT 1 FROM tasks WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal'",
+    if queue.db.execute("SELECT 1 FROM tasks WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal' AND json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'",
                         (project.name, cycle_start(rules))).fetchone():return
     rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute(
         "SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]
@@ -533,7 +623,7 @@ def _refused(queue, author):
     if _said_no(queue, author):return True
     undecided = _late_blame(queue, author) in ("base", "unknown")
     for table, key in (("continuations", "correction_task"), ("integrations", "validation_task")):
-        row = queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
+        row = queue.db.execute(f"SELECT author_task,result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
         task = json.loads(row["result"] or "{}").get(key) if row else None
         if task and queue.db.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()["status"] in ("waiting_owner", "failed"):
             # Not refused if the base breaks those checks itself, or nobody knows yet. The new code gets the same test.
@@ -555,7 +645,7 @@ def _said_no(queue, author):
         # A final reviewer may add remarks to an approval. Remarks on the patch itself always stop it.
         remarks = report.get("blocking_findings") is not False if "decision" in report else bool(report.get("findings"))
         if "risk" in report and (row["status"] != "complete" or report["risk"] not in ("LOW", "MEDIUM") or report.get("product_change") or report.get("decision", "merge") != "merge" or remarks):return True
-    flow, integration = (queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone() for table in ("continuations", "integrations"))
+    flow, integration = (queue.db.execute(f"SELECT author_task,result FROM correction_{table} WHERE author_task=?", (author,)).fetchone() for table in ("continuations", "integrations"))
     if not json.loads(flow["result"] or "{}").get("base_failing") and _blame(queue, flow)[0] == "fix":return True
     return bool(integration) and _late_blame(queue, author) not in ("base", "unknown") and any(status in BROKEN for status in _checked(queue, integration, "validation")[1].values())
 
@@ -698,7 +788,7 @@ def decide(queue, project, finding, approve):
     row = queue.db.execute("SELECT * FROM discovered_findings WHERE id=? AND project=? AND status='owner'", (finding, project.name)).fetchone()
     if not row:raise ValueError("No finding with that number is waiting for you")
     data = json.loads(row["data"])
-    if approve and not set(check_scope(data["regression_paths"])) < set(check_scope(data["paths"])):
+    if approve and "checks" not in data and not set(check_scope(data["regression_paths"])) < set(check_scope(data["paths"])):
         raise ValueError("This finding needs files KikiOps may not change")
     with queue.transaction():
         queue.db.execute("UPDATE discovered_findings SET status=?,owner_approved=owner_approved+?,attempts=0,restarts=0,note=CASE WHEN author_task IS NULL THEN '' ELSE note END,author_task=NULL,updated=? WHERE id=?",
@@ -732,6 +822,10 @@ def _older(queue, first, second):
     return last(first) < last(second)
 
 
+def _repairs(queue, author):
+    return repaired_checks(json.loads(queue.db.execute("SELECT payload FROM tasks WHERE id=?", (author,)).fetchone()["payload"]).get("defect"))
+
+
 def _blame(queue, flow, variant="correction"):
     """Who breaks the checks that failed on the fix: the "fix", the "base", or "unknown". None if none failed.
 
@@ -743,7 +837,8 @@ def _blame(queue, flow, variant="correction"):
     if base and (base_environment != environment or _older(queue, base_task, task)):base = {}
     failed = [n for n, status in green.items() if status in BROKEN]
     if not failed:return None, []
-    fix = [n for n in failed if "passed" in (red.get(n), base.get(n))]
+    # A repair must make its own checks pass, whatever the base does.
+    fix = [n for n in failed if "passed" in (red.get(n), base.get(n))] or [n for n in failed if n in _repairs(queue, flow["author_task"])]
     if fix:return "fix", fix
     unknown = [n for n in failed if base.get(n) not in BROKEN]
     return ("unknown", unknown) if unknown else ("base", failed)
@@ -764,7 +859,7 @@ def _judge_checks(queue, config, project, author, group, flow, severity, variant
     if who is None:return None
     listed = line(", ".join(names), 200)
     if who == "fix":
-        _stop(queue, project, author, group, f"these checks fail with this change and pass without it: {listed}")
+        _stop(queue, project, author, group, ("these checks still fail with this repair: " if set(names) & set(_repairs(queue, author)) else "these checks fail with this change and pass without it: ")+listed)
         return False
     approved = json.loads(flow["approval"])["validation_plan_digest"];table = "continuations" if variant == "correction" else "integrations"
     kept = {k: v for k, v in result.items() if k not in ("base_task", "base_failing")}
@@ -808,6 +903,9 @@ def _publish(queue, config, author, flow):
     task = queue.db.execute("SELECT payload,result FROM tasks WHERE id=?", (result["regression_task"],)).fetchone()
     checks = json.loads(task["result"])["local_validation"]["checks"]
     failed = [c for c in checks if c["status"] == "failed"]
+    if repairs := _repairs(queue, author):
+        plan = publication_plan(queue, config, author, regression_check=repairs[0], assertion_marker="The check fails on the unchanged base")
+        return enroll_publication(queue, config, plan["plan"], plan["plan_digest"])
     if len(failed) != 1 or any(c["status"] not in ("passed", "failed") for c in checks):
         only = f" (only the quick checks ran: {', '.join(c['name'] for c in checks)})" if "checks" in json.loads(task["payload"]) else ""
         raise ValueError("The new test did not fail in exactly one check before the fix"+only)
@@ -944,11 +1042,16 @@ def _track(queue, config, project, rules, checks):
                     for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='',updated=? WHERE id=?", (time.time(), r["id"]))
                     title = f": {json.loads(publication['result'])['bundle']['plan']['title']}." if claimed["title"] else f". Fixed: {line(names, 300)}"
                     record(queue, project.name, f"Merged PR #{number}{title} What changed: {line(report['summary'], 200)} "
-                           "A new test failed before the fix and passes now, and two separate reviews agreed.", author_task=author)
-            elif not publication and any(not r["owner_approved"] and _owned(rules, json.loads(r["data"])["paths"]) for r in group):
+                           +(f"The {project.base} branch failed {', '.join(claimed['repairs'])} before and passes now" if claimed["repairs"] else "A new test failed before the fix and passes now")+", and two separate reviews agreed.", author_task=author)
+            elif not publication and any(not r["owner_approved"] and _owned(rules, sorted(report["proposal"]["originals"]) if claimed["repairs"] else json.loads(r["data"])["paths"]) for r in group):
                 _stop(queue, project, author, group, OWNED, owner=True)
             elif flow["status"] == "validation_finished" and not publication and not checks_running(queue, author):
                 queued = _judge_checks(queue, config, project, author, group, flow, task["severity"])
+                red = _checked(queue, flow, "regression")[1]
+                if queued is None and any(red.get(n) not in BROKEN for n in claimed["repairs"]):
+                    # The base passed them this time, so ask it again before anything else.
+                    with queue.transaction():queue.recheck_locked([r["id"] for r in _base_checks(queue, config, project) if r["base"] == _known(queue, project)["head"] and set(json.loads(r["payload"])["checks"]) & set(claimed["repairs"]) and r["status"] not in LIVE])
+                    _stop(queue, project, author, group, "the failing checks passed on the unchanged base this time", counted=False);progressed = True;continue
                 if queued is None:_publish(queue, config, author, flow)
                 progressed |= queued is not False
             elif publication and not integration:
@@ -1005,7 +1108,7 @@ def advance_autonomy(queue, config):
             head = current_base(project);checks = _current_plan(config, project);_learn(queue, config, project, head)
             progressed |= _track(queue, config, project, rules, checks)
             _ingest(queue, config, project, rules)
-            _workflows_current(project, head)
+            _workflows_current(project, head);_nightly(queue, config, project, rules, head)
             if _base_passes(queue, config, project, rules, head):
                 _discover(queue, config, project, rules, head)
                 _start_fix(queue, config, project, rules, head)

@@ -91,6 +91,68 @@ of those checks. If the base fails it too, the fix waits as described
 [below](#when-the-base-branch-fails-its-own-checks). In both cases the draft is closed
 and its place in the merge lane is free at once.
 
+A check can run just the test files a fix changed. Give `{changed_paths}` as an argument
+of its own, and KikiOps replaces it with a JSON list of the files that differ between the
+base and the candidate:
+
+```json
+{"name": "changed-tests", "argv": ["/usr/bin/python3", "/opt/run_changed.py", "{changed_paths}"],
+ "timeout_seconds": 600, "paths": []}
+```
+
+The program decides which of them are tests and must fail if one of those fails. The
+reviewers are told that such a check covers no other tests. If a changed test file already
+fails on the base, name another check that runs it there, or the fix is blamed for it. The list
+holds at most 100 files, comes only from KikiOps' own Git diff, and is part of the check's
+receipt.
+
+## Formatting
+
+The author has no formatter. The plan can name one:
+
+```json
+"format": {"argv": ["/usr/bin/python3", "/opt/format_files.py", "{changed_paths}"], "timeout_seconds": 60}
+```
+
+It runs in the same offline container as a check, on the project with the author's changes,
+and prints one JSON object of path to new content as its last line. KikiOps applies it in
+the author's own step, before the patch gets its digest, so both reviewers see the
+formatted change. Only files the author changed may be in the answer. If the formatter
+fails or answers anything else, the author's text stays and the ordinary format check
+decides.
+
+## Checks side by side
+
+Checks run one after another unless the plan allows more:
+
+```json
+"parallel": {"checks": 3, "cpus": 8, "memory_mb": 9216}
+```
+
+At most that many containers run at once, and their limits together never exceed `cpus`
+and `memory_mb`. Keep both within what the machine has, with room for its own work. A
+check uses the plan's `resources` unless it names its own complete set:
+
+```json
+{"name": "analyze", "argv": ["/usr/bin/true"], "timeout_seconds": 600, "paths": [],
+ "resources": {"cpus": 2, "memory_mb": 3072, "pids": 256, "workspace_mb": 2560}}
+```
+
+- Checks start in the order of the plan. One that does not fit yet holds back those after
+  it, so put checks that should run together next to each other.
+- The result does not depend on which check finishes first. A failed check does not stop
+  the others. If a check cannot be run at all, those after it in the plan count as not run.
+- A check that reaches its time limit beside others runs once more alone, and only that
+  answer counts.
+- Only the time limit in the plan gets that second look. A test suite's own timeout on a
+  busy machine is an ordinary failure, so start with low totals and raise them from
+  measurements.
+- The state volume holds one archive for as long as its container runs. An archive
+  includes the whole history if the plan sends it.
+
+`"checks": 1` is the same as leaving `parallel` out. Setting or changing it changes the
+plan, so [fixes in progress start over](#when-the-validation-plan-or-test-image-changes).
+
 ## Checks that did not run
 
 The validation plan may list `known_gaps`: checks the operator knows it does not
@@ -141,45 +203,59 @@ finding then goes back to the queue, and that is not a failed attempt.
 
 ## When the base branch fails its own checks
 
-KikiOps does not repair a base branch that fails its own checks. That needs a
-push from someone else.
+KikiOps repairs it. A failed check sends a fix back only when the fix or its new test
+caused it. If the check passed on the base plus the new test, the fix broke it. If it
+failed there too, or first ran on the merge candidate, the VM runs that one check on
+the base alone. Only an answer from after the fix's own run counts. This uses the local
+job allowance, not a model run.
 
-A failed check sends a fix back only when the fix or its new test caused it. If
-the check passed on the base plus the new test, the fix broke it. If it failed
-there too, or first ran on the merge candidate, the VM runs that one check on the base alone. Only an answer from
-after the fix's own run counts. This uses the local job allowance, not a model
-run.
+When the base fails it as well, KikiOps files a ticket of the highest severity, "The
+main branch fails analyze", with the end of the check's output:
 
-When the base fails it as well, nothing could be merged. Until the base passes:
+- **It takes the ordinary path:** one author, a first review, the checks, a pull request,
+  the full run, the final review and the merge.
+- **The proof is the failing check itself.** It must fail on the unchanged base and pass
+  with the repair. No new test is needed, so formatting, analysis and broken tests can be
+  repaired too.
+- **The author picks the files,** at most ten existing ones inside `areas` or named by the
+  output. `owner_paths`, protected files and the risk rules apply as always.
+- **Tests stay.** The author and both reviewers are told never to delete, skip or weaken a
+  test or rule to get a pass. A repair cannot delete or empty a file at all.
+- **It goes first.** No other work starts until the base passes. The repair itself waits
+  while someone is editing a file that the output names. A finished fix keeps its
+  patch and first review and waits, which is not a failed attempt. If the repair changed
+  the same files, that fix returns to the queue uncounted.
 
-- No discovery and no new fix starts. Only a discovery run that was already queued,
-  and the author run and first review of a fix that had already started, may still
-  finish.
-- A finished fix keeps its patch and first review and waits. This is not a failed
-  attempt.
-- The log says once which checks fail and that a push is needed. It says more only
-  when other checks fail, when they cannot be run on newer code, or when they pass
-  again.
+There is one ticket for what fails now. If other checks start to fail, it is replaced by
+one that names them all. After two failed attempts the log says so, and the same failure
+gets a fresh ticket in the next daily cycle, or when newer code is merged, at most three in
+one cycle.
 
-It ends in one of three ways:
+The ticket closes by itself when the checks pass again: after someone's push, after which
+the failed checks always run first, or because the failure was a passing one, such as a
+timeout on a busy machine. Once per daily cycle the failed checks run on the base again.
+If the validation plan changes, they are asked again under the new plan.
 
-- **Newer code repairs it.** After every push, the checks that failed run on the
-  new base before anything else starts.
-- **The failure was a passing one,** such as a timeout on a busy machine. Once per
-  daily cycle the failed checks run on the base again.
-- **The owner changes the validation plan.** A waiting fix then goes through the new
-  checks.
+After that, new work starts again, and all checks of a waiting fix start over. No earlier
+result is reused. Nothing is judged or published while one of these checks is queued or
+running.
 
-After that, new work starts again, and all checks of a waiting fix start over. No
-earlier result is reused.
+## Slow checks at night
 
-Nothing is judged or published while one of these checks is queued or running.
+Name checks that are too slow for every change in the plan's `nightly_checks`, and a time
+in the policy, such as `"nightly_start": "02:00"`. They run on the base only, in the first
+session after that time each day, and never for an ordinary fix. A failure becomes the
+ticket described above, and the full run of that repair includes them. The reviewers are
+told which checks run only at night.
+
+A nightly check cannot also be a quick check, and at least one check without `paths` must
+remain for every change.
 
 ## When no new work starts
 
 | Reason | It ends when |
 | --- | --- |
-| The base fails its own checks | they pass, or the validation plan changes |
+| The base fails its own checks | they pass, usually because KikiOps repaired them |
 | Those checks are queued or running | they answer, or the local job allowance frees up |
 | Those checks cannot be run on newer code | they can, which is tried once per daily cycle |
 | `max_open_fixes` fixes are in progress, including ones that wait for the base | one of them ends |
@@ -187,6 +263,19 @@ Nothing is judged or published while one of these checks is queued or running.
 | Every area has been examined on this code | newer code is merged |
 | The model allowance is used up | it frees up |
 | Hosted workflows changed, or a pause | a person acts, or the next daily cycle clears an ordinary stop |
+| A step was interrupted and something of it might still run | the machine has restarted since, or a person has checked |
+
+## After a crash or a lost connection
+
+If the whole machine restarted in the middle of a step, no process of that step can still
+run. KikiOps then confirms with the container engine that none of its containers is left,
+clears the old markers, writes one line in the log and continues. It does this only if the
+system gives each start its own id, as Linux does, and that id changed. After a crash
+without a restart, or if the engine does not answer, it waits for a person as before.
+
+A read from GitHub that gets no answer is repeated four times, with pauses of two minutes in
+all. If every attempt also has to time out, that takes up to seven minutes. A write is
+never repeated: its outcome is settled by reading.
 
 ## Working alongside people
 

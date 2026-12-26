@@ -7,7 +7,7 @@ import math
 import re
 import subprocess
 
-from .local_validation import private_plan_file, validate_plan, run_local, digest
+from .local_validation import private_plan_file, required_checks, validate_plan, run_local, digest
 from .github import SHA
 from .proposal import check_scope
 from .store import Queue
@@ -59,7 +59,8 @@ def compact(report,plan,project,head,base,*,evidence_only):
         if check["status"]=="passed" and (receipt is None or when is None or (evidence_only and not check["cached"])):
             raise ValueError("Pass requires matching observed receipt")
         safe.append(item)
-    if report["mode"]=="full" and names!=expected:
+    required={c["name"] for c in required_checks(plan)}
+    if report["mode"]=="full" and names!=[name for name in expected if name in required or name in names]:
         raise ValueError("Full validation does not contain all configured checks")
     all_passed=all(c["status"]=="passed" for c in safe)
     if (report["status"]=="full_passed" and (report["mode"]!="full" or not all_passed)) or (
@@ -106,6 +107,17 @@ def enqueue_validation(queue,config,project_name,candidate,base,approved_digest,
     return queue.enqueue(project_name,"reviewer",key,priority,"Local validation of "+candidate[:12],payload)
 
 
+def correction_checks(plan,defect,*,full=False):
+    """The checks one fix must pass before its pull request, or in full on its merge candidate. None means the usual full run.
+
+    A repair of the base always runs the checks it repairs, even nightly ones.
+    """
+    from .defects import repaired_checks
+    required={c["name"] for c in required_checks(plan)}
+    wanted=(required if full else set(plan.get("quick_checks",required)))|set(repaired_checks(defect))
+    return None if wanted==required else [c["name"] for c in plan["checks"] if c["name"] in wanted]
+
+
 def _correction_context(queue,config,project_name,author_task,regression_paths,preparation_digest,
                         *,variant,max_object_mb):
     # Imported here because correction's evidence owner also imports the runner.
@@ -115,18 +127,20 @@ def _correction_context(queue,config,project_name,author_task,regression_paths,p
     project=config.projects.get(project_name)
     if not project or "reviewer" not in project.roles:
         raise ValueError("Allowlisted reviewer project required")
-    regression_paths=check_scope(regression_paths)
+    regression_paths=check_scope(regression_paths) if regression_paths else []
     receipt=inspect_candidates(queue,config,project,author_task,regression_paths,preparation_digest,
                                max_object_mb=max_object_mb)
     plan=project_plan(config,project)
     if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
         raise ValueError("Explicit validation plan and isolated host approval required")
+    author=queue.db.execute("SELECT payload FROM tasks WHERE id=?",(author_task,)).fetchone()
+    checks=correction_checks(plan,json.loads(author["payload"])["defect"])
     binding={"author_task":author_task,"regression_paths":regression_paths,"preparation_digest":preparation_digest,
              "variant":variant,"max_object_mb":max_object_mb}
     payload={"kind":"local_validation","candidate":receipt[variant+"_candidate"],"base":receipt["base"],
              "plan_digest":digest(plan),"targeted":variant=="regression","review_task":None,"retry_failed":False,
              "project_binding":project_binding(project),"correction":binding,
-             **({"checks":plan["quick_checks"]} if "quick_checks" in plan else {})}
+             **({"checks":checks} if checks else {})}
     return replace(project,path=Path(receipt["path"])),plan,payload
 
 

@@ -24,6 +24,15 @@ Paths listed in `owner_paths` also wait.
    the full validation plan on it, and a second reviewer decides.
 5. The Mac moves the draft to ready and merges it.
 
+Every agent must judge a change against the whole product: that the problem is
+real and reachable, that the fix agrees with the other parts that implement or
+describe the same rule, and that nothing it writes is a guess or incorrect. Both
+reviewers check this themselves, including the summary shown in the log.
+
+The first reviewer answers with one verdict: `pass`, `send_back`,
+`business_logic` or `severe_harm`. Only the last two wait for the owner. Being
+unsure is a reason to send work back, not to ask.
+
 Each step starts when the one before it finishes. Only the first has a time. A
 missed start begins when the Mac next runs the command. One cycle normally uses
 three or four model runs, and the rolling daily cap still applies.

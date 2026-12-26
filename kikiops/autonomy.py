@@ -495,7 +495,9 @@ def _start_fix(queue, config, project, rules, head):
     active = queue.db.execute(f"SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing' AND {ACTIVE}", (project.name,)).fetchone()[0]
     if active >= rules["max_open_fixes"]:return
     if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return
-    if queue.db.execute("SELECT 1 FROM tasks WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal' AND json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'",
+    # An author that newer code overtook before it began used nothing up.
+    if queue.db.execute("""SELECT 1 FROM tasks t WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal' AND json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'
+            AND (status!='superseded' OR EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.id AND e.kind='started'))""",
                         (project.name, cycle_start(rules))).fetchone():return
     rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute(
         "SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]

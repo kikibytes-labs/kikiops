@@ -105,7 +105,7 @@ with controller_lock(q.state):
         first=self.add("old")
         self.q.claim()
         for n in range(205):self.add(str(n))
-        view=dashboard_status(self.q.state)
+        with controller_lock(self.q.state):view=dashboard_status(self.q.state)  # A live session holds the lock.
         self.assertEqual(view["tasks"][0]["id"],first)
         self.assertEqual(view["roles"],[{"role":"correctness","ready":205,"running":1,"waiting":0}])
     def test_unsafe_controller_lock_refused(self):

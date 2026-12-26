@@ -29,6 +29,7 @@ Unattended, it runs in two places. A **host** (the Mac) is the only side that ta
 
 | Area | Files in `kikiops/` |
 |---|---|
+| Mac dashboard, VM projection and owner controls | `dashboard.py`, `dashboard_host.py`, `dashboard_snapshot.py`, `dashboard_security.py`, `dashboard.html` |
 | Daily loop, findings, grouping, log | `autonomy.py` |
 | Host loop and following new code | `autopilot.py` |
 | Agent prompts and answers | `runner.py`, `skills/` |
@@ -36,6 +37,8 @@ Unattended, it runs in two places. A **host** (the Mac) is the only side that ta
 | Fix, test proof and publishing | `proposal.py`, `correction.py`, `publisher.py` |
 | Offline checks | `local_validation.py`, `local_executor.py`, `validation_queue.py`, `validation_snapshot.py` |
 | Final review and merge | `integration.py`, `merge_train.py`, `merge_broker.py` |
+
+Dashboard reads must never start work. Keep decisions bound to the current held finding, and keep the browser token out of the VM. See [standing autonomy](docs/standing-autonomy.md).
 
 When you change an agent's rules, check the prompt in `runner.py`, the role file in `skills/` and the answer it is allowed to give together. They must not contradict each other.
 

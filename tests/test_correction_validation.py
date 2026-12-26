@@ -410,7 +410,8 @@ class CorrectionCliCancellationTests(unittest.TestCase):
                     cwd=Path(__file__).resolve().parents[1],stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
                 try:
                     deadline=time.monotonic()+10
-                    while not (root/'child.pid').exists():
+                    # The file exists a moment before the number is in it.
+                    while not (root/'child.pid').exists() or not (root/'child.pid').read_text():
                         self.assertIsNone(process.poll(),'CLI exited before process started')
                         self.assertLess(time.monotonic(),deadline,'Process startup timed out')
                         time.sleep(.02)

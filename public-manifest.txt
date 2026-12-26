@@ -88,3 +88,7 @@ tests/test_autonomy.py
 kikiops/autopilot.py
 tests/test_autopilot.py
 docs/standing-autonomy.md
+Start KikiOps.command
+kikiops/dashboard_host.py
+kikiops/dashboard_snapshot.py
+tests/test_dashboard_autopilot.py

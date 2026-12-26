@@ -19,9 +19,9 @@ import time
 
 from . import proposal
 from .config import integer
-from .defects import validate_approval
+from .defects import repaired_checks, validate_approval
 from .github import SHA
-from .host_security import StorageUnavailable, storage_preflight
+from .host_security import StorageUnavailable, boot_id, storage_preflight
 from .integration import execution
 from .publisher import canonical, materialize_replacements, sha_blob
 from .runner import validate
@@ -38,6 +38,8 @@ MAX_OBJECTS = 200_000
 MAX_METADATA = MAX_OBJECTS * 100
 GIT_SECONDS = 300
 GROUP_EXIT_SECONDS = 2
+SETTLED_SECONDS = 2
+FULL_CHECK_SECONDS = 600
 MAX_PREPARED_OBJECTS = MAX_OBJECTS + 2 * proposal.MAX_FILES * 242 + 8
 STORE_CONFIG = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n\tfsync = all\n"
 IDENTITY = "KikiOps <kikiops@localhost> 946684800 +0000"
@@ -161,7 +163,7 @@ def still_applies(project, manifest, base):
     """Whether a finished patch fits a newer base: same history, and none of its files changed."""
     try:
         _git(project.path,"merge-base","--is-ancestor",manifest["head"],base)
-        current=proposal.read_scoped(project,base,manifest["paths"],_git)
+        current=proposal.read_scoped(project,base,sorted(manifest["originals"]),_git)
     except GitCleanupUnconfirmed:raise
     except ValueError:return False
     return {name:proposal.digest(value.encode()) for name,value in current.items()}==manifest["originals"]
@@ -182,7 +184,7 @@ def _evidence(queue, config, project, author_task, regression_paths):
     if (config.projects.get(project.name)!=project or config.state.resolve()!=queue.state.resolve()
             or project.defect_policy!="evidence_backed_proposals" or "reviewer" not in project.roles):
         raise ValueError("Configured evidence-backed correction policy required")
-    regression_paths = proposal.check_scope(regression_paths)
+    regression_paths = proposal.check_scope(regression_paths) if regression_paths else []
     with queue.transaction():
         author, author_run = execution(queue, author_task)
         payload = json.loads(author["payload"]); result = json.loads(author["result"])
@@ -215,14 +217,17 @@ def _evidence(queue, config, project, author_task, regression_paths):
     base = _base(project)
     if not base_allowed(queue,project,author_task,manifest,base):raise ValueError("Current base differs from approved defect")
     patch = proposal.load_verified(config.state,manifest,project.name)
-    originals = proposal.read_scoped(project,base,manifest["paths"],_git)
+    originals = proposal.read_scoped(project,base,sorted(manifest["originals"]),_git)
     if {name:proposal.digest(value.encode()) for name,value in originals.items()}!=manifest["originals"]:
         raise ValueError("Exact proposal originals changed")
     replacements = materialize_replacements(originals,patch)
     changed = {item["path"] for item in replacements}
     # A grouped author may leave some offered findings, and their tests, for later.
     regression_paths = [name for name in regression_paths if name in changed]
-    if not regression_paths or not set(regression_paths)<changed:
+    # A repair needs no new test: its first candidate is the unchanged base, which already fails.
+    if repaired_checks(payload["defect"]):
+        if regression_paths or not changed:raise ValueError("A repair changes files and names no separate test")
+    elif not regression_paths or not set(regression_paths)<changed:
         raise ValueError("Nonempty changed regression subset and separate correction required")
     plan = {"schema":1,"project":project.name,"repository":project.repository,"source":str(project.path.resolve()),
             "base_branch":project.base,"base":base,**identity,"proposal_digest":manifest["digest"],
@@ -391,32 +396,63 @@ def _verify(store, plan, plan_digest, receipt):
                 raise ValueError("Prepared regression or correction bytes changed")
 
 
-def _completed(operation,plan,plan_digest):
+def _store_identity(store):
+    """What the file system says about every file and folder of a copy, and when any of them last changed."""
+    rows=[];newest=0
+    for root,_,files in os.walk(store,followlinks=False):
+        for path in (Path(root),*(Path(root)/name for name in files)):
+            info=path.lstat();newest=max(newest,info.st_mtime_ns,info.st_ctime_ns)
+            rows.append([os.fsencode(path.relative_to(store)).hex(),*(getattr(info,"st_"+k) for k in
+                ("dev","ino","mode","uid","gid","nlink","size","mtime_ns","ctime_ns"))])
+    return sorted(rows),newest
+
+
+def _forget_verified(queue,plan_digest):
+    queue.db.execute("DELETE FROM control WHERE key=?",("verified_copy:"+plan_digest,))
+
+
+def _completed(queue,operation,plan,plan_digest):
     _directory(operation)
     if _read(operation/"intent.json")!={"schema":1,"plan":plan,"plan_digest":plan_digest}:
         raise ValueError("Correction preparation identity changed; inspection required")
     receipt_path=operation/"receipt.json"
     if not receipt_path.exists():raise ValueError("Interrupted or incomplete correction preparation; inspection required")
-    receipt=_read(receipt_path);_verify(operation/"objects.git",plan,plan_digest,receipt)
+    receipt=_read(receipt_path);store=operation/"objects.git"
+    # Reading gigabytes of history again proves nothing new while no file of the copy has changed.
+    # Every write changes a file's ctime, which programs cannot set. A very recent one may still share its clock tick.
+    identity,newest=_store_identity(store);key="verified_copy:"+plan_digest
+    seen=proposal.digest(canonical({"schema":1,"plan_digest":plan_digest,"receipt":receipt,"files":identity}))
+    if queue.control(key)==seen:
+        _store_shape(store,plan)
+        return receipt
+    _verify(store,plan,plan_digest,receipt)
+    if newest<=time.time_ns()-SETTLED_SECONDS*10**9 and _store_identity(store)[0]==identity:queue.control(key,seen)
     return receipt
 
 
 def inspect_candidates(queue,config,project,author_task,regression_paths,preparation_digest,*,max_object_mb=1024):
     """Verify an existing completion without claiming or preparing any operation."""
-    preview=prepare_candidates(queue,config,project,author_task,regression_paths,max_object_mb=max_object_mb)
-    plan=preview["plan"];plan_digest=preview["plan_digest"]
-    if preparation_digest!=plan_digest:raise ValueError("Exact current correction preparation required")
+    if not isinstance(preparation_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",preparation_digest):
+        raise ValueError("Exact current correction preparation required")
+    integer(max_object_mb,1,3072,"max_object_mb")
     try:
+        current,_=_evidence(queue,config,project,author_task,regression_paths)
         state=queue.state.resolve();_directory(state)
         if state==project.path.resolve() or project.path.resolve() in state.parents:
             raise ValueError("Correction state cannot be in the managed checkout")
-        folder=state/"corrections";_directory(folder)
-        receipt=_completed(folder/plan_digest,plan,plan_digest)
+        folder=state/"corrections";_directory(folder);_directory(folder/preparation_digest)
+        # The base commit determines its history, so the approved inventory needs no second count in the project.
+        # The copy itself is verified against it.
+        plan=_read(folder/preparation_digest/"intent.json")["plan"]
+        if (proposal.digest(canonical(plan))!=preparation_digest
+                or {**current,"max_object_mb":max_object_mb,"max_objects":MAX_OBJECTS,"objects":plan["objects"]}!=plan):
+            raise ValueError("Exact current correction preparation required")
+        receipt=_completed(queue,folder/preparation_digest,plan,preparation_digest)
         current,_=_evidence(queue,config,project,author_task,regression_paths)
         if current!={k:v for k,v in plan.items() if k not in ("max_object_mb","max_objects","objects")}:
             raise ValueError("Correction authorization changed during inspection")
         return receipt
-    except (OSError,UnicodeError,json.JSONDecodeError):
+    except (OSError,UnicodeError,json.JSONDecodeError,KeyError,TypeError):
         raise ValueError("Completed correction evidence unavailable; inspect privately") from None
 
 
@@ -439,7 +475,7 @@ def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_o
         with _lock(folder/(plan_digest+".lock")):
             operation=folder/plan_digest
             if operation.exists() or operation.is_symlink():
-                return _completed(operation,plan,plan_digest)
+                return _completed(queue,operation,plan,plan_digest)
             # One pack, its worst-case v2 index and object-ID input, plus metadata.
             # This observes this filesystem only; VM hosts need a separate reserve check.
             storage_preflight(state,required_bytes=max_object_mb*1024*1024+inventory["count"]*81+1072+2*proposal.MAX_PATCH,
@@ -532,7 +568,7 @@ def remove_old_copies(queue,config):
                     _store_shape(path/"objects.git",plan)
                     os.rename(path,doomed);_fsync(folder)
                 _directory(doomed)
-                shutil.rmtree(doomed)
+                shutil.rmtree(doomed);_forget_verified(queue,plan_digest)
         except PreparationBusy:continue  # Next time.
         except (ValueError,OSError):
             # Say so once. The copy stays, and only its disk space is lost.
@@ -581,7 +617,7 @@ def publication_evidence(queue,config,author_task,regression_check,assertion_mar
     """Verify observed red/green receipts; never execute tests or infer merge authority."""
     from dataclasses import replace
     from . import local_validation as validation
-    from .validation_queue import project_plan,compact
+    from .validation_queue import correction_checks,project_plan,compact
     if (not isinstance(regression_check,str) or not isinstance(assertion_marker,str)
             or not 1<=len(assertion_marker.encode())<=200 or '\n' in assertion_marker or '\r' in assertion_marker):
         raise ValueError('Explicit bounded regression check and assertion marker required')
@@ -593,7 +629,9 @@ def publication_evidence(queue,config,author_task,regression_check,assertion_mar
     initial_evidence,_=_evidence(queue,config,project,author_task,approved['regression_paths'])
     prepared=inspect_candidates(queue,config,project,author_task,approved['regression_paths'],
         result['preparation_digest'],max_object_mb=approved['max_object_mb'])
-    plan=project_plan(config,project);quick=plan.get('quick_checks')
+    plan=project_plan(config,project)
+    defect=json.loads(queue.db.execute('SELECT payload FROM tasks WHERE id=?',(author_task,)).fetchone()['payload'])['defect']
+    repairs=repaired_checks(defect);early=correction_checks(plan,defect)
     if regression_check not in {check['name'] for check in plan['checks']}:
         raise ValueError('Unknown approved regression check')
     observed={}
@@ -604,39 +642,42 @@ def publication_evidence(queue,config,author_task,regression_check,assertion_mar
         observed[variant]=compact(report,plan,project,payload['candidate'],payload['base'],evidence_only=False)
     candidate_project=replace(project,path=Path(prepared['path']))
     green=compact((local or validation.run_local)(candidate_project,config.state,plan,
-        prepared['correction_candidate'],prepared['base'],evidence_only=True,checks=quick),plan,candidate_project,
+        prepared['correction_candidate'],prepared['base'],evidence_only=True,checks=early),plan,candidate_project,
         prepared['correction_candidate'],prepared['base'],evidence_only=True)
     # With quick checks this proves only those. The merge candidate still needs every check.
-    wanted='targeted_passed' if quick else 'full_passed'
+    wanted='targeted_passed' if early and not {c['name'] for c in validation.required_checks(plan)}<=set(early) else 'full_passed'
     if (green['status']!=wanted or not green['includes_supplied_base']
             or observed['correction']['status']!=wanted
-            or quick and any([item['name'] for item in report['checks']]!=quick for report in (green,*observed.values()))
+            or early and any([item['name'] for item in report['checks']]!=early for report in (green,*observed.values()))
             or green['environment_digest']!=observed['correction']['environment_digest']):
         raise ValueError('Passed current correction validation required')
     red=observed['regression']
-    failures=[item for item in red['checks'] if item['status']!='passed']
-    if (len(failures)!=1 or failures[0]['name']!=regression_check or failures[0]['status']!='failed'
-            or red['environment_digest']!=green['environment_digest']):
+    failures=[item for item in red['checks'] if item['status']!='passed'];failed={item['name']:item for item in failures}
+    if red['environment_digest']!=green['environment_digest']:raise ValueError('Both candidates need the same environment')
+    if repairs:
+        if regression_check!=repairs[0] or any(name not in failed or failed[name]['status'] not in ('failed','timeout') for name in repairs):
+            raise ValueError('Every check under repair must fail on the unchanged base')
+    elif len(failures)!=1 or failures[0]['name']!=regression_check or failures[0]['status']!='failed':
         raise ValueError('Exactly the approved regression assertion must fail')
-    failed=failures[0]
-    receipt=validation.read_receipt(config.state/'validation',failed['receipt'])
     context={'schema':validation.SCHEMA,'validator_version':validation.__version__,'project':project.name,
              'repository':project.repository,'checkout':str(candidate_project.path.resolve()),
              'candidate':prepared['regression_candidate'],'base':prepared['base'],
              'plan_digest':validation.digest(plan)}
-    now=time.time()
-    if (not receipt or any(receipt.get(k)!=v for k,v in context.items())
-            or receipt.get('check')!=regression_check or receipt.get('status')!='failed'
-            or type(receipt.get('exit_code')) is not int or receipt['exit_code']!=1
-            or receipt.get('cleanup_confirmed') is not True
-            or not _assertion_failure(receipt.get('output_tail'),assertion_marker)
-            or type(receipt.get('finished_at')) not in (int,float)
-            or not 0<=now-receipt['finished_at']<=plan['cache_hours']*3600
-            or receipt['finished_at']!=failed.get('finished_at')
-            or validation.digest(receipt.get('environment'))!=green['environment_digest']
-            or failed['receipt']!=validation.digest({**context,'environment':receipt.get('environment'),'check':regression_check})
-            or next(item['finished_at'] for item in green['checks'] if item['name']==regression_check)<receipt['finished_at']):
-        raise ValueError('Exact current regression assertion and confirmed cleanup required')
+    now=time.time();receipts=[]
+    for name in repairs or [regression_check]:
+        receipt=validation.read_receipt(config.state/'validation',failed[name]['receipt']);receipts.append(receipt)
+        if (not receipt or any(receipt.get(k)!=v for k,v in context.items())
+                or receipt.get('check')!=name or receipt.get('status')!=failed[name]['status']
+                or not repairs and (type(receipt.get('exit_code')) is not int or receipt['exit_code']!=1
+                    or not _assertion_failure(receipt.get('output_tail'),assertion_marker))
+                or receipt.get('cleanup_confirmed') is not True
+                or type(receipt.get('finished_at')) not in (int,float)
+                or not 0<=now-receipt['finished_at']<=plan['cache_hours']*3600
+                or receipt['finished_at']!=failed[name].get('finished_at')
+                or validation.digest(receipt.get('environment'))!=green['environment_digest']
+                or failed[name]['receipt']!=validation.digest(validation.receipt_identity({**context,'environment':receipt.get('environment')},{**receipt,'name':name}))
+                or next(item['finished_at'] for item in green['checks'] if item['name']==name)<receipt['finished_at']):
+            raise ValueError('Exact current regression assertion and confirmed cleanup required')
     evidence,_=_evidence(queue,config,project,author_task,approved['regression_paths'])
     _current_continuation(queue,config,approved)
     if evidence!=initial_evidence or project_plan(config,project)!=plan:
@@ -644,9 +685,9 @@ def publication_evidence(queue,config,author_task,regression_check,assertion_mar
     return {'schema':1,'preparation_digest':result['preparation_digest'],
             'regression_candidate':prepared['regression_candidate'],'correction_candidate':prepared['correction_candidate'],
             'correction_tree':prepared['correction_tree'],'regression_check':regression_check,
-            'regression_receipt_digest':validation.digest(receipt),'validation_digest':validation.digest(green),
+            'regression_receipt_digest':validation.digest(receipts if repairs else receipt),'validation_digest':validation.digest(green),
             'author_execution':evidence['author_execution'],'review_execution':evidence['review_execution'],
-            'expires_at':int(min(receipt['finished_at'],*(c['finished_at'] for c in green['checks']))+plan['cache_hours']*3600)}
+            'expires_at':int(min(*(r['finished_at'] for r in receipts),*(c['finished_at'] for c in green['checks']))+plan['cache_hours']*3600)}
 
 
 def continuation_plan(queue,config,project_name,author_task,regression_paths,*,max_object_mb=1024):
@@ -667,8 +708,9 @@ def continuation_plan(queue,config,project_name,author_task,regression_paths,*,m
     if set(payload)!={"kind","head","paths","defect"} or payload["kind"]!="defect_proposal":
         raise ValueError("Explicit exact defect task required; notes are not correction authority")
     approved=validate_approval(project.name,payload["head"],payload["paths"],payload["defect"])
-    paths=proposal.check_scope(regression_paths)
-    if approved["role"]!=row["role"] or not set(paths)<set(proposal.check_scope(payload["paths"])):
+    paths=proposal.check_scope(regression_paths) if regression_paths else []
+    if (approved["role"]!=row["role"] or not set(paths)<set(proposal.check_scope(payload["paths"]))
+            or bool(paths)==bool(repaired_checks(payload["defect"]))):
         raise ValueError("Separate regression and correction scopes required")
     manifest=json.loads(row["result"] or "{}").get("proposal") or {"head":payload["head"]}
     if _base(project)!=payload["head"] and (len(manifest)==1 or not base_allowed(queue,project,author_task,manifest,_base(project))):
@@ -714,6 +756,7 @@ def _admit_continuation(queue,plan):
 
 def _continuation_state(queue,author_task,status,result):
     with queue.transaction():
+        if status in ("inspecting","preparing"):queue.control("step_boot",boot_id())
         queue.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?",
                          (status,canonical(result).decode(),time.time(),author_task))
         queue.event("correction_continuation",status,author_task)
@@ -771,17 +814,18 @@ def checks_running(queue,author_task):
 
 def recover_continuations(queue,config):
     """Reconcile interrupted inspection/preparation before ANY dispatch."""
+    boot=queue.control("step_boot") or ""
     for row in queue.db.execute("SELECT * FROM correction_publications WHERE status='inspecting'").fetchall():
-        queue.pause("Interrupted publication inspection; verify process cleanup before resuming",recovery=True)
+        queue.pause("Interrupted publication inspection; verify process cleanup before resuming",recovery=True,boot=boot)
         _publication_state(queue,row["author_task"],"inspection_interrupted",json.loads(row["result"]))
     for row in queue.db.execute("SELECT * FROM correction_integrations WHERE status='inspecting'").fetchall():
-        queue.pause("Interrupted integration inspection; verify process cleanup before resuming",recovery=True)
+        queue.pause("Interrupted integration inspection; verify process cleanup before resuming",recovery=True,boot=boot)
         _integration_state(queue,row["author_task"],"inspection_interrupted",json.loads(row["result"]))
     rows=queue.db.execute("SELECT * FROM correction_continuations WHERE status IN ('inspecting','preparing')").fetchall()
     for row in rows:
         result=json.loads(row["result"] or "{}")
         if row["status"]=="inspecting":
-            queue.pause("Interrupted correction inspection; verify process cleanup before resuming",recovery=True)
+            queue.pause("Interrupted correction inspection; verify process cleanup before resuming",recovery=True,boot=boot)
             _continuation_state(queue,row["author_task"],"inspection_interrupted",result)
             continue
         # Recovery inspection also launches bounded Git processes. Journal it
@@ -792,8 +836,14 @@ def recover_continuations(queue,config):
             project=_current_continuation(queue,config,approved)
             inspect_candidates(queue,config,project,row["author_task"],approved["regression_paths"],
                                result["preparation_digest"],max_object_mb=approved["max_object_mb"])
-        except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError):
-            queue.pause("Interrupted correction preparation; verify process cleanup and private evidence",recovery=True)
+        except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
+            if boot and boot_id() not in ("",boot) and not isinstance(error,GitCleanupUnconfirmed):
+                # The machine restarted, so nothing still writes this copy. Set it aside for deletion and prepare it again.
+                copy=queue.state.resolve()/"corrections"/result["preparation_digest"];doomed=copy.with_name(copy.name+".removing")
+                if copy.is_dir() and not copy.is_symlink() and not doomed.exists():os.rename(copy,doomed)
+                _continuation_state(queue,row["author_task"],"enrolled",{})
+                continue
+            queue.pause("Interrupted correction preparation; verify process cleanup and private evidence",recovery=True,boot=boot)
             _continuation_state(queue,row["author_task"],"blocked",{**result,"publication_authorized":False,
                 "summary":"Interrupted preparation requires inspection; no automatic retry"})
         else:_continuation_state(queue,row["author_task"],"prepared",result)
@@ -921,6 +971,7 @@ def enroll_publication(queue,config,plan,approved_digest):
 
 def _publication_state(queue,author_task,status,result):
     with queue.transaction():
+        if status=="inspecting":queue.control("step_boot",boot_id())
         queue.db.execute("UPDATE correction_publications SET status=?,result=?,updated=? WHERE author_task=?",
                          (status,canonical(result).decode(),time.time(),author_task))
         queue.event("correction_publication",status,author_task)
@@ -971,6 +1022,10 @@ def publication_export(queue,config,author_task,*,local=None):
     approved=json.loads(row["approval"]);result=json.loads(row["result"])
     _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"ready"})
     from .publisher import WORDING
+    # The host asks once for the export and again before every write. The first of these reads the whole copy again.
+    now=time.time()
+    if not 0<=now-result.get("fully_checked",0)<FULL_CHECK_SECONDS:
+        _forget_verified(queue,result["bundle"]["plan"]["correction"]["preparation_digest"]);result["fully_checked"]=now
     try:
         # The wording was fixed when the outbox was prepared, possibly by an older version.
         wording={k:result["bundle"]["plan"][k] for k in WORDING if k in result["bundle"]["plan"]}
@@ -1099,6 +1154,7 @@ def enroll_integration(queue,config,plan,approved_digest):
 
 def _integration_state(queue,author_task,status,result):
     with queue.transaction():
+        if status=="inspecting":queue.control("step_boot",boot_id())
         queue.db.execute("UPDATE correction_integrations SET status=?,result=?,updated=? WHERE author_task=?",
                          (status,canonical(result).decode(),time.time(),author_task))
         queue.event("correction_integration",status,author_task)
@@ -1191,7 +1247,7 @@ def accept_candidate(queue,config,project,request):
     The host reports facts only. It cannot choose the PR, head, base or tree.
     """
     from . import integration,merge_train
-    from .validation_queue import enqueue_validation
+    from .validation_queue import correction_checks,enqueue_validation,project_plan
     observed=request.get("observation") if isinstance(request,dict) else None
     if (not isinstance(request,dict) or set(request)!={"author_task","approval_digest","observation","commits"}
             or not isinstance(observed,dict) or set(observed)!={"state","head","base","candidate"}
@@ -1240,7 +1296,9 @@ def accept_candidate(queue,config,project,request):
         if first["status"]=="queued":first=merge_train.reserve(queue,project,observer=observer)["ticket"]
         if first["status"]!="reserved" or any(first[k]!=v for k,v in (("id",ticket["id"]),("pr",number),("head",head),("base",base))):
             raise ValueError("Reservation does not belong to this exact candidate")
-        task,_=enqueue_validation(queue,config,project.name,candidate,base,approved["validation_plan_digest"],priority=approved["priority"])
+        defect=json.loads(queue.db.execute("SELECT payload FROM tasks WHERE id=?",(row["author_task"],)).fetchone()["payload"])["defect"]
+        task,_=enqueue_validation(queue,config,project.name,candidate,base,approved["validation_plan_digest"],priority=approved["priority"],
+                                  checks=correction_checks(project_plan(config,project),defect,full=True))
         _integration_state(queue,row["author_task"],"validating",
                            {**result,"revision":first["revision"],"candidate":candidate,"validation_task":task})
         return {"author_task":row["author_task"],"status":"validating"}

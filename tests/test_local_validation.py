@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from kikiops.config import Project, ROLES
 from kikiops.local_executor import LocalDocker
-from kikiops.local_validation import run_local, validate_plan, select_checks, private_plan_file
+from kikiops.local_validation import digest, run_local, validate_plan, select_checks, private_plan_file
 from kikiops.validation_snapshot import materialize
 
 
@@ -465,6 +465,143 @@ class LocalValidationTest(unittest.TestCase):
                     (self.state/"validation"/"active.json").unlink()
                 else:self.assertEqual(self.run_plan(retry_failed=True)["status"],"full_passed")
                 for receipt in (self.state/"validation").glob("*.json"):receipt.unlink()
+
+    LIMITS={"cpus":2,"memory_mb":2048,"pids":128,"workspace_mb":512}
+
+    def side_by_side(self,checks=3,cpus=8,memory_mb=8192,**limits):
+        """Several checks at once, each with the plan's limits or its own."""
+        self.plan["parallel"]={"checks":checks,"cpus":cpus,"memory_mb":memory_mb}
+        for check in self.plan["checks"]:
+            if check["name"] in limits:check["resources"]={**self.LIMITS,**limits[check["name"]]}
+
+    def busy(self,seconds=None,statuses=None,alone=None):
+        """An executor whose checks take time and record what ran beside them."""
+        import threading,time
+        lock=threading.Lock();test=self
+        class Busy(FakeExecutor):
+            running={};most=[];order=[]
+            def run(self,source,check,*,name,stop=None):
+                limits=check.get("resources",test.plan["resources"])
+                with lock:
+                    self.running[name]=limits;beside=len(self.running)-1;self.order.append(check["name"])
+                    self.most.append((len(self.running),sum(l["cpus"] for l in self.running.values()),sum(l["memory_mb"] for l in self.running.values())))
+                time.sleep((seconds or {}).get(check["name"],0.1))
+                with lock:del self.running[name]
+                status=(alone if alone and self.order.count(check["name"])>1 else statuses or {}).get(check["name"],"passed")
+                return {"status":status,"exit_code":0 if status=="passed" else 1,"output_tail":"","cleanup_confirmed":True}
+        Busy.running={};Busy.most=[];Busy.order=[];self.fake=Busy(self.calls);return self.fake
+
+    def brief(self,report):return report["status"],[(c["name"],c["status"]) for c in report["checks"]]
+
+    def fresh_receipts(self):
+        for receipt in (self.state/"validation").glob("*.json"):receipt.unlink()
+
+    def test_side_by_side_needs_explicit_bounds_that_every_check_fits(self):
+        before=digest(validate_plan(self.plan,self.project));bound={"checks":2,"cpus":4,"memory_mb":4096}
+        self.assertEqual(digest(validate_plan({**self.plan,"parallel":{**bound,"checks":1}},self.project)),before)
+        self.assertEqual(validate_plan({**self.plan,"parallel":bound},self.project)["parallel"],bound)
+        for bad in (None,2,{},{**bound,"checks":0},{**bound,"checks":9},{**bound,"checks":True},{**bound,"cpus":1},{**bound,"memory_mb":2047},{**bound,"extra":1}):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):validate_plan({**self.plan,"parallel":bad},self.project)
+        for bad in (None,{},{**self.LIMITS,"cpus":9},{**self.LIMITS,"memory_mb":512},{**self.LIMITS,"workspace_mb":32},{**self.LIMITS,"extra":1}):
+            checks=[{**self.plan["checks"][0],"resources":bad},*self.plan["checks"][1:]]
+            with self.subTest(limits=bad),self.assertRaises(ValueError):validate_plan({**self.plan,"checks":checks},self.project)
+
+    def test_running_checks_never_exceed_the_bounds_and_each_keeps_its_limits(self):
+        self.side_by_side(checks=2);self.busy();self.run_plan();self.assertEqual(max(m[0] for m in self.fake.most),2);self.fresh_receipts()
+        self.side_by_side(checks=3,cpus=5,core={"cpus":4,"memory_mb":4096},docs={"cpus":1,"memory_mb":1024});self.busy();report=self.run_plan()
+        self.assertEqual(report["status"],"full_passed");self.assertEqual(max(m[1] for m in self.fake.most),5);self.fresh_receipts()
+        self.side_by_side(checks=3,memory_mb=4096,core={"memory_mb":4096},docs={"memory_mb":1024});self.busy();self.run_plan()
+        self.assertLessEqual(max(m[2] for m in self.fake.most),4096);self.assertEqual(self.fake.order[0],"core")
+        local=self.docker_fixture();command=local.command("x",self.root,{**self.plan["checks"][0],"resources":{**self.LIMITS,"cpus":3,"memory_mb":1024}})
+        self.assertEqual(command[command.index("--cpu-quota")+1],"300000");self.assertEqual(command[command.index("--memory")+1],"1024m");self.assertIn('= "300000 100000"'," ".join(command))
+
+    def test_the_answer_is_the_same_whichever_check_finishes_first(self):
+        for statuses in ({},{"core":"failed"},{"docs":"blocked"},{"core":"blocked","app":"failed"},{"docs":"failed","app":"blocked"}):
+            self.plan.pop("parallel",None);self.busy(statuses=statuses);wanted=self.brief(self.run_plan());self.fresh_receipts();self.side_by_side()
+            for slow in ("core","docs","app"):
+                with self.subTest(statuses=statuses,slow=slow):
+                    self.busy({slow:0.3},statuses);self.assertEqual(self.brief(self.run_plan()),wanted);self.fresh_receipts()
+
+    def test_a_timeout_beside_other_checks_counts_only_if_the_check_also_times_out_alone(self):
+        self.side_by_side()
+        for alone,status in (("passed","full_passed"),("timeout","incomplete")):
+            fake=self.busy(statuses={"docs":"timeout"},alone={"docs":alone});report=self.run_plan()
+            self.assertEqual((report["status"],report["checks"][1]["status"]),(status,alone));self.assertEqual(fake.order.count("docs"),2)
+            self.assertEqual(fake.most[-1][0],1);self.fresh_receipts()
+
+    def test_a_timeout_that_never_got_its_second_look_is_never_found_later(self):
+        self.side_by_side()
+        # The machine failed before that second look, so nobody knows.
+        self.busy(statuses={"core":"timeout","app":"blocked"});self.assertEqual(self.brief(self.run_plan()),("incomplete",[("core","not_run"),("docs","passed"),("app","blocked")]))
+        saved=lambda:{json.loads(p.read_text())["check"]:json.loads(p.read_text())["status"] for p in (self.state/"validation").glob("*.json") if not p.name.startswith("active")}
+        self.assertEqual(saved(),{"docs":"passed","app":"blocked"});self.busy();report=self.run_plan()
+        self.assertEqual([c["status"] for c in report["checks"]],["passed","passed","blocked"]);self.assertEqual(self.fake.order,["core"]);self.fresh_receipts()
+        # A stop between the two looks leaves none either.
+        real=self.busy(statuses={"core":"timeout"}).run
+        def run(source,check,**options):
+            if "core" in self.fake.order and check["name"]=="core":raise KeyboardInterrupt
+            return real(source,check,**options)
+        self.fake.run=run
+        with self.assertRaises(KeyboardInterrupt):self.run_plan()
+        self.assertEqual(saved()["core"],"interrupted")
+
+    def test_ordinary_stop_ends_every_container_and_keeps_only_unconfirmed_markers(self):
+        import subprocess as processes,threading
+        stub="import sys,time\nif sys.argv[1]=='run': time.sleep(30)\n"
+        for kept in (set(),{1}):
+            with self.subTest(kept=kept):
+                (self.root/"fake_docker.py").write_text(stub);local=self.docker_fixture();self.side_by_side();started=[];names=[];all_running=threading.Event();popen=processes.Popen
+                def start(command,*args,**options):
+                    p=popen(command,*args,**options)
+                    if "run" in command:
+                        started.append(p);names.append(command[command.index("--name")+1])
+                        if len(started)==3:all_running.set()
+                    return p
+                def executor(plan,root):local.root=root;return local
+                def interrupted(running,**options):all_running.wait(10);raise KeyboardInterrupt
+                with patch.object(local,"fingerprint",return_value={"engine":"fixture"}),patch.object(local,"cleanup",side_effect=lambda name:names.index(name) not in kept),\
+                        patch("kikiops.local_executor.subprocess.Popen",side_effect=start),patch("kikiops.local_validation.wait",interrupted),self.assertRaises(KeyboardInterrupt):
+                    run_local(self.project,self.state,self.plan,self.head,self.base,execute=True,executor_factory=executor)
+                self.assertEqual(len(started),3);self.assertTrue(all(p.poll() is not None for p in started))
+                markers=list((self.state/"validation").glob("active*.json"));self.assertEqual({json.loads(m.read_text())["container"] for m in markers},{names[n] for n in kept})
+                if kept:
+                    self.busy()
+                    with self.assertRaisesRegex(ValueError,"cleanup is unconfirmed"):self.run_plan(retry_failed=True)
+                self.fresh_receipts()
+
+    def test_hard_kill_leaves_a_marker_for_every_running_container(self):
+        self.side_by_side(checks=2);plan=self.root/"plan.json";plan.write_text(json.dumps(self.plan))
+        script=("import json,os,sys,time,threading\nfrom pathlib import Path\nfrom kikiops.config import Project,ROLES\nfrom kikiops.local_validation import run_local\n"
+                "both=threading.Barrier(2)\nclass E:\n def __init__(s,*a):pass\n def fingerprint(s):return {'engine':'x'}\n def run(s,*a,**k):both.wait(10);os._exit(9)\n"
+                f"run_local(Project('sample',Path({str(self.repo)!r}),'example/example','main',ROLES),Path({str(self.state)!r}),json.loads(Path({str(plan)!r}).read_text()),{self.head!r},{self.base!r},execute=True,executor_factory=E)")
+        self.assertEqual(subprocess.run([sys.executable,"-c",script],cwd=Path(__file__).resolve().parents[1]).returncode,9)
+        markers=sorted((self.state/"validation").glob("active*.json"));self.assertEqual([m.name for m in markers],["active-1.json","active.json"]);markers[1].unlink()
+        with self.assertRaisesRegex(ValueError,"cleanup is unconfirmed"):self.run_plan(retry_failed=True)
+        markers[0].unlink();self.busy();self.assertEqual(self.run_plan(retry_failed=True)["status"],"full_passed")
+
+    def test_changed_files_reach_a_check_only_as_one_bounded_argument(self):
+        checks=lambda *argv:{**self.plan,"checks":[{**self.plan["checks"][0],"argv":["/usr/bin/test",*argv]}]}
+        for bad in (checks("--files={changed_paths}"),{**self.plan,"format":{"argv":["/fmt"],"timeout_seconds":5}},{**self.plan,"format":{"argv":["fmt","{changed_paths}"],"timeout_seconds":5}},
+                    {**self.plan,"format":{"argv":["/fmt","{changed_paths}"],"timeout_seconds":601}},{**self.plan,"format":None}):
+            with self.assertRaises(ValueError):validate_plan(bad,self.project)
+        self.plan=checks("{changed_paths}");seen=[];real=self.fake.run
+        def run(source,check,**options):seen.append(check["argv"]);return real(source,check,**options)
+        self.fake.run=run;self.assertEqual(self.run_plan()["status"],"full_passed");self.assertEqual(seen,[["/usr/bin/test",'["docs/readme.md"]']])
+        # Without a base nobody knows what changed, so the check could only pass by doing nothing.
+        with self.assertRaisesRegex(ValueError,"on top of its base"):run_local(self.project,self.state,self.plan,self.head,None,execute=True,executor_factory=lambda *a:self.fake)
+        from kikiops.local_validation import with_changed
+        for names in ([f"f{n}" for n in range(101)],["x"*200+str(n) for n in range(90)],["../x"],["a\nb"]):
+            with self.assertRaises(ValueError):with_changed(self.plan["checks"][0],names)
+
+    def test_a_report_is_full_only_with_every_check_except_the_nightly_ones(self):
+        from kikiops.validation_queue import compact
+        self.plan["nightly_checks"]=["docs"];plan=validate_plan(self.plan,self.project);report=self.run_plan();accept=lambda r:compact(r,plan,self.project,self.head,self.base,evidence_only=False)
+        self.assertEqual(self.brief(accept(report)),("full_passed",[("core","passed"),("app","passed")]))
+        for kept in (["core"],["app"],["app","core"]):
+            with self.subTest(kept=kept),self.assertRaisesRegex(ValueError,"all configured checks"):accept({**report,"checks":[c for name in kept for c in report["checks"] if c["name"]==name]})
+        # A repair of a nightly check runs it as well. Alone it is not a full run.
+        run=lambda *names:run_local(self.project,self.state,self.plan,self.head,self.base,execute=True,checks=list(names),executor_factory=lambda *a:self.fake)
+        self.assertEqual(accept(run("core","docs","app"))["status"],"full_passed");self.assertEqual(accept(run("core","docs"))["status"],"targeted_passed")
 
     def test_known_gaps_are_bounded_operator_text(self):
         gap={"name":"device-build","reason":"No device tools here","covered_by":"The release build"}

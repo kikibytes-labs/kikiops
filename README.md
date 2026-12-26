@@ -44,6 +44,8 @@ After an **unexpected** controller exit with a reserved execution still running,
 python3 -m kikiops --config /path/to/private/config.json resume --acknowledge-recovery
 ```
 
+A session does this by itself only if [the whole machine has restarted since](docs/standing-autonomy.md#after-a-crash-or-a-lost-connection) and the engine reports no container of KikiOps.
+
 Then start an explicitly authorized session. This does not retry the interrupted task, refund its reservation, or guarantee process cleanup. Retry it only by explicit choice after inspection. No automatic process kill, restart or usage-limit reset. The dashboard shows active role queues and recorded stop reasons (not live process proof).
 
 ## No-cost dependency scope triage
@@ -354,7 +356,7 @@ python3 -m kikiops validate-local example \
 
 This checks local engine/image identity and receipts, but never pulls an image or starts a test container. The report distinguishes `planned`, `targeted_passed`, `full_passed`, and `incomplete`. Full means that all **configured** checks passed, not all possible release checks. It also records whether the tested candidate contains the supplied base. Neither status is a remote check or a verified current-main merge decision; `merge_authorized` and `github_checks_verified` remain false. If remote required checks exist, KikiOps must not bypass them.
 
-All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. An ordinary stop (Ctrl-C or SIGTERM) leaves nothing to clear once the container is confirmed gone. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. Any subsequent execution is refused regardless of candidate or retry flag. Inspect the named container on the approved local engine, stop/remove **only that container** if it remains, verify no work is running, and manually remove the private marker before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
+All receipts, bounded output tails, and temporary files live in the private state `validation/` directory. An ordinary stop (Ctrl-C or SIGTERM) leaves nothing to clear once the container is confirmed gone. If the controller is killed or cleanup is unconfirmed, `validation/active.json` names the unique local container. With [`parallel`](docs/standing-autonomy.md#checks-side-by-side) each further container has its own `validation/active-N.json`. Any subsequent execution is refused regardless of candidate or retry flag while one of these files exists. Inspect every named container on the approved local engine, stop/remove **only those containers** if they remain, verify no work is running, and manually remove the private markers before explicitly resuming. Do not delete it simply to clear the queue. An interrupted check still needs a deliberate retry. A host crash may leave private temporary files. No raw command output is published or transmitted to a model by this adapter.
 
 ### Queue owner-approved local validation work
 

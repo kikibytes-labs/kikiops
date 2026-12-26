@@ -683,10 +683,12 @@ class EnrolledCorrectionPublicationTests(PublisherFixture):
         self.assertEqual(api.commit_message,'KikiOps scoped proposal #1 [skip ci]')
 
     def test_pull_request_names_the_quick_checks_and_says_the_rest_is_still_to_come(self):
-        def listed(case,names):case.described(quick_checks=names)
+        def listed(case,names,key='quick_checks'):case.described(**{key:names})
         listed(self,['unit','format']);api=NoHostedCIFake();self.go(api)
         body=next(data for method,path,data in api.calls if method=='POST' and path.endswith('/pulls'))['body']
         self.assertIn('The quick checks passed (unit, format), and a separate review accepted the change. The full checks on the exact merge result and a final review are still to come.',body)
+        case=EnrolledCorrectionPublicationTests();case.setUp();case.described(repairs=['style','analyze'])
+        self.assertIn('**How it was tested:** Without this change the base branch fails these checks, and with it they pass: style, analyze.',case.sent()['body']);case.tearDown()
         for names in ([],['@team'],['a b'],[1],'unit',['x']*21):
             with self.subTest(names=names):
                 case=EnrolledCorrectionPublicationTests();case.setUp()

@@ -29,6 +29,10 @@ def candidate(**changes):
                          'reproduction': 'Import the value', 'regression_validation': 'Assert the value'}, **changes}
 
 
+class Killed(BaseException):
+    """The machine went down: no clean-up code gets to finish the step."""
+
+
 class Fixture:
     """One managed repository under a standing policy, on real Git, SQLite and regression runs."""
     git = corrections.CorrectionValidationTests.git
@@ -59,7 +63,7 @@ class Fixture:
         reader = patch('kikiops.local_validation.run_local', side_effect=self.local);reader.start();self.addCleanup(reader.stop)
         self.host = Queue(self.root/'host-state');self.addCleanup(self.host.close)
         self.enrollment = {'schema': 1, 'controller_id': self.q.control('controller_id'), 'project': 'fixture', 'policy': self.policy}
-        self.found = [candidate()];self.calls = [];self.prompts = [];self.addressed = None;self.review = {};self.final = {};self.fix = FIX;self.wording = None
+        self.found = [candidate()];self.calls = [];self.prompts = [];self.addressed = None;self.review = {};self.final = {};self.fix = FIX;self.wording = None;self.repair = {}
 
     def set_rules(self, **changes):
         self.rules.update(changes);self.rules_path.write_text(json.dumps(self.rules))
@@ -73,6 +77,11 @@ class Fixture:
         report = {'summary': 'Fixture', 'risk': 'LOW', 'status': 'complete', 'findings': [], 'evidence': [], 'next_step': 'Continue'}
         if 'candidates' in keys:
             self.calls.append('discovery');return {**report, 'candidates': self.found}
+        if 'changes' in keys and 'original_sha256' not in keys['changes']['items']['properties']:
+            # Without a repair to offer, this agent finds nothing it can support.
+            self.calls.append('repair');n = self.tickets()[-1]['id']
+            return {'summary': 'Repaired the style.', 'evidence': [], 'addressed': [n], 'title': 'Repair the style check', 'problems': [{'finding': n, 'wrong': 'The style check failed.'}],
+                    'changes': [{'path': path, 'replacement': text} for path, text in self.repair.items()]}
         if 'changes' in keys:
             self.calls.append('author');offered = keys.get('addressed') and [f['id'] for f in self.findings('fixing')]
             addressed = offered if self.addressed is None else self.addressed
@@ -88,11 +97,16 @@ class Fixture:
 
     def findings(self, status=None):
         rows = [{**dict(r), 'data': json.loads(r['data'])} for r in self.q.db.execute('SELECT * FROM discovered_findings ORDER BY id')]
-        return [r for r in rows if status in (None, r['status'])]
+        return [r for r in rows if status in (None, r['status']) and 'checks' not in r['data']]
+
+    def tickets(self):
+        """What KikiOps itself filed about the base."""
+        rows = [{**dict(r), 'data': json.loads(r['data'])} for r in self.q.db.execute('SELECT * FROM discovered_findings ORDER BY id')]
+        return [r for r in rows if 'checks' in r['data']]
 
     def style_check(self, broken):
         """A second check that any BROKEN file fails, on a base that passes or already fails it."""
-        script = "import pathlib, sys; sys.exit(any('BROKEN' in p.read_text() for p in pathlib.Path('.').iterdir() if p.suffix in ('.py', '.txt')))"
+        script = "import pathlib, sys; bad = [p.name for p in pathlib.Path('.').iterdir() if p.suffix in ('.py', '.txt') and 'BROKEN' in p.read_text()]; print(*bad); sys.exit(bool(bad))"
         self.write_plan(checks=self.plan['checks']+[{'name': 'style', 'argv': [sys.executable, '-c', script], 'timeout_seconds': 10, 'paths': []}])
         if broken:(self.repo/'style.txt').write_text('BROKEN\n');self.git('add', '.');self.git('commit', '-qm', 'Break the style check')
 
@@ -136,7 +150,7 @@ class Fixture:
         self.model = model
 
     def next_day(self):
-        for table in ('tasks', 'discovery_runs'):self.q.db.execute(f'UPDATE {table} SET created=created-200000')
+        for table in ('tasks', 'discovery_runs', 'discovered_findings'):self.q.db.execute(f'UPDATE {table} SET created=created-200000')
         for table in ('tasks', 'discovered_findings'):self.q.db.execute(f'UPDATE {table} SET updated=updated-200000')
         self.q.control('autonomy_resumed', '0');autonomy.resume_for_cycle(self.q, self.cfg);self.found = []
 
@@ -175,6 +189,24 @@ class Fixture:
         return Bridge()
 
     def broker(self):return Broker(self.host, self.enrollment, self.bridge(), self.github)
+
+    def crash(self, where):
+        """Bring the machine down in the middle of one kind of step."""
+        killed = lambda *a, **k:(_ for _ in ()).throw(Killed())
+        target = {'agent': patch.object(self, 'model', killed), 'check': patch.object(corrections.FixtureExecutor, 'run', killed),
+                  'inspection': patch.object(correction, '_publication_bundle', killed), 'preparation': patch.object(correction, '_import_base', killed)}[where]
+        with self.boot('first'), target, self.assertRaises(Killed):self.work()
+        self.restart()
+
+    def boot(self, name, left=False):
+        """The machine's current start as the kernel tells it, and what the container engine answers."""
+        from contextlib import contextmanager
+        @contextmanager
+        def running():
+            engine = {'side_effect': left} if isinstance(left, Exception) else {'return_value': left}
+            with patch('kikiops.store.boot_id', return_value=name), patch('kikiops.correction.boot_id', return_value=name), patch('kikiops.local_validation.boot_id', return_value=name), \
+                    patch('kikiops.host_security.boot_id', return_value=name), patch('kikiops.local_validation.containers_left', **engine):yield
+        return running()
 
     def observed(self):
         from kikiops.autopilot import observe_candidate
@@ -473,7 +505,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
             real(task, report)
             self.q.db.execute("UPDATE tasks SET updated=updated+3600 WHERE id=? AND json_extract(payload,'$.correction') IS NOT NULL", (task,))
         with patch.object(self.q, 'finish_local_validation', side_effect=finish):self.work()
-        self.assertEqual((self.q.local_usage_count(), self.base_runs()), (3, [[('style', 'failed')]]));self.assertIn('fails its own checks', self.log()[0])
+        self.assertEqual((self.q.local_usage_count(), self.base_runs()), (3, [[('style', 'failed')]]));self.assertTrue(any('fails its own checks' in t for t in self.log()))
 
     def cannot_ask(self):
         """The base's checks cannot be run at all, as when no container starts."""
@@ -487,14 +519,14 @@ class AutonomyTests(Fixture, unittest.TestCase):
         return {k: v for k, v in autonomy._known(self.q, self.project).items() if k in ('answered', 'failing')}
 
     def test_a_passing_problem_with_the_checks_never_costs_or_strands_a_fix(self):
-        flag = self.slow_check();self.work();self.assertEqual(self.base_runs(), [[('slow', 'failed')]]);self.assertIn('The main branch fails its own checks (slow)', self.log()[0]);self.assertIn('a push that fixes them is needed', self.log()[0])
-        before = self.log(), self.calls[:];self.set_rules(max_open_fixes=3, areas=['src', 'lib'])
-        # One look at the base a day, no agent run and no new line, although there is work and room for it.
-        for _ in range(3):
+        flag = self.slow_check();self.work();self.assertEqual(self.base_runs(), [[('slow', 'failed')]]);self.assertTrue(any('The main branch fails its own checks (slow), without any change from KikiOps. KikiOps repairs that first.' in t for t in self.log()))
+        ordinary = lambda:([t for t in self.log() if 'ranch fails slow' not in t], [c for c in self.calls if c != 'repair']);before = ordinary();self.set_rules(max_open_fixes=3, areas=['src', 'lib'])
+        # One look at the base and one repair a day, but no other agent run, although there is work and room for it.
+        for day in range(3):
             self.next_day();self.found = [candidate(title='More', severity='P0')];runs = self.q.local_usage_count()
             for _ in range(2):self.work()
-            self.assertEqual((self.q.local_usage_count(), (self.log(), self.calls)), (runs+1, before))
-        flag.unlink();self.work();self.assertEqual((self.log(), self.calls), before)
+            self.assertEqual((self.q.local_usage_count(), ordinary(), self.calls.count('repair')), (runs+1, before, day+2))
+        flag.unlink();self.work();self.assertEqual(ordinary(), before)
         self.next_day();self.work();self.assertEqual(sum('main branch passes the checks it failed before, so work goes on' in t for t in self.log()), 1)
         self.assertEqual([self.calls.count(k) for k in ('discovery', 'author', 'review')], [2, 1, 1]);self.assertIsNotNone(self.publish())
         self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
@@ -515,7 +547,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
         flag = self.slow_check();self.work();calls = self.calls[:];self.git('commit', '-qm', 'Unrelated', '--allow-empty');real = self.cannot_ask()
         for _ in range(3):self.next_day();self.work()
         self.assertEqual((sum('could not be run on its newest code' in t for t in self.log()), self.calls), (1, calls))
-        self.run_task = real;self.next_day();self.work();self.assertIn('needed', self.log()[0]);flag.unlink();self.next_day();self.work();self.assertGreater(len(self.calls), len(calls))
+        self.run_task = real;self.next_day();self.work();self.assertTrue(any('KikiOps repairs that first' in t for t in self.log()));flag.unlink();calls = self.calls[:];self.next_day();self.work();self.assertGreater(len(self.calls), len(calls))
 
     def test_a_waiting_fix_never_blocks_work_once_the_base_passes_even_if_it_was_moved_by_hand(self):
         self.style_check(broken=True);self.work();self.assertEqual(self.findings()[0]['status'], 'fixing')
@@ -601,6 +633,203 @@ class AutonomyTests(Fixture, unittest.TestCase):
         report = json.loads(self.q.db.execute('SELECT result FROM tasks WHERE id=?', (task,)).fetchone()[0]);report['local_validation']['checks'].pop()
         self.q.db.execute('UPDATE tasks SET result=? WHERE id=?', (json.dumps(report), task));self.work();self.assertIsNone(self.publish());self.assertEqual(self.findings()[0]['status'], 'open')
 
+    def exported(self):
+        """How often one request of the host reads the whole prepared copy again."""
+        author = self.q.db.execute('SELECT author_task FROM correction_publications').fetchone()[0];real = correction._git;reads = []
+        def git(root, *args, **options):
+            if args[0] == 'fsck':reads.append(root)
+            return real(root, *args, **options)
+        with patch.object(correction, '_git', side_effect=git):bundle = correction.publication_export(self.q, self.cfg, author, local=self.local)['bundle']
+        return len(reads), bundle
+
+    def test_each_publication_reads_the_whole_copy_once_before_its_first_write(self):
+        with patch.object(correction, 'SETTLED_SECONDS', 0):
+            self.work();first = [self.exported() for _ in range(5)];self.assertEqual([n for n, _ in first], [1, 0, 0, 0, 0]);self.assertTrue(all(b == first[0][1] for _, b in first))
+            # Much later, for example after the host was away, it starts with a full read again.
+            with patch.object(correction, 'FULL_CHECK_SECONDS', 0):self.assertEqual(self.exported()[0], 1)
+            self.assertEqual(self.exported()[0], 0)
+
+    def test_a_copy_changed_between_two_writes_stops_the_publication(self):
+        with patch.object(correction, 'SETTLED_SECONDS', 0):
+            self.work();self.assertEqual([self.exported()[0] for _ in range(2)], [1, 0]);digest_ = self.outbox()['correction']['preparation_digest']
+            self.git('hash-object', '-w', '--stdin', cwd=self.q.state/'corrections'/digest_/'objects.git', data=b'foreign\n')
+            with self.assertRaises(ValueError):self.exported()
+            self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0], 'blocked')
+
+    def test_a_withdrawn_review_or_changed_plan_stops_a_publication_whose_copy_is_remembered(self):
+        for change in (lambda:self.write_plan(cache_hours=23), lambda:self.q.db.execute("DELETE FROM executions WHERE task_id IN (SELECT id FROM tasks WHERE role='reviewer')")):
+            with patch.object(correction, 'SETTLED_SECONDS', 0):
+                self.setUp();self.work();self.assertEqual([self.exported()[0] for _ in range(2)], [1, 0]);change()
+                with self.assertRaises(ValueError):self.exported()
+
+    def test_a_repair_that_does_not_work_is_given_up_after_two_attempts_and_tried_again_later(self):
+        self.style_check(broken=True);self.repair = {'style.txt': 'still BROKEN\n'};self.work();ticket = self.tickets()[0]
+        self.assertEqual((ticket['status'], ticket['attempts'], self.calls.count('repair')), ('dropped', 2, 2));self.assertIn('still fail with this repair: style', ticket['note'])
+        self.assertTrue(any(t.startswith('Gave up on: The main branch fails style') for t in self.log()));self.work();self.work();self.assertEqual((len(self.tickets()), self.calls.count('repair')), (1, 2))
+        self.next_day();self.work();self.assertEqual((len(self.tickets()), self.calls.count('repair')), (2, 4))
+        self.git('commit', '-qm', 'Unrelated', '--allow-empty');self.repair = {'style.txt': 'fine\n'};self.work();self.assertEqual([t['status'] for t in self.tickets()], ['dropped', 'dropped', 'fixing'])
+        self.assertEqual([(f['status'], f['attempts']) for f in self.findings()][0][1], 0)
+
+    def test_a_repair_stays_within_its_areas_and_away_from_protected_files(self):
+        for path, status in (('core.py', 'dropped'), ('.github/workflows/ci.yml', 'dropped'), ('pubspec.lock', 'dropped'), ('missing.txt', 'dropped')):
+            with self.subTest(path=path):self.setUp();self.style_check(broken=True);self.repair = {path: 'x\n'};self.work();self.assertEqual(self.tickets()[0]['status'], status);self.assertEqual(self.calls.count('review'), 1)
+        self.setUp();(self.repo/'src').mkdir();(self.repo/'src/prices.txt').write_text('one\n');self.set_rules(owner_paths=['src/prices.txt']);self.style_check(broken=True);self.repair = {'style.txt': 'fine\n', 'src/prices.txt': 'two\n'};self.work();self.assertNotIn('src/prices.txt', self.tickets()[0]['data']['paths']);self.assertEqual(self.tickets()[0]['status'], 'owner');self.assertIsNone(self.publish())
+        autonomy.decide(self.q, self.project, self.tickets()[0]['id'], True);self.work();self.assertEqual(self.tickets()[0]['status'], 'fixing');self.assertIsNotNone(self.publish())
+
+    def test_a_repair_can_never_empty_a_file(self):
+        for text in ('', '\n', ' \n\t\n'):
+            with self.subTest(text=text):self.setUp();self.style_check(broken=True);self.repair = {'style.txt': text};self.work();self.assertEqual((self.tickets()[0]['status'], self.calls.count('review')), ('dropped', 1))
+
+    def test_a_failure_that_vanished_is_asked_about_on_the_current_base_only(self):
+        flag = self.slow_check();self.set_rules(areas=['core.py']);self.work()
+        for _ in range(2):self.git('commit', '-qm', 'Unrelated', '--allow-empty');self.next_day();self.work()
+        self.git('commit', '-qm', 'Last', '--allow-empty');self.next_day();self.repair = {'core.py': 'value = 1\n# repaired\n'};real = self.run_task;asked = []
+        def run(task):
+            payload = json.loads(task['payload'])
+            if payload.get('correction', {}).get('regression_paths') == []:flag.unlink(missing_ok=True)
+            if payload['candidate'] == payload['base']:asked.append(payload['base'])
+            return real(task)
+        self.run_task = run;self.work();self.assertEqual(set(asked), {self.git('rev-parse', 'HEAD')})
+
+    def test_a_repair_waits_while_a_person_edits_the_failing_file(self):
+        self.style_check(broken=True);self.repair = {'style.txt': 'fine\n'};autonomy.set_editing(self.q, self.project, ['style.txt']);self.work()
+        self.assertEqual((self.tickets()[0]['status'], self.calls.count('repair')), ('open', 0));autonomy.set_editing(self.q, self.project, []);self.work();self.assertEqual(self.tickets()[0]['status'], 'fixing')
+
+    def test_one_failure_gets_at_most_three_tickets_a_day_however_often_new_code_arrives(self):
+        self.style_check(broken=True)
+        for _ in range(5):self.work();self.git('commit', '-qm', 'Unrelated', '--allow-empty')
+        self.work();self.assertEqual(len(self.tickets()), 3);self.next_day();self.work();self.assertEqual(len(self.tickets()), 4)
+
+    def test_a_fix_is_proven_by_the_test_files_it_changed(self):
+        script = "import json, runpy, sys\nfor name in json.loads(sys.argv[1]):\n    if name.startswith('test_'): runpy.run_path(name)"
+        self.write_plan(checks=[{'name': 'changed-tests', 'argv': [sys.executable, '-c', script, '{changed_paths}'], 'timeout_seconds': 10, 'paths': []},
+                                {'name': 'other', 'argv': [sys.executable, '-c', 'pass'], 'timeout_seconds': 10, 'paths': []}], quick_checks=['changed-tests'])
+        self.work();plan = self.outbox();self.assertEqual(plan['correction']['regression_check'], 'changed-tests');self.assertIsNotNone(self.publish());self.observed();self.work()
+        given = sorted(json.dumps(json.loads(p.read_text())['changed_paths']) for p in (self.q.state/'validation').glob('*.json') if json.loads(p.read_text()).get('check') == 'changed-tests')
+        self.assertEqual(given, ['["core.py", "test_core.py"]']*2+['["test_core.py"]']);self.assertEqual(self.calls.count('final'), 1)
+        for prompt in self.prompts[2:]:self.assertIn('These cover only the test files a change touches, and pass if it touches none: changed-tests.', prompt)
+
+    def formatter(self, script):
+        self.write_plan(format={'argv': [sys.executable, '-c', script, '{changed_paths}'], 'timeout_seconds': 10});self.fix = {**FIX, 'core.py': 'value   =   2\n'}
+        with patch('kikiops.local_validation.LocalDocker', corrections.FixtureExecutor):self.work()
+
+    def test_the_patch_is_formatted_before_anyone_reviews_it(self):
+        self.formatter("import json, re, sys\nprint('Formatted 2 files')\nprint(json.dumps({n: re.sub(' +', ' ', open(n).read()) for n in json.loads(sys.argv[1])}))")
+        self.assertIn('+value = 2', self.prompts[2]);self.assertNotIn('value   =', self.prompts[2]);self.assertEqual({f['path']: f['replacement'] for f in self.outbox()['files']}['core.py'], 'value = 2\n')
+        self.assertIsNotNone(self.publish());self.assertEqual(list((self.q.state/'validation').glob('active*.json')), [])
+
+    def test_a_formatter_can_only_change_what_the_fix_changed_and_never_fails_it(self):
+        for script in ("import json; print(json.dumps({'core.py': 'value = 2\\n', 'style.txt': 'x\\n'}))", "print('no answer')", "print('[]')", "import sys; sys.exit(1)", "import json; print(json.dumps({'core.py': 5}))",
+                       "import json; print(json.dumps({'core.py': 'x'*40000+'\\n'}))", "import json; print(json.dumps({'core.py': ''}))"):
+            with self.subTest(script=script):self.setUp();self.formatter(script);self.assertEqual({f['path']: f['replacement'] for f in self.outbox()['files']}['core.py'], 'value   =   2\n');self.assertIsNotNone(self.publish())
+
+    def test_a_refused_repair_tells_the_next_attempt_why(self):
+        self.style_check(broken=True);self.repair = {'style.txt': 'fine\n'};real = self.answer
+        def answer(keys):
+            report = real(keys)
+            return {**report, 'verdict': 'send_back', 'findings': ['It skips a test']} if self.calls[-1] == 'review' and self.calls.count('repair') else report
+        self.answer = answer;self.work();self.assertEqual((self.tickets()[0]['status'], self.tickets()[0]['attempts']), ('dropped', 2))
+        self.assertIn('It skips a test', [p for p in self.prompts if 'You are a patch proposal analyst' in p][-1])
+
+    def test_a_failure_that_vanished_costs_no_attempt_and_closes_the_ticket(self):
+        flag = self.slow_check();self.repair = {'core.py': 'value = 1\n# repaired\n'};self.set_rules(areas=['core.py']);real = self.run_task
+        def run(task):
+            if json.loads(task['payload']).get('correction', {}).get('regression_paths') == []:flag.unlink(missing_ok=True)
+            return real(task)
+        self.run_task = run;self.work();ticket = self.tickets()[0];self.assertEqual((ticket['status'], ticket['attempts'], len(self.tickets())), ('dropped', 0, 1))
+        self.assertIsNotNone(self.publish());self.assertEqual([f['attempts'] for f in self.findings()], [0])
+
+    def test_there_is_one_ticket_for_what_fails_now(self):
+        from kikiops.validation_queue import enqueue_validation
+        self.slow_check();self.style_check(broken=True);self.set_rules(enabled=False);head = self.git('rev-parse', 'HEAD')
+        enqueue_validation(self.q, self.cfg, 'fixture', head, head, digest(self.plan), checks=['slow']);self.work();self.set_rules(enabled=True);self.repair = {'style.txt': 'BROKEN more\n'}
+        self.work();self.assertEqual([t['data']['checks'] for t in self.tickets()], [['slow']]);live = lambda:[t['data']['checks'] for t in self.tickets() if t['status'] in ('open', 'fixing')]
+        enqueue_validation(self.q, self.cfg, 'fixture', head, head, digest(self.plan), checks=['style']);self.work();self.assertEqual(self.tickets()[-1]['data']['checks'], ['slow', 'style']);self.assertLessEqual(len(live()), 1)
+
+    def test_filing_and_starting_a_repair_survives_a_crash(self):
+        for text in ('New ticket', 'Started fixing: The main branch fails'):
+            for late in (False, True):
+                with self.subTest(text=text, late=late):
+                    self.setUp();self.style_check(broken=True);self.repair = {'style.txt': 'fine\n'};real = autonomy.record
+                    def crash(queue, project, said, **options):
+                        if late:real(queue, project, said, **options)
+                        if said.startswith(text):raise KeyboardInterrupt
+                    with patch.object(autonomy, 'record', crash), self.assertRaises(KeyboardInterrupt):self.work()
+                    self.restart();self.work();self.assertEqual([(t['status'], t['attempts']) for t in self.tickets()], [('fixing', 0)]);self.assertEqual(self.calls.count('repair'), 1);self.assertIsNotNone(self.publish())
+
+    def nightly(self, broken):
+        """The style check only runs at night, on the base."""
+        self.style_check(broken);self.write_plan(nightly_checks=['style']);self.set_rules(nightly_start='01:00')
+
+    def test_nightly_checks_run_once_a_night_on_the_base_and_never_for_a_fix(self):
+        self.nightly(broken=False);self.work();self.work();self.publish();self.observed();self.work()
+        self.assertEqual([names for kind, names in self.ran() if kind != 'base'], [['regression']]*3);self.assertEqual(self.base_runs(), [[('style', 'passed')]]);runs = self.q.local_usage_count()
+        self.assertEqual(self.calls.count('final'), 1);self.q.control('nightly:fixture', '0');self.work();self.assertEqual(self.q.local_usage_count(), runs+1);self.assertEqual(self.tickets(), [])
+        for prompt in self.prompts[2:]:self.assertIn('These run once a night on the base branch, not on a change unless it repairs them: style.', prompt)
+
+    def test_a_failed_nightly_check_is_repaired_and_the_repair_must_pass_it(self):
+        self.nightly(broken=True);self.repair = {'style.txt': 'fine\n'};self.work();self.assertEqual(self.tickets()[0]['data']['checks'], ['style']);self.publish();self.observed();self.work()
+        self.assertEqual(self.ran()[-1], ('merge', ['regression', 'style']));self.assertEqual(self.outbox()['repairs'], ['style'])
+
+    def test_nightly_checks_are_a_real_part_of_the_plan_and_never_all_of_it(self):
+        self.style_check(broken=False);plan = lambda **changes:validate_plan({**self.plan, **changes}, self.project);self.assertEqual(plan(nightly_checks=['style'])['nightly_checks'], ['style'])
+        for bad in ({'nightly_checks': []}, {'nightly_checks': ['other']}, {'nightly_checks': ['style', 'style']}, {'nightly_checks': ['style', 'regression']}, {'nightly_checks': None}, {'nightly_checks': ['style'], 'quick_checks': ['style']}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):plan(**bad)
+        for bad in ('25:00', '1:00', None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):self.set_rules(nightly_start=bad);autonomy.policy(self.project)
+
+    def test_a_restart_of_the_machine_in_any_step_heals_by_itself(self):
+        for where in ('agent', 'check', 'inspection', 'preparation'):
+            with self.subTest(where=where):
+                self.setUp();self.crash(where)
+                with self.boot('second'):self.work();self.assertIsNotNone(self.publish())
+                self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)]);self.assertEqual(self.q.control('recovery_pending') or '0', '0')
+                self.assertEqual(list((self.q.state/'validation').glob('active*.json')), []);self.assertEqual(any('The machine restarted' in t for t in self.log()), where != 'preparation')
+
+    def test_an_interrupted_step_still_waits_for_a_person_unless_the_restart_is_proven(self):
+        for name, left in (('first', False), ('', False), ('second', True), ('second', ValueError('No engine'))):
+            for where in ('agent', 'check', 'inspection'):
+                with self.subTest(name=name, left=left, where=where):
+                    self.setUp();self.crash(where);calls = self.calls[:]
+                    with self.boot(name, left):self.work();self.work()
+                    self.assertEqual((self.q.control('paused'), self.q.control('recovery_pending'), self.calls), ('1', '1', calls));self.assertEqual(bool(list((self.q.state/'validation').glob('active*.json'))), where == 'check')
+        # Later the restart is proven after all. A person's own pause still stays.
+        self.setUp();self.crash('check')
+        with self.boot('first'):self.work()
+        self.q.pause('By hand', operator=True)
+        with self.boot('second'):self.work();self.assertEqual(self.q.control('paused'), '1');self.q.control('operator_paused', '0');self.work();self.assertIsNotNone(self.publish())
+
+    def uncertain(self, name='first'):
+        """The engine cannot confirm that one container is gone."""
+        real = corrections.FixtureExecutor.run
+        def run(*args, **options):return {**real(*args, **options), 'status': 'blocked', 'cleanup_confirmed': False}
+        with self.boot(name), patch.object(corrections.FixtureExecutor, 'run', run):self.work()
+
+    def test_an_unconfirmed_container_pauses_at_once_and_heals_after_a_restart(self):
+        self.uncertain();self.assertEqual((self.q.control('paused'), self.q.control('recovery_pending')), ('1', '1'));state = lambda:[(f['status'], f['attempts'], f['restarts']) for f in self.findings()]
+        self.assertEqual(state(), [('fixing', 0, 0)]);self.assertEqual(len(list((self.q.state/'validation').glob('active*.json'))), 1)
+        with self.boot('first'):self.next_day();self.work();self.assertEqual((state(), self.q.control('paused')), ([('fixing', 0, 0)], '1'))
+        with self.boot('second'):self.work()
+        self.assertEqual(self.q.control('paused'), '0');self.assertEqual(list((self.q.state/'validation').glob('active*.json')), [])
+
+    def test_a_marker_without_a_pause_is_cleared_after_a_restart_only(self):
+        for name, cleared in (('first', False), ('', False), ('second', True)):
+            with self.subTest(name=name):
+                self.setUp();self.uncertain();self.q.resume(acknowledge_recovery=True);self.restart()
+                with self.boot(name):self.work()
+                self.assertEqual((list((self.q.state/'validation').glob('active*.json')) == [], self.q.control('paused') == '0'), (cleared, cleared))
+
+    def test_other_work_after_a_restart_does_not_hide_when_a_check_was_interrupted(self):
+        self.crash('check')
+        with self.boot('second'):
+            # The host asks for another fix's export before the session starts.
+            with self.assertRaises(ValueError):correction.publication_export(self.q, self.cfg, 1)
+            correction._publication_state(self.q, 1, 'inspecting', {});self.work();self.assertEqual(self.q.control('paused'), '0');self.assertIsNotNone(self.publish())
+
+    def test_a_marker_from_before_boot_ids_were_kept_still_waits_for_a_person(self):
+        self.crash('check');marker = self.q.state/'validation'/'active.json';marker.write_text(json.dumps({k: v for k, v in json.loads(marker.read_text()).items() if k != 'boot'}))
+        with self.boot('second'):self.work();self.assertEqual(self.q.control('recovery_pending'), '1');self.assertTrue(marker.exists())
+
     def test_nothing_is_judged_or_published_while_someone_reruns_a_check(self):
         self.style_check(broken=True);self.work();get = lambda:json.loads(self.q.db.execute('SELECT result FROM correction_continuations ORDER BY author_task DESC').fetchone()[0])
         asked = self.q.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.checks') IS NOT NULL").fetchone()[0]
@@ -636,7 +865,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
     def test_changed_checks_continue_a_fix_that_waits_for_the_base(self):
         self.style_check(broken=True);self.work();self.assertIsNone(self.publish());self.write_plan(checks=self.plan['checks'][:1]);self.work();row = self.findings()[0]
         self.assertEqual((row['status'], row['attempts'], row['restarts']), ('fixing', 0, 0));self.assertTrue(any('checks were changed, so this fix is being checked again' in t for t in self.log()))
-        self.assertIsNotNone(self.publish());self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+        self.assertIsNotNone(self.publish());self.assertEqual(self.calls, ['discovery', 'author', 'review', 'repair']);self.assertEqual({t['status'] for t in self.tickets()}, {'dropped'})
 
     def test_the_log_says_why_a_fix_could_not_be_prepared(self):
         import os

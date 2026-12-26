@@ -40,6 +40,33 @@ def ingest(queue,config,blocked=None):
             queue.control(control_key,"blocked")
     return count,blocked
 
+def markers_left(queue):
+    return any((queue.state/"validation").glob("active*.json"))
+
+def heal_after_restart(queue, config):
+    """Continue without a person if the whole machine restarted since the interrupted step.
+
+    No process survives that, and the engine must confirm it for containers. Controller lock required.
+    On the same or an unknown boot, or without a clear answer, the pause stays.
+    """
+    from .autonomy import record
+    from .host_security import boot_id
+    from .local_validation import containers_left,markers_of_earlier_boot
+    from .validation_queue import project_plan
+    pending=queue.control("recovery_pending")=="1"
+    if queue.control("operator_paused")=="1" or not pending and not markers_left(queue):return False
+    now=boot_id();boots=json.loads(queue.control("recovery_boots") or '[""]') if pending else []
+    if not now or any(not boot or boot==now for boot in boots):return False
+    try:
+        markers=markers_of_earlier_boot(config.state)
+        if markers is None or any(containers_left(project_plan(config,p)) for p in config.projects.values() if p.validation_plan):return False
+    except (ValueError,OSError,RuntimeError,AttributeError,subprocess.SubprocessError):return False
+    for path in markers:path.unlink()
+    if pending:queue.resume(acknowledge_recovery=True)
+    for project in config.projects.values():
+        if project.autonomy_policy:record(queue,project.name,"The machine restarted in the middle of a step. Nothing of it is still running, so KikiOps went on by itself.")
+    return True
+
 def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False,
           local_runner=None,local_only=False):
     """Dispatch independent ready tasks; background mode uses the durable rolling allowance."""
@@ -58,6 +85,7 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
         from .correction import recover_continuations,remove_old_copies
         recover_continuations(queue,config)
         queue.recover()
+        heal_after_restart(queue,config)
         # Before any new copy is made, so the space of the old ones is free.
         if local_limit is not None and (live or local_only):remove_old_copies(queue,config)
         if live and queue.control("paused")!="1":
@@ -66,6 +94,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
         queue.heartbeat("starting")
         try:
             while background or processed<config.max_jobs:
+                # Between two steps nothing of ours runs, so a marker means that a container may still be there.
+                if local_limit is not None and queue.control("paused")!="1" and markers_left(queue):
+                    queue.pause("Container cleanup requires verification",recovery=True)
                 if queue.control("paused")=="1":
                     return stop("paused")
                 if intake and time.monotonic() >= next_sync:

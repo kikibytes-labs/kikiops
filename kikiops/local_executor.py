@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import subprocess
 import threading
+import time
 
 from .config import MAX_SNAPSHOT_FILES
 from .host_security import private_metadata, storage_preflight
@@ -29,7 +30,26 @@ HISTORY_NAME=".kikiops-history.pack"
 SHA256=re.compile(r"^[0-9a-f]{64}$")
 
 
+class Stopped(Exception):
+    """Another check of the same run was interrupted, so this one ends too."""
+
+
+def _finish(process, timeout, stop):
+    """Wait for the exit code. Checks that run side by side also listen for a stop."""
+    if stop is None:return process.wait(timeout=timeout)
+    deadline=time.monotonic()+timeout
+    while True:
+        if stop.is_set():raise Stopped()
+        remaining=deadline-time.monotonic()
+        try:return process.wait(timeout=max(0,min(remaining,0.2)))
+        except subprocess.TimeoutExpired:
+            if remaining<=0:raise
+
+
 class LocalDocker:
+    # Each archive may hold a whole history, so only one at a time is measured and written.
+    packing=threading.Lock()
+
     def __init__(self, plan, private_root):
         self.plan=plan
         self.root=private_root
@@ -273,7 +293,7 @@ class LocalDocker:
             '[ "$tmp_mounts" = 1 ] && [ "$workspace_mounts" = 1 ] || exit 125; ')
 
     def command(self, name, source, check, *, index=None):
-        limits=self.plan["resources"]
+        limits=check.get("resources",self.plan["resources"])
         executable=self.plan.get("workspace_exec") is True
         execution="exec" if executable else "noexec"
         temp="/workspace/.kikiops-test-tmp" if executable else "/tmp"
@@ -316,13 +336,16 @@ class LocalDocker:
         removed=self.cleanup(name)
         return stopped and removed
 
-    def run(self, source, check, *, name, index=None):
-        tail=bytearray();p=None;starting=False
+    def run(self, source, check, *, name, index=None, stop=None):
+        tail=bytearray();p=None;starting=False;keep=check.get("output_bytes",TAIL_BYTES)
         try:
             # A private regular file avoids blocking controller writes to a pipe
             # before the process timeout begins. Docker owns the inherited fd.
             with tempfile.TemporaryFile(dir=self.root) as archive:
-                self._archive(source,archive,index=index)
+                with self.packing:
+                    if stop is not None and stop.is_set():raise Stopped()
+                    self._archive(source,archive,index=index)
+                if stop is not None and stop.is_set():raise Stopped()
                 starting=True
                 p=subprocess.Popen(self.command(name,source,check,index=index),env=self.env,stdin=archive,
                                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
@@ -342,10 +365,10 @@ class LocalDocker:
                     chunk=p.stdout.read(8192)
                     if not chunk:break
                     tail.extend(chunk)
-                    if len(tail)>TAIL_BYTES:del tail[:-TAIL_BYTES]
+                    if len(tail)>keep:del tail[:-keep]
         thread=threading.Thread(target=drain,daemon=True);thread.start()
         try:
-            code=p.wait(timeout=check["timeout_seconds"])
+            code=_finish(p,check["timeout_seconds"],stop)
         except BaseException as exc:
             cleaned=self._stop(p,name)
             thread.join(timeout=2)

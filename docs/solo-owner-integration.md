@@ -20,8 +20,11 @@ same verified tree. Full textual diff generation ignores binary attributes so
 removed code remains visible to the reviewer. Changed workflow configuration
 requires a renewed private spending-policy review.
 
+The merge commit carries the pull request's title, cleaned, and `[skip ci]`.
+
 Every check in the approved local plan must have a current full candidate pass.
-The plan's `quick_checks` only decide what runs before the pull request.
+The plan's `quick_checks` only decide what runs before the pull request. Its
+`nightly_checks` run on the base instead and are required only from a repair of them.
 A partial plan is not a substitute for the repository's applicable checks; the
 operator must include platform, history, security and external evidence gates, and
 list the ones it cannot run as `known_gaps`. Those are shown to the reviewers as

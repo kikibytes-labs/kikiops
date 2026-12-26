@@ -161,7 +161,7 @@ def candidate_evidence(queue,config,project,policy,plan,author_task,*,pr,head,ba
             raise ValueError('Defect policy or original evidence changed')
     elif 'defect' in manifest:raise ValueError('Proposal kind changed')
     patch=proposal.load_verified(config.state,manifest,project.name)
-    originals=proposal.read_scoped(project,base,manifest['paths'],git)
+    originals=proposal.read_scoped(project,base,sorted(manifest['originals']),git)
     if {p:proposal.digest(v.encode()) for p,v in originals.items()}!=manifest['originals']:
         raise ValueError('Proposal originals changed')
     replacements=materialize_replacements(originals,patch)
@@ -176,8 +176,10 @@ def candidate_evidence(queue,config,project,policy,plan,author_task,*,pr,head,ba
         raise ValueError('Workflow configuration changed; renewed spending review required')
     full_diff=git(project.path,'diff','--text','--no-ext-diff','--no-textconv','--no-color',base,candidate,'--')
     if not full_diff or len(full_diff)>200_000:raise ValueError('Full candidate diff exceeds review bounds')
+    from .validation_queue import correction_checks
+    checks=correction_checks(plan,payload.get('defect'),full=True)
     report=compact((evidence_reader or run_local)(project,config.state,plan,candidate,base,
-                   evidence_only=True,execute=False,targeted=False),plan,project,candidate,base,evidence_only=True)
+                   evidence_only=True,execute=False,targeted=False,**({'checks':checks} if checks else {})),plan,project,candidate,base,evidence_only=True)
     if report['status']!='full_passed' or report['includes_supplied_base'] is not True:
         raise ValueError('Full current candidate validation required')
     binding={'repository':project.repository,'pr':pr,'head':head,'base':base,'candidate':candidate,

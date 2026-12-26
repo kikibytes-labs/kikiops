@@ -9,6 +9,15 @@ import os
 SHA = re.compile(r"^[0-9a-f]{40}$")
 FIELDS = "number,title,url,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,author,mergeable,reviewDecision,statusCheckRollup"
 
+class Unreachable(RuntimeError):
+    """No answer from GitHub itself, so nothing is known about the request."""
+
+
+def request_failed(message,error=b""):
+    """GitHub's own refusals name an HTTP 4xx status. Anything else may be the connection."""
+    return RuntimeError(message) if re.search(rb"HTTP 4\d\d",error or b"") else Unreachable(message)
+
+
 class IntakeError(RuntimeError):
     def __init__(self,message,*,quota=False):
         super().__init__(message)

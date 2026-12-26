@@ -108,6 +108,85 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.assertEqual(self.ran(), [('fix', ['regression']), ('fix', ['regression']), ('merge', ['regression', 'style'])])
         self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work();self.assertEqual(self.findings()[0]['status'], 'merged')
 
+    def test_a_fix_merges_when_its_checks_run_side_by_side(self):
+        self.style_check(broken=False);self.full_run(parallel={'checks': 2, 'cpus': 2, 'memory_mb': 1024});self.work();self.assertEqual(self.ran()[-1], ('merge', ['regression', 'style']))
+        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work();self.assertEqual(self.findings()[0]['status'], 'merged')
+
+    def land(self, number):
+        """Everything between a finished red/green proof and the merged code reaching the VM."""
+        self.publish(number);self.closable();self.assertTrue(autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW));self.work()
+        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work()
+        if not hasattr(self, 'upstream'):self.commit()
+        self.remote('update-ref', 'refs/heads/landed', self.candidate);self.git('fetch', '-q', str(self.remote_repo), 'landed', cwd=self.upstream)
+        self.git('reset', '-q', '--hard', 'FETCH_HEAD', cwd=self.upstream);self.remote_base = self.candidate;self.assertTrue(self.sync())
+
+    def test_a_broken_base_is_repaired_first_and_then_the_waiting_fix_merges(self):
+        self.style_check(broken=True);self.repair = {'style.txt': 'fine\n'};self.work();ticket = self.tickets()[0]
+        self.assertEqual((ticket['title'], ticket['severity'], ticket['status'], ticket['data']['checks']), ('The main branch fails style', 'P0', 'fixing', ['style']))
+        self.assertIn('style.txt', ticket['data']['evidence']['observed']);self.assertIn('style.txt', ticket['data']['paths'])
+        self.assertEqual([self.calls.count(k) for k in ('author', 'repair', 'review')], [1, 1, 2]);repair = [p for p in self.prompts if 'Never delete, empty, skip or weaken a test' in p];self.assertEqual(len(repair), 2)
+        self.land(20);self.assertEqual(self.tickets()[0]['status'], 'merged');self.assertIn('Never delete, empty, skip or weaken a test', self.prompts[-1])
+        self.assertIn('The main branch failed style before and passes now', '\n'.join(self.log()));self.work();self.finish();self.work()
+        self.assertEqual([f['status'] for f in self.findings()], ['merged']);self.assertEqual([self.calls.count(k) for k in ('author', 'repair', 'final')], [1, 1, 2]);self.assertEqual(len(self.tickets()), 1)
+
+    def test_a_waiting_fix_with_the_same_files_never_blocks_a_repair_and_returns_uncounted(self):
+        self.style_check(broken=True);self.originals = {**self.originals, 'style.txt': 'BROKEN\n'};self.found = [fixtures.candidate(paths=['core.py', 'test_core.py', 'style.txt'])]
+        self.repair = {'style.txt': 'fine\n'};self.work();self.assertEqual((self.findings()[0]['status'], self.tickets()[0]['status']), ('fixing', 'fixing'))
+        self.land(20);row = self.findings()[0];self.assertEqual((row['status'], row['attempts'], row['restarts']), ('open', 0, 0))
+        # The repair does not use up the day's one ordinary fix.
+        self.q.db.execute("UPDATE tasks SET created=created-200000 WHERE json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'");self.work()
+        self.assertEqual((self.findings()[0]['status'], self.calls.count('author')), ('fixing', 2))
+
+    def test_a_persons_push_that_repairs_the_base_closes_the_ticket(self):
+        for repair in ({}, {'style.txt': 'fine\n'}):
+            with self.subTest(repair=repair):
+                self.setUp();self.style_check(broken=True);self.repair = repair;self.work();self.assertEqual(self.tickets()[0]['status'], 'fixing' if repair else 'dropped')
+                if repair:self.publish(20);self.closable()
+                self.moved('style.txt');self.work();self.assertEqual({t['status'] for t in self.tickets()}, {'dropped'});self.assertEqual({t['attempts'] for t in self.tickets()}, {0 if repair else 1})
+                if repair:self.assertEqual(autonomy.abandoned(self.q, self.project)['pr'], 20);self.assertTrue(any('Closed the ticket' in t for t in self.log()))
+                self.finish();self.assertEqual(self.findings()[0]['status'], 'merged')
+
+    def test_newer_code_can_arrive_after_a_restart_of_the_machine(self):
+        self.crash('agent')
+        with self.boot('first'):self.work()
+        self.remote_base = self.commit()
+        with self.boot('first'), self.assertRaisesRegex(ValueError, 'must be inspected'):self.sync()
+        with self.boot('second'):self.assertTrue(self.sync());self.assertEqual(self.q.control('paused'), '0')
+
+    def test_only_reads_are_repeated_when_github_cannot_be_reached(self):
+        from kikiops.github import Unreachable
+        class Line:
+            """A connection that is down for the first few requests."""
+            def __init__(self, down, error=Unreachable('offline')):self.down, self.error, self.sent = down, error, []
+            def request(self, method, path, payload=None):
+                self.sent.append(method)
+                if len(self.sent) <= self.down:raise self.error
+                return {'path': path}
+        waits = [];line = Line(3);reads = autopilot.PatientReads(line, waits.append);self.assertEqual(reads.request('GET', 'x'), {'path': 'x'});self.assertEqual((len(line.sent), waits), (4, [5, 15, 30]))
+        for method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            line = Line(9)
+            with self.subTest(method=method), self.assertRaises(Unreachable):autopilot.PatientReads(line, self.fail).request(method, 'x', {})
+            self.assertEqual(line.sent, [method])
+        # About two minutes in all, not for every further read. One that works starts the count again.
+        waits = [];line = Line(7);reads = autopilot.PatientReads(line, waits.append)
+        for expected in (110, 110, 110):
+            with self.assertRaises(Unreachable):reads.request('GET', 'x')
+            self.assertEqual(sum(waits), expected)
+        reads.request('GET', 'x');line.down = 99
+        with self.assertRaises(Unreachable):reads.request('GET', 'x')
+        self.assertEqual(sum(waits), 220)
+        # An answer from GitHub is an answer.
+        with self.assertRaises(RuntimeError):autopilot.PatientReads(Line(1, RuntimeError('refused')), self.fail).request('GET', 'x')
+
+    def test_both_connections_tell_a_refusal_from_no_answer(self):
+        from kikiops.github import Unreachable
+        from kikiops.publisher import GhTransport
+        for transport in (GhMergeTransport(), GhTransport()):
+            for stderr, lost in ((b'gh: Not Found (HTTP 404)', False), (b'gh: Bad credentials (HTTP 401)', False), (b'error connecting to api.github.com', True), (b'gh: Server Error (HTTP 502)', True)):
+                with self.subTest(transport=type(transport).__name__, stderr=stderr), patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, b'', stderr)), self.assertRaises(RuntimeError) as raised:transport.request('GET', 'user')
+                self.assertEqual(isinstance(raised.exception, Unreachable), lost)
+            with patch('subprocess.run', side_effect=subprocess.TimeoutExpired('gh', 60)), self.assertRaises(Unreachable):transport.request('GET', 'user')
+
     def test_one_full_run_covers_a_whole_group(self):
         self.found = [fixtures.candidate(), fixtures.candidate(title='The value is also printed wrong')];self.style_check(broken=False);self.full_run();self.work()
         self.assertEqual([names for kind, names in self.ran() if kind == 'merge'], [['regression', 'style']])
@@ -370,17 +449,17 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         with patch.object(autonomy, '_track', return_value=False):self.work()
         self.moved();self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 1))
 
-    def test_a_base_that_fails_its_own_checks_holds_new_work_until_a_push_repairs_it(self):
+    def test_a_base_that_fails_its_own_checks_holds_other_work_until_it_passes(self):
         self.style_check(broken=True);self.work();self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
-        self.assertIn('The main branch fails its own checks (style)', self.log()[0]);self.assertEqual(self.base_runs(), [[('style', 'failed')]])
+        self.assertTrue(any('The main branch fails its own checks (style)' in t for t in self.log()));self.assertEqual(self.base_runs(), [[('style', 'failed')]])
         self.assertIsNone(bridge_request(self.q, self.cfg, self.project, {'action': 'next_publication'}))
         before = self.calls[:], self.q.local_usage_count(), self.log()
         for _ in range(3):self.work()
         self.assertEqual((self.calls, self.q.local_usage_count(), self.log()), before);self.set_rules(max_open_fixes=3, areas=[f'a{i}' for i in range(9)])
         for day in range(3):
-            # An unrelated push every day. The new code is asked, and nothing else happens.
+            # An unrelated push every day. The new code is asked and gets its own repair attempt, and nothing else happens.
             self.next_day();self.moved(f'n{day}.md');self.found = [fixtures.candidate(title='More', severity='P0')];self.work()
-            self.assertEqual((self.calls, sum('its own checks' in t for t in self.log()), [(f['status'], f['attempts']) for f in self.findings()]), (before[0], 1, [('fixing', 0)]))
+            self.assertEqual(([c for c in self.calls if c != 'repair'], self.calls.count('repair'), sum('its own checks' in t for t in self.log()), [(f['status'], f['attempts']) for f in self.findings()]), (['discovery', 'author', 'review'], day+2, 1, [('fixing', 0)]))
         self.next_day();self.moved('style.txt');self.work();self.assertEqual(sum('passes the checks it failed before' in t for t in self.log()), 1);self.assertEqual([self.calls.count(k) for k in ('discovery', 'author')], [2, 1])
         self.publish(13);self.assertEqual(self.base, self.git('rev-parse', 'refs/heads/main'))
 
@@ -401,12 +480,12 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
             return git(path, *args, **options)
         with patch('kikiops.correction._git', side_effect=crash), self.assertRaises(KeyboardInterrupt):self.sync()
         self.work();self.work();self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
-        self.assertIn('fails its own checks (style)', self.log()[0])
+        self.assertTrue(any('fails its own checks (style)' in t for t in self.log()))
 
     def test_an_answer_about_the_base_is_not_lost_when_the_session_ends_and_newer_code_arrives(self):
         self.style_check(broken=True);self.work(fixtures.replace(self.cfg, max_jobs=6));self.assertEqual(self.base_runs(), [[('style', 'failed')]]);self.assertFalse(any('fails its own' in t for t in self.log()))
         self.moved('a.md');self.send_back();self.next_day();self.q.resume();self.work()
-        self.assertEqual((len(self.base_runs()), self.calls.count('author'), self.calls.count('discovery')), (2, 1, 1));self.assertIn('fails its own checks (style)', self.log()[0])
+        self.assertEqual((len(self.base_runs()), self.calls.count('author'), self.calls.count('discovery')), (2, 1, 1));self.assertTrue(any('fails its own checks (style)' in t for t in self.log()))
 
     def test_newer_code_that_repairs_the_base_lets_ordinary_work_go_on_the_same_day(self):
         self.style_check(broken=True);self.work();self.send_back();self.moved('style.txt');self.next_day();self.set_rules(areas=['src', 'lib']);self.work()

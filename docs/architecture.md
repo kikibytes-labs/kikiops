@@ -148,13 +148,23 @@ carries a published correction through final validation, review and export.
 
 Inspection intent precedes every controller Git inspection. An interrupted
 inspection requires verified cleanup and the existing explicit recovery
-acknowledgment before rechecking its saved stage. A restart may reconcile a verified
+acknowledgment before rechecking its saved stage, unless the whole machine has provably
+restarted since. Then an incomplete copy is deleted and prepared again. Otherwise a restart may reconcile a verified
 completion receipt but never repeats incomplete preparation. Missing or invalid
 completion pauses all dispatch for cleanup inspection, even if local validation
 was disabled after interruption. Partial red/green admission reuses the exact
 existing task identities and does not revive failed, completed or retried jobs.
 The operator can withdraw the source proposal to revoke its continuation. The
 patch and reviews stay, but a later controller run deletes the prepared copy.
+
+The prepared copy holds the project's whole history, so reading it in full takes long.
+KikiOps does that once and then remembers the result, bound to the exact preparation,
+its receipt, and the identity, size, mode and change times of every file in the copy. Any
+difference, or a change within the last two seconds, means a full read. A publication never
+relies on an earlier one: the export the host requests before its first write to GitHub
+reads the whole copy again, and only the requests before its further writes within ten
+minutes may use that result. Approval, reviews, base, plan, environment and test receipts are
+read again every time.
 
 `validation_finished` means both local observations were recorded, not that the
 expected assertion caused a failure or that the correction passed. Findings and

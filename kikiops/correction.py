@@ -593,7 +593,7 @@ def publication_evidence(queue,config,author_task,regression_check,assertion_mar
     initial_evidence,_=_evidence(queue,config,project,author_task,approved['regression_paths'])
     prepared=inspect_candidates(queue,config,project,author_task,approved['regression_paths'],
         result['preparation_digest'],max_object_mb=approved['max_object_mb'])
-    plan=project_plan(config,project)
+    plan=project_plan(config,project);quick=plan.get('quick_checks')
     if regression_check not in {check['name'] for check in plan['checks']}:
         raise ValueError('Unknown approved regression check')
     observed={}
@@ -604,12 +604,15 @@ def publication_evidence(queue,config,author_task,regression_check,assertion_mar
         observed[variant]=compact(report,plan,project,payload['candidate'],payload['base'],evidence_only=False)
     candidate_project=replace(project,path=Path(prepared['path']))
     green=compact((local or validation.run_local)(candidate_project,config.state,plan,
-        prepared['correction_candidate'],prepared['base'],evidence_only=True),plan,candidate_project,
+        prepared['correction_candidate'],prepared['base'],evidence_only=True,checks=quick),plan,candidate_project,
         prepared['correction_candidate'],prepared['base'],evidence_only=True)
-    if (green['status']!='full_passed' or not green['includes_supplied_base']
-            or observed['correction']['status']!='full_passed'
+    # With quick checks this proves only those. The merge candidate still needs every check.
+    wanted='targeted_passed' if quick else 'full_passed'
+    if (green['status']!=wanted or not green['includes_supplied_base']
+            or observed['correction']['status']!=wanted
+            or quick and any([item['name'] for item in report['checks']]!=quick for report in (green,*observed.values()))
             or green['environment_digest']!=observed['correction']['environment_digest']):
-        raise ValueError('Full current correction validation required')
+        raise ValueError('Passed current correction validation required')
     red=observed['regression']
     failures=[item for item in red['checks'] if item['status']!='passed']
     if (len(failures)!=1 or failures[0]['name']!=regression_check or failures[0]['status']!='failed'
@@ -758,10 +761,12 @@ def _continuation_job(queue,config,approved,result,variant):
 
 def checks_running(queue,author_task):
     """Whether a check this fix is judged by is queued or running, for example because someone retried it."""
-    row=queue.db.execute("SELECT result FROM correction_continuations WHERE author_task=?",(author_task,)).fetchone()
-    result=json.loads(row["result"] or "{}") if row else {}
-    return any(queue.db.execute("SELECT 1 FROM tasks WHERE id=? AND status IN ('ready','running')",(result.get(name),)).fetchone()
-               for name in ("regression_task","correction_task","base_task"))
+    for table in ("continuations","integrations"):
+        row=queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?",(author_task,)).fetchone()
+        result=json.loads(row["result"] or "{}") if row else {}
+        if any(queue.db.execute("SELECT 1 FROM tasks WHERE id=? AND status IN ('ready','running')",(result.get(name),)).fetchone()
+               for name in ("regression_task","correction_task","validation_task","base_task")):return True
+    return False
 
 
 def recover_continuations(queue,config):
@@ -921,11 +926,11 @@ def _publication_state(queue,author_task,status,result):
         queue.event("correction_publication",status,author_task)
 
 
-def _publication_bundle(queue,config,approved,created_at,local,*,worded=True):
+def _publication_bundle(queue,config,approved,created_at,local,*,wording=None):
     from .publisher import prepare_correction_bundle,verify_bundle
     _current_publication(queue,config,approved)
     bundle=prepare_correction_bundle(queue,config,approved["author_task"],created_at,
-        regression_check=approved["regression_check"],assertion_marker=approved["assertion_marker"],local=local,worded=worded)
+        regression_check=approved["regression_check"],assertion_marker=approved["assertion_marker"],local=local,wording=wording)
     verify_bundle(bundle,bundle["plan_sha256"])
     _current_publication(queue,config,approved)
     if bundle["plan"]["workflow_tree_digest"]!=approved["workflow_tree_digest"]:
@@ -965,8 +970,11 @@ def publication_export(queue,config,author_task,*,local=None):
     if checks_running(queue,author_task):raise ValueError("Checks of this correction are running again")
     approved=json.loads(row["approval"]);result=json.loads(row["result"])
     _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"ready"})
+    from .publisher import WORDING
     try:
-        fresh=_publication_bundle(queue,config,approved,result["created_at"],local,worded="title" in result["bundle"]["plan"])
+        # The wording was fixed when the outbox was prepared, possibly by an older version.
+        wording={k:result["bundle"]["plan"][k] for k in WORDING if k in result["bundle"]["plan"]}
+        fresh=_publication_bundle(queue,config,approved,result["created_at"],local,wording=wording)
         if fresh!=result["bundle"]:raise ValueError("Publication evidence changed since outbox preparation")
     except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
         if isinstance(error,GitCleanupUnconfirmed):queue.pause("Publication inspection cleanup requires verification",recovery=True)

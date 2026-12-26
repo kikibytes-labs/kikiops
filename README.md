@@ -296,7 +296,7 @@ cp examples/validation.example.json ~/.config/kikiops/validation.local.json
 chmod 600 ~/.config/kikiops/validation.local.json
 ```
 
-Edit the example for the allowlisted project, actual test/lint/build commands, and existing trusted local Linux image ID. List checks this plan cannot run under the optional [`known_gaps`](docs/standing-autonomy.md#checks-that-did-not-run), so reviewers are told. Example commands are illustrative, not a claim that they cover your project. Set `BASE_SHA` and `CANDIDATE_SHA` to the full, already-present local Git commit IDs. Preview the default full plan:
+Edit the example for the allowlisted project, actual test/lint/build commands, and existing trusted local Linux image ID. List checks this plan cannot run under the optional [`known_gaps`](docs/standing-autonomy.md#checks-that-did-not-run), so reviewers are told. To run only some checks before a pull request, and all of them on the merge candidate, name them in [`quick_checks`](docs/standing-autonomy.md#quick-checks-before-the-pull-request). Example commands are illustrative, not a claim that they cover your project. Set `BASE_SHA` and `CANDIDATE_SHA` to the full, already-present local Git commit IDs. Preview the default full plan:
 
 ```sh
 python3 -m kikiops validate-local example \

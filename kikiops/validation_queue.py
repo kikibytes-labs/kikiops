@@ -125,7 +125,8 @@ def _correction_context(queue,config,project_name,author_task,regression_paths,p
              "variant":variant,"max_object_mb":max_object_mb}
     payload={"kind":"local_validation","candidate":receipt[variant+"_candidate"],"base":receipt["base"],
              "plan_digest":digest(plan),"targeted":variant=="regression","review_task":None,"retry_failed":False,
-             "project_binding":project_binding(project),"correction":binding}
+             "project_binding":project_binding(project),"correction":binding,
+             **({"checks":plan["quick_checks"]} if "quick_checks" in plan else {})}
     return replace(project,path=Path(receipt["path"])),plan,payload
 
 
@@ -134,7 +135,7 @@ def preview_correction_validation(queue,config,project_name,author_task,regressi
     """Plan validation of a verified existing candidate; create no task or objects."""
     project,plan,payload=_correction_context(queue,config,project_name,author_task,regression_paths,preparation_digest,
                                            variant=variant,max_object_mb=max_object_mb)
-    return run_local(project,config.state,plan,payload["candidate"],payload["base"],targeted=payload["targeted"])
+    return run_local(project,config.state,plan,payload["candidate"],payload["base"],targeted=payload["targeted"],checks=payload.get("checks"))
 
 
 def enqueue_correction_validation(queue,config,project_name,author_task,regression_paths,preparation_digest,
@@ -163,7 +164,7 @@ def execute_queued(task,config,*,local=run_local):
     payload=json.loads(task["payload"])
     fields={"kind","candidate","base","plan_digest","targeted","review_task","retry_failed","project_binding"}
     if (not isinstance(payload,dict) or payload.get("fresh",True) is not True
-            or set(payload)-{"fresh"} not in (fields,fields|{"correction"},fields|{"checks"})
+            or set(payload)-{"fresh"} not in (fields,fields|{"correction"},fields|{"checks"},fields|{"correction","checks"})
             or payload["kind"]!="local_validation" or type(payload["targeted"]) is not bool
             or type(payload["retry_failed"]) is not bool
             or not isinstance(payload["candidate"],str) or not SHA.fullmatch(payload["candidate"])

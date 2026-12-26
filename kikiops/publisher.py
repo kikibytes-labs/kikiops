@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 from urllib.parse import quote
-from .config import REPO
+from .config import NAME, REPO
 from .github import SHA
 from .proposal import build_patch, check_scope, checked_text, digest, load_verified, read_scoped, MAX_PATCH
 from .runner import current_base, git, validate
@@ -34,13 +34,51 @@ def plain(text,limit):
     # A colon before the "…" of a cut stays, because the host requires that cleaning again changes nothing.
     return line(re.sub(r"(?i)\bwww\.|\bgh-(?=\d)|:(?=[^\s\d…])"," ",text),limit)
 
-def _wording(queue,row):
-    """What the PR says is fixed: the findings this change delivers, and the author's reviewed summary."""
+TITLE=72
+WORDING=("title","summary","wrong","changed","quick_checks")
+# A part of a sentence is complete before punctuation or one of these words.
+CLAUSE=re.compile(r"[,;:.!?](?= |$)| (?=(?:when|while|because|if|after|before|although|unless|until|but)\b)",re.I)
+DANGLING=set("a an the and or but of to in on at for with by from as than that which who if when is are was were be been has have had do does did can could will would should must may not no it its one only all any each every this these those such same just very".split())
+
+def phrase(text,limit):
+    """Clean text cut where it still reads as a phrase, because a title must never end in the middle of one."""
+    text=plain(str(text).replace("…"," "),1000).rstrip(" .…")
+    whole=lambda part:part.count('"')%2==0 and part.count("(")==part.count(")")
+    # A second look leaves out an opening such as "In some games, ".
+    for part in (text,text.partition(", ")[2]):
+        part=part[:1].upper()+part[1:] if part is not text else part
+        if len(part)<=limit and (part is text or len(part)>=30 and whole(part)):return part
+        ends=[m.start() for m in CLAUSE.finditer(part) if 30<=m.start()<=limit and whole(part[:m.start()])]
+        if ends:return part[:ends[-1]].rstrip(" ,;:")
+    words=text[:limit+1].split(" ")[:-1]
+    while words and (words[-1].lower().strip(",;:") in DANGLING or not whole(" ".join(words))):words.pop()
+    return " ".join(words).rstrip(" ,;:")
+
+def _wording(queue,row,plan):
+    """What the PR says: the findings this change delivers, the author's reviewed summary, and which checks were left for later."""
     from .autonomy import claims
-    done=(claims(queue,row["id"]) or {}).get("addressed")
-    titles=[queue.db.execute("SELECT title FROM discovered_findings WHERE id=?",(n,)).fetchone()["title"] for n in done or []] or [row["title"]]
-    more=f" (and {len(titles)-1} related)" if len(titles)>1 else ""
-    return {"title":(plain(titles[0],90) or "a defect")+more,"summary":plain(json.loads(row["result"])["summary"],300) or "see the diff."}
+    record=claims(queue,row["id"]) or {"addressed":[]}
+    found={n:queue.db.execute("SELECT title FROM discovered_findings WHERE id=?",(n,)).fetchone()["title"] for n in record["addressed"]} or {0:row["title"]}
+    title=phrase(record["title"],TITLE) if record.get("title") else ""
+    if not title:
+        # Fixes written before authors named their pull request.
+        title=f"Fix {len(found)} related problems" if len(found)>1 else "Fix: "+(phrase(next(iter(found.values())),TITLE-len("Fix: ")) or "a defect")
+    return {"title":title,"wrong":[plain(record.get("problems",{}).get(n) or name,240) or "See the diff." for n,name in found.items()],
+            "changed":plain(json.loads(row["result"])["summary"],300) or "See the diff.",
+            **({"quick_checks":plan["quick_checks"]} if "quick_checks" in plan else {})}
+
+def _pr_text(plan):
+    """The layout, the test line and the state are KikiOps' own words. Only the title and two cleaned texts come from a model."""
+    if "title" not in plan:return f"KikiOps scoped proposal #{plan['author_task']}",PR_BODY[plan["format"]==3]
+    # Prepared by an older version.
+    if "summary" in plan:return f"Fix: {plan['title']}",f"What changed: {plan['summary']}\n\n{PR_BODY[True]}"
+    group=len(plan["wrong"])>1;quick=plan.get("quick_checks")
+    wrong="**What was wrong:**\n"+"\n".join("- "+text for text in plan["wrong"]) if group else "**What was wrong:** "+plan["wrong"][0]
+    tested=("A check with the new tests" if group else "The new test")+" failed without this change and passes with it."
+    state=(f"The quick checks passed ({', '.join(quick)}), and a separate review accepted the change. The full checks" if quick else
+           "All configured checks passed, and a separate review accepted the change. The same checks")
+    return plan["title"],"\n\n".join((wrong,"**What changed:** "+plan["changed"],"**How it was tested:** "+tested,
+        f"**State when opened:** {state} on the exact merge result and a final review are still to come. KikiOps merges this only after both."))
 
 def canonical(obj):
     return json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
@@ -87,12 +125,12 @@ def materialize_replacements(originals,patch):
 def prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False):
     return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=no_hosted_ci)
 
-def prepare_correction_bundle(queue,config,task_id,now=None,*,regression_check,assertion_marker,local=None,worded=True):
+def prepare_correction_bundle(queue,config,task_id,now=None,*,regression_check,assertion_marker,local=None,wording=None):
     from .correction import publication_evidence
     proof=publication_evidence(queue,config,task_id,regression_check,assertion_marker,local=local)
-    return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=True,correction=proof,worded=worded)
+    return _prepare_bundle(queue,config,task_id,now,no_hosted_ci=True,correction=proof,wording=wording)
 
-def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correction=None,worded=False):
+def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correction=None,wording=None):
     if type(no_hosted_ci) is not bool:raise ValueError("Explicit publication mode required")
     row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
     if not row or row["status"]!="waiting_owner" or row["role"]=="reviewer" or not row["result"]:
@@ -141,7 +179,10 @@ def _prepare_bundle(queue,config,task_id,now=None,*,no_hosted_ci=False,correctio
     if correction is not None:
         plan.update(format=3,correction=correction,expires_at=min(plan["expires_at"],correction["expires_at"]))
         # The same patch may be published again on the same base, so each publication has its own branch.
-        if worded:plan.update(_wording(queue,row),branch=f"{plan['branch']}-{int(time.time() if now is None else now)}")
+        if wording is None:
+            from .validation_queue import project_plan
+            wording=_wording(queue,row,project_plan(config,project))
+        if wording:plan.update(wording,branch=f"{plan['branch']}-{int(time.time() if now is None else now)}")
     return {"plan":plan,"plan_sha256":digest(canonical(plan))}
 
 def save_bundle(state,bundle):
@@ -177,11 +218,18 @@ def _verified_bundle_identity(bundle,approved):
     if plan["format"]==3:fields.add("correction")
     # Publications prepared by an older version have no wording of their own and still settle.
     worded=plan["format"]==3 and "title" in plan
-    if worded:fields|={"title","summary"}
+    older=worded and "summary" in plan
+    if worded:fields|={"title"}|({"summary"} if older else {"wrong","changed"}|({"quick_checks"}&set(plan)))
     if set(plan)!=fields:
         raise ValueError("Invalid draft plan")
-    if worded and any(not isinstance(plan[k],str) or not plan[k] or plan[k]!=plain(plan[k],limit) for k,limit in (("title",120),("summary",300))):
+    if worded and not older and (not isinstance(plan["wrong"],list) or not 1<=len(plan["wrong"])<=4):
+        raise ValueError("Bounded list of fixed problems required")
+    texts=[(plan["title"],120),(plan["summary"],300)] if older else [(plan["title"],TITLE),(plan["changed"],300),*((text,240) for text in plan["wrong"])] if worded else []
+    if any(not isinstance(text,str) or not text or text!=plain(text,limit) for text,limit in texts):
         raise ValueError("Plain bounded PR wording required")
+    if worded and "quick_checks" in plan and (not isinstance(plan["quick_checks"],list) or not 1<=len(plan["quick_checks"])<=20
+            or any(not isinstance(name,str) or not NAME.fullmatch(name) for name in plan["quick_checks"])):
+        raise ValueError("Bounded quick check names required")
     if plan["format"] in (2,3) and (not isinstance(plan["workflow_tree_digest"],str) or not HEX64.fullmatch(plan["workflow_tree_digest"])):
         raise ValueError("Exact reviewed workflow tree required")
     if not isinstance(approved,str) or not HEX64.fullmatch(approved) or approved!=bundle["plan_sha256"] or approved!=digest(canonical(plan)):
@@ -525,8 +573,7 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
         raise ValueError("Created branch outcome uncertain; stop without retry")
     verified(ref_step,ref_identity)
 
-    title,body=f"KikiOps scoped proposal #{plan['author_task']}",PR_BODY[plan["format"]==3]
-    if "title" in plan:title,body=f"Fix: {plan['title']}",f"What changed: {plan['summary']}\n\n{body}"
+    title,body=_pr_text(plan)
     send("pr","/pulls",{"title":title,"body":body,"head":plan["branch"],"base":plan["base_branch"],"draft":True})
     return _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=plan["base_sha"])
 

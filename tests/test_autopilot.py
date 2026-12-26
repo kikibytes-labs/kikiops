@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from kikiops import autonomy, autopilot, correction
+from kikiops.local_validation import digest
 from kikiops.merge_broker import GhMergeTransport, bridge_request
 from tests import test_autonomy as fixtures
 
@@ -95,6 +96,136 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
 
     def test_changed_checks_after_the_final_review_keep_the_fix_but_not_that_review(self):
         self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();self.replanned(2)
+
+    def full_run(self, **plan):
+        """A fix that passed its quick checks, up to the full run on its merge candidate."""
+        self.write_plan(quick_checks=['regression'], **plan);self.work();self.publish();self.assertEqual({tuple(names) for kind, names in self.ran()}, {('regression',)})
+        self.assertTrue(autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW));self.closable()
+
+    def test_quick_checks_come_first_and_every_check_runs_on_the_merge_candidate(self):
+        self.style_check(broken=False);self.full_run();self.work()
+        self.assertEqual(json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']['quick_checks'], ['regression'])
+        self.assertEqual(self.ran(), [('fix', ['regression']), ('fix', ['regression']), ('merge', ['regression', 'style'])])
+        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work();self.assertEqual(self.findings()[0]['status'], 'merged')
+
+    def test_one_full_run_covers_a_whole_group(self):
+        self.found = [fixtures.candidate(), fixtures.candidate(title='The value is also printed wrong')];self.style_check(broken=False);self.full_run();self.work()
+        self.assertEqual([names for kind, names in self.ran() if kind == 'merge'], [['regression', 'style']])
+        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.work()
+        self.assertEqual([f['status'] for f in self.findings()], ['merged', 'merged']);self.assertEqual(self.calls.count('author'), 1)
+
+    def test_a_fix_that_breaks_a_later_check_is_sent_back_with_the_real_reason(self):
+        self.fix = {**fixtures.FIX, 'core.py': 'value = 2  # BROKEN\n'};self.style_check(broken=False);self.full_run();self.work();row = self.findings()[0]
+        self.assertEqual((row['status'], row['attempts'], self.calls.count('final')), ('open', 1, 0));self.assertIn('fail with this change and pass without it: style', row['note'])
+        self.assertEqual(self.base_runs(), [[('style', 'passed')]]);self.assertEqual(autonomy.abandoned(self.q, self.project)['pr'], 12)
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM merge_train WHERE status IN ('queued','reserved')").fetchone()[0], 0)
+
+    def test_a_later_check_the_base_fails_too_holds_the_fix_until_a_push_repairs_it(self):
+        self.style_check(broken=True);self.full_run();self.work();self.work();state = lambda:[(f['status'], f['attempts'], f['restarts']) for f in self.findings()]
+        self.assertEqual(state(), [('fixing', 0, 0)]);self.assertEqual(self.base_runs(), [[('style', 'failed')]]);self.assertEqual(autonomy.abandoned(self.q, self.project)['pr'], 12)
+        self.assertTrue(any('fail on the main branch even without this fix: style' in t for t in self.log()));self.assertIsNone(self.publish())
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM merge_train WHERE status IN ('queued','reserved')").fetchone()[0], 0)
+        self.moved('style.txt');self.work();self.finish();self.assertEqual([self.calls.count(k) for k in ('author', 'review', 'final')], [1, 1, 1])
+
+    def test_a_later_check_that_failed_in_passing_only_delays_the_fix(self):
+        flag = self.slow_check();self.full_run();self.work();self.assertEqual(self.findings()[0]['status'], 'fixing');flag.unlink();self.next_day();self.work();self.finish()
+        self.assertEqual([self.calls.count(k) for k in ('author', 'review', 'final')], [1, 1, 1])
+
+    def test_judging_a_later_check_survives_a_crash_at_any_point(self):
+        for name in ('enqueue_validation', '_start_over'):
+            for late in (False, True):
+                with self.subTest(name=name, late=late):
+                    self.setUp();flag = self.slow_check();self.full_run();owner = autonomy if name == '_start_over' else __import__('kikiops.validation_queue', fromlist=['x']);real = getattr(owner, name);hit = []
+                    def crash(*args, **options):
+                        # The controller asks the base only once the full run has failed.
+                        if hit or name == 'enqueue_validation' and options.get('checks') != ['slow']:return real(*args, **options)
+                        hit.append(1)
+                        if late:real(*args, **options)
+                        raise KeyboardInterrupt
+                    with patch.object(owner, name, crash), self.assertRaises(KeyboardInterrupt):self.work()
+                    self.restart();self.work();self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
+                    self.assertEqual(self.base_runs(), [[('slow', 'failed')]]);flag.unlink();self.next_day();self.work();self.finish()
+
+    def asked(self):
+        """The full run failed, and the session ends before the base has answered."""
+        real = self.run_task
+        def stop(task):
+            payload = json.loads(task['payload'])
+            if payload['candidate'] == payload['base']:raise KeyboardInterrupt
+            return real(task)
+        self.run_task = stop
+        with self.assertRaises(KeyboardInterrupt):self.work()
+        self.run_task = real
+
+    def test_newer_code_and_changed_checks_keep_a_fix_whose_later_check_is_still_judged(self):
+        for change in (lambda:self.moved(), lambda:self.write_plan(cache_hours=23)):
+            self.setUp();flag = self.slow_check();self.full_run();self.asked();flag.unlink();change();self.work();self.finish()
+            self.assertEqual([self.calls.count(k) for k in ('author', 'review', 'final')], [1, 1, 1])
+
+    def test_a_base_question_cut_short_is_asked_again(self):
+        self.slow_check();self.full_run();self.asked();self.work();self.assertEqual(self.base_runs(), [[('slow', 'failed')]])
+        self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
+
+    def test_a_base_that_cannot_answer_never_counts_against_the_fix(self):
+        self.slow_check();self.full_run();real = self.run_task
+        def cut(task):
+            payload = json.loads(task['payload'])
+            if payload['candidate'] == payload['base']:raise ValueError('Local executor unavailable')
+            return real(task)
+        self.run_task = cut;self.work();row = self.findings()[0];self.assertEqual((row['status'], row['attempts'], row['restarts']), ('open', 0, 1));self.assertIn('could not be established', row['note'])
+
+    def test_quick_results_never_stand_in_for_the_full_run(self):
+        from kikiops import integration
+        from kikiops.validation_queue import enqueue_validation
+        for swap in ('quick', 'forged'):
+            with self.subTest(swap=swap):
+                self.setUp();self.style_check(broken=False);self.full_run()
+                task, _ = enqueue_validation(self.q, self.cfg, 'fixture', self.candidate, self.base, digest(self.plan), checks=['regression'])
+                row = self.q.db.execute('SELECT * FROM correction_integrations').fetchone();full = json.loads(row['result'])['validation_task']
+                self.q.db.execute("UPDATE tasks SET status='superseded' WHERE id=?", (full,));self.q.db.execute('UPDATE correction_integrations SET status=?', ('held',))
+                self.work();done = json.loads(self.q.db.execute('SELECT result FROM tasks WHERE id=?', (task,)).fetchone()[0]);self.assertEqual(done['local_validation']['status'], 'targeted_passed')
+                if swap == 'forged':
+                    done['local_validation'].update(status='full_passed', mode='full');self.q.db.execute('UPDATE tasks SET result=? WHERE id=?', (json.dumps(done), task))
+                evidence = dict(pr=12, head=self.head, base=self.base, candidate=self.candidate)
+                with self.assertRaisesRegex(ValueError, 'Full current candidate validation'):integration.enqueue_review(self.q, self.cfg, self.project, row['author_task'], **evidence)
+                self.q.db.execute('UPDATE correction_integrations SET status=?,result=?', ('validating', json.dumps({**json.loads(row['result']), 'validation_task': task})))
+                self.work();self.assertEqual(self.calls.count('final'), 0);self.assertIsNone(bridge_request(self.q, self.cfg, self.project, {'action': 'next'}))
+                self.assertNotEqual(self.findings()[0]['status'], 'merged');self.assertEqual(self.github.writes.count('PUT'), 0)
+
+    def test_an_approved_merge_is_refused_once_a_later_checks_result_is_gone(self):
+        from kikiops import integration
+        self.style_check(broken=False);self.full_run();real = integration.prepare_operation
+        def prepare(*args, **options):
+            # Only the quick result is left when the operation for the host is written.
+            for path in (self.q.state/'validation').glob('*.json'):
+                record = json.loads(path.read_text())
+                if record.get('candidate') == self.candidate and record.get('check') == 'style':path.unlink()
+            return real(*args, **options)
+        with patch.object(integration, 'prepare_operation', prepare):self.work()
+        self.assertEqual(self.calls.count('final'), 1);self.assertIsNone(bridge_request(self.q, self.cfg, self.project, {'action': 'next'}))
+        self.assertEqual(self.q.db.execute('SELECT count(*) FROM merge_operations').fetchone()[0], 0)
+
+    def test_adding_quick_checks_continues_a_fix_whose_correction_check_was_interrupted(self):
+        for retries in (0, autonomy.MAX_RETRIES):
+            with self.subTest(retries=retries):
+                self.setUp();self.style_check(broken=False);real = self.run_task
+                def cut(task):
+                    payload = json.loads(task['payload'])
+                    if payload['correction']['variant'] == 'correction':raise KeyboardInterrupt
+                    return real(task)
+                for _ in range(retries+1):
+                    self.run_task = cut
+                    with self.assertRaises(KeyboardInterrupt):self.work()
+                    self.run_task = real;self.restart()
+                self.assertEqual(self.q.db.execute("SELECT status FROM tasks WHERE json_extract(payload,'$.correction.variant')='correction'").fetchone()[0], 'interrupted')
+                self.write_plan(quick_checks=['regression']);self.work();self.finish()
+                self.assertEqual([self.calls.count(k) for k in ('author', 'review', 'final')], [1, 1, 1]);self.assertEqual(self.ran()[-1], ('merge', ['regression', 'style']))
+
+    def test_adding_or_dropping_quick_checks_restarts_a_published_fix(self):
+        self.style_check(broken=False);self.work();self.publish();self.write_plan(quick_checks=['regression']);self.work();self.publish(13);self.closable()
+        self.plan.pop('quick_checks');self.write_plan();self.work();self.assertEqual({autonomy.abandoned(self.q, self.project)['pr'] for _ in range(2)}, {12, 13})
+        self.publish(14);self.assertTrue(autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW));self.work();self.assertEqual([self.calls.count(k) for k in ('author', 'review', 'final')], [1, 1, 1])
+        self.assertEqual(self.ran()[-1], ('merge', ['regression', 'style']))
 
     def test_changed_checks_wait_until_the_host_settled_what_it_may_have_sent(self):
         self.work();first = self.q.db.execute('SELECT approval,result FROM correction_publications').fetchone();self.style_check(broken=False);self.work()

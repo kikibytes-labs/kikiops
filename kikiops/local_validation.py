@@ -267,9 +267,13 @@ def save_receipt(folder,key,record):
         if os.path.exists(tmp):os.unlink(tmp)
 
 
-def plan_run(project, plan, candidate, base, targeted):
+def plan_run(project, plan, candidate, base, targeted, checks=None):
     includes,changed=candidate_paths(project,candidate,base)
     selected,mode=select_checks(plan,changed,targeted=targeted,includes_base=includes)
+    if checks is not None:
+        selected=[c for c in plan["checks"] if isinstance(checks,list) and c["name"] in checks]
+        if not selected or len(selected)!=len(checks):raise ValueError("Distinct approved check names required")
+        mode="full" if len(selected)==len(plan["checks"]) else "targeted"
     return selected,{"schema":SCHEMA,"project":project.name,"candidate":candidate,"base":base,
                      "includes_supplied_base":includes,"plan_digest":digest(plan),"mode":mode,
                      "changed_path_count":len(changed),"checks":[{"name":c["name"],"status":"planned"} for c in selected],
@@ -277,11 +281,11 @@ def plan_run(project, plan, candidate, base, targeted):
 
 
 def run_local(project, state, plan, candidate, base=None, *, targeted=False, execute=False,
-              retry_failed=False, evidence_only=False, executor_factory=LocalDocker, now=time.time):
+              retry_failed=False, fresh=False, evidence_only=False, checks=None, executor_factory=LocalDocker, now=time.time):
     plan=validate_plan(plan,project)
-    selected,report=plan_run(project,plan,candidate,base,targeted)
+    selected,report=plan_run(project,plan,candidate,base,targeted,checks)
     if execute and evidence_only:raise ValueError("Choose execution or evidence-only inspection")
-    if retry_failed and not execute:raise ValueError("Retry requires explicit execution")
+    if (retry_failed or fresh) and not execute:raise ValueError("Retry requires explicit execution")
     if not execute and not evidence_only:return report
     if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
         raise ValueError("Explicit local execution and isolated-host acknowledgment required")
@@ -306,7 +310,7 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
             if previous and (any(previous.get(k)!=v for k,v in context.items()) or previous.get("check")!=check["name"]):
                 raise ValueError("Validation receipt identity mismatch")
             when=now()
-            if previous and previous["status"]=="passed" and type(previous.get("exit_code")) is int and previous["exit_code"]==0 and previous.get("cleanup_confirmed") is True and previous["finished_at"] is not None and 0<=when-previous["finished_at"]<=plan["cache_hours"]*3600:
+            if previous and not fresh and previous["status"]=="passed" and type(previous.get("exit_code")) is int and previous["exit_code"]==0 and previous.get("cleanup_confirmed") is True and previous["finished_at"] is not None and 0<=when-previous["finished_at"]<=plan["cache_hours"]*3600:
                 results.append({"name":check["name"],"status":"passed","cached":True,"receipt":key,"finished_at":previous["finished_at"]})
                 continue
             if evidence_only:
@@ -315,7 +319,7 @@ def run_local(project, state, plan, candidate, base=None, *, targeted=False, exe
             if stop:
                 results.append({"name":check["name"],"status":"not_run","cached":False})
                 continue
-            if previous and previous["status"] in BAD_STATUSES and not retry_failed:
+            if previous and previous["status"] in BAD_STATUSES and not (retry_failed or fresh):
                 results.append({"name":check["name"],"status":previous["status"],"cached":True,"receipt":key})
                 # An interrupted/blocked executor may still have live work. Require operator inspection.
                 if previous["status"] in {"running","blocked","interrupted"}:stop=True

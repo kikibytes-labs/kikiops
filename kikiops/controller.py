@@ -55,9 +55,11 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
         stop_reason=reason
         return processed,reason
     with controller_lock(queue.state):
-        from .correction import recover_continuations
+        from .correction import recover_continuations,remove_old_copies
         recover_continuations(queue,config)
         queue.recover()
+        # Before any new copy is made, so the space of the old ones is free.
+        if local_limit is not None and (live or local_only):remove_old_copies(queue,config)
         if live and queue.control("paused")!="1":
             from .autonomy import retry_interrupted
             retry_interrupted(queue,config)
@@ -81,6 +83,7 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     advance_publications(queue,config)
                     advance_integrations(queue,config)
                     progressed=live and advance_autonomy(queue,config)
+                    remove_old_copies(queue,config)
                     if queue.control("paused")=="1":return stop("paused")
                     # A newly enrolled stage may be ready at once; each stage is enrolled only once.
                     if progressed:continue

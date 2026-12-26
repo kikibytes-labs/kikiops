@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -19,10 +21,14 @@ from . import proposal
 from .config import integer
 from .defects import validate_approval
 from .github import SHA
-from .host_security import storage_preflight
+from .host_security import StorageUnavailable, storage_preflight
 from .integration import execution
 from .publisher import canonical, materialize_replacements, sha_blob
 from .runner import validate
+
+class PreparationBusy(ValueError):
+    """Another process holds this copy right now."""
+
 
 class GitCleanupUnconfirmed(ValueError):
     """An interrupted local Git process group still needs operator inspection."""
@@ -275,7 +281,7 @@ def _lock(path):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o077):
             raise ValueError("Invalid correction operation lock")
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:raise ValueError("Correction preparation already in progress") from None
+        except BlockingIOError:raise PreparationBusy("Correction preparation already in progress") from None
         yield
     finally:os.close(fd)
 
@@ -468,13 +474,77 @@ def prepare_candidates(queue,config,project,author_task,regression_paths,*,max_o
 
 
 
+def _copy_unneeded(queue,project,plan,plan_digest):
+    """Whether this fix has ended, or moved to a newer base, and nothing can still read this copy."""
+    author=plan["author_task"]
+    get=lambda sql:queue.db.execute(sql,(author,)).fetchone()
+    task=get("SELECT project,status FROM tasks WHERE id=?")
+    flow,publication,integration=(get(f"SELECT status,result FROM correction_{table} WHERE author_task=?")
+                                  for table in ("continuations","publications","integrations"))
+    if (not task or task["project"]!=project.name or not flow
+            or flow["status"] in ("inspecting","preparing","inspection_interrupted")
+            or queue.db.execute("SELECT 1 FROM tasks WHERE status IN ('ready','running') "
+                "AND json_extract(payload,'$.correction.preparation_digest')=?",(plan_digest,)).fetchone()):return False
+    if (task["status"]=="superseded" or integration and integration["status"]=="integrated"
+            or get("SELECT 1 FROM discovered_findings WHERE author_task=? AND status='merged'")):
+        # An unsent export or a host claim may still need to settle.
+        return ((not publication or publication["status"] in ("blocked","published"))
+                and (not integration or integration["status"] in ("blocked","integrated")))
+    used=[json.loads(row["result"] or "{}") for row in (flow,publication) if row]
+    if plan_digest in (used[0].get("preparation_digest"),
+            used[-1].get("bundle",{}).get("plan",{}).get("correction",{}).get("preparation_digest")):return False
+    return plan["base"]!=_base(project)
+
+
+def remove_old_copies(queue,config):
+    """Delete the full history copies that ended or moved fixes left behind. Controller lock required.
+
+    A copy is renamed first, so one that a crash left half deleted is recognized and finished.
+    """
+    from .autonomy import record
+    folder=queue.state.resolve()/"corrections"
+    if queue.control("paused")=="1" or not folder.is_dir() or folder.is_symlink():return
+    # Half-deleted ones first, so a newer copy with the same name can follow.
+    for path in sorted(folder.iterdir(),key=lambda path:path.suffix!=".removing"):
+        plan_digest,_,suffix=path.name.partition(".")
+        if not re.fullmatch(r"[a-f0-9]{64}",plan_digest) or suffix not in ("","removing"):continue
+        name="KikiOps";doomed=folder/(plan_digest+".removing")
+        if not suffix:
+            try:
+                _directory(path);intent=_read(path/"intent.json");plan=intent["plan"]
+                project=config.projects.get(plan["project"])
+                if (not project or intent!={"schema":1,"plan":plan,"plan_digest":plan_digest}
+                        or proposal.digest(canonical(plan))!=plan_digest
+                        or not _copy_unneeded(queue,project,plan,plan_digest)):continue
+            except GitCleanupUnconfirmed:
+                queue.pause("Correction copy inspection cleanup requires verification",recovery=True)
+                return
+            except (ValueError,KeyError,TypeError,OSError):continue
+            name=project.name
+        try:
+            with _lock(folder/(plan_digest+".lock")):
+                if not suffix:
+                    # Newer Git versions also leave the staged pack's reverse index here.
+                    if {entry.name for entry in path.iterdir()}-{"base.rev"}!={"intent.json","receipt.json","objects.git"}:
+                        raise ValueError("Unexpected correction copy contents")
+                    _store_shape(path/"objects.git",plan)
+                    os.rename(path,doomed);_fsync(folder)
+                _directory(doomed)
+                shutil.rmtree(doomed)
+        except PreparationBusy:continue  # Next time.
+        except (ValueError,OSError):
+            # Say so once. The copy stays, and only its disk space is lost.
+            if not queue.control("cleanup:"+plan_digest):
+                queue.control("cleanup:"+plan_digest,"kept")
+                record(queue,name,f"An old working copy could not be deleted and still uses disk space: corrections/{plan_digest[:12]}")
+
+
 def _assertion_failure(output,marker):
     """Recognize a terminal Python assertion or one Flutter machine matcher failure.
 
     Test print events cannot become machine error events. Truncated, malformed,
     incidental output and fixture/runtime exceptions fail closed.
     """
-    import re
     if not isinstance(output,str):return False
     lines=output.splitlines()
     header="Traceback (most recent call last):"
@@ -658,18 +728,26 @@ def _review_pending(queue,author_task):
 
 
 def _continuation_job(queue,config,approved,result,variant):
-    from .validation_queue import _correction_context
+    from .validation_queue import _correction_context,admitted
     from .local_validation import digest
     _,_,expected=_correction_context(queue,config,approved["project"],approved["author_task"],
         approved["regression_paths"],result["preparation_digest"],variant=variant,max_object_mb=approved["max_object_mb"])
     row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(result[variant+"_task"],)).fetchone()
     actual=json.loads(row["payload"]) if row else {}
-    # Explicit operator retry retains the original queue identity and authority.
-    if actual.get("retry_failed") is True:actual={**actual,"retry_failed":False}
+    # A retry retains the original queue identity and authority.
+    if actual:actual=admitted(actual)
     if (not row or row["project"]!=approved["project"] or row["role"]!="reviewer"
             or row["dedupe"]!="local-validation:"+digest(expected) or actual!=expected):
         raise ValueError("Existing correction validation task differs from approved continuation")
     return row
+
+
+def checks_running(queue,author_task):
+    """Whether a check this fix is judged by is queued or running, for example because someone retried it."""
+    row=queue.db.execute("SELECT result FROM correction_continuations WHERE author_task=?",(author_task,)).fetchone()
+    result=json.loads(row["result"] or "{}") if row else {}
+    return any(queue.db.execute("SELECT 1 FROM tasks WHERE id=? AND status IN ('ready','running')",(result.get(name),)).fetchone()
+               for name in ("regression_task","correction_task","base_task"))
 
 
 def recover_continuations(queue,config):
@@ -700,6 +778,13 @@ def recover_continuations(queue,config):
             _continuation_state(queue,row["author_task"],"blocked",{**result,"publication_authorized":False,
                 "summary":"Interrupted preparation requires inspection; no automatic retry"})
         else:_continuation_state(queue,row["author_task"],"prepared",result)
+
+
+def _reason(error):
+    """This controller's own refusals say what was wrong. Any other error may quote private content."""
+    from .autonomy import line
+    if type(error) in (ValueError,GitCleanupUnconfirmed,PreparationBusy,StorageUnavailable) and str(error):return line(error,300)
+    return "Correction continuation requires private inspection; no automatic retry"
 
 
 def advance_continuations(queue,config):
@@ -760,7 +845,7 @@ def advance_continuations(queue,config):
             if status=="preparing" or isinstance(error,GitCleanupUnconfirmed):
                 queue.pause("Correction preparation/inspection cleanup requires verification",recovery=True)
             _continuation_state(queue,author_task,"blocked",{**result,"publication_authorized":False,
-                "summary":"Correction continuation requires private inspection; no automatic retry"})
+                "summary":_reason(error)})
         if queue.control("paused")=="1":return
 
 
@@ -839,7 +924,7 @@ def advance_publications(queue,config,*,local=None):
         author_task=row["author_task"];approved=json.loads(row["approval"])
         queue.db.execute("UPDATE correction_publications SET updated=? WHERE author_task=?",(time.time(),author_task))
         continuation=queue.db.execute("SELECT status FROM correction_continuations WHERE author_task=?",(author_task,)).fetchone()
-        if continuation and continuation["status"] in ("enrolled","prepared","validating"):continue
+        if continuation and continuation["status"] in ("enrolled","prepared","validating") or checks_running(queue,author_task):continue
         result={"created_at":int(time.time())}
         _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"enrolled"})
         try:
@@ -858,6 +943,7 @@ def publication_export(queue,config,author_task,*,local=None):
     if queue.control("paused")=="1":raise ValueError("Paused controller cannot authorize publication")
     row=queue.db.execute("SELECT * FROM correction_publications WHERE author_task=?",(author_task,)).fetchone()
     if not row or row["status"]!="ready":raise ValueError("Current publication outbox entry required")
+    if checks_running(queue,author_task):raise ValueError("Checks of this correction are running again")
     approved=json.loads(row["approval"]);result=json.loads(row["result"])
     _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"ready"})
     try:

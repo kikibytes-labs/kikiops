@@ -85,6 +85,17 @@ class LocalValidationTest(unittest.TestCase):
         plan=opts.pop("plan",self.plan)
         return run_local(self.project,self.state,plan,**opts)
 
+    def test_a_fresh_run_reuses_no_earlier_result(self):
+        self.run_plan();report=self.run_plan(fresh=True)
+        self.assertEqual(len(self.calls),6);self.assertFalse(any(c["cached"] for c in report["checks"]))
+        with self.assertRaises(ValueError):self.run_plan(fresh=True,execute=False)
+
+    def test_only_named_approved_checks_run_and_unclear_names_are_refused(self):
+        report=self.run_plan(candidate=self.base,checks=["docs"])
+        self.assertEqual([c["name"] for c in report["checks"]],["docs"]);self.assertEqual(report["mode"],"targeted")
+        for checks in ([],["missing"],["docs","docs"],["docs","missing"],"docs",5,[["docs"]]):
+            with self.subTest(checks=checks),self.assertRaises(ValueError):self.run_plan(checks=checks)
+
     def test_workspace_execution_is_explicit_boolean_and_defaults_denied(self):
         self.assertIs(validate_plan(self.plan,self.project)["workspace_exec"],False)
         self.assertIs(validate_plan({**self.plan,"workspace_exec":True},self.project)["workspace_exec"],True)

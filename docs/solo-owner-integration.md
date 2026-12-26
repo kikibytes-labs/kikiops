@@ -22,10 +22,13 @@ requires a renewed private spending-policy review.
 
 Every check in the approved local plan must have a current full candidate pass.
 A partial plan is not a substitute for the repository's applicable checks; the
-operator must include platform, history, security and external evidence gates.
+operator must include platform, history, security and external evidence gates, and
+list the ones it cannot run as `known_gaps`. Those are shown to the reviewers as
+checks that did not run and are never evidence.
 The runner validates receipts both before and after the independent review.
 The reviewer must explicitly choose `merge`, report LOW or MEDIUM risk, and
-report no product decision or blocking finding. `changes_requested`, `escalate`,
+report no product decision or blocking finding. `changes_requested`, `checks_needed`
+(nothing wrong was found, but a check that did not run is needed), `escalate`,
 HIGH, UNKNOWN or incomplete work stays out of automatic integration. Reviewers
 should escalate whenever owner judgment would be best.
 

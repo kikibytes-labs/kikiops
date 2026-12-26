@@ -485,6 +485,8 @@ def _copy_unneeded(queue,project,plan,plan_digest):
             or flow["status"] in ("inspecting","preparing","inspection_interrupted")
             or queue.db.execute("SELECT 1 FROM tasks WHERE status IN ('ready','running') "
                 "AND json_extract(payload,'$.correction.preparation_digest')=?",(plan_digest,)).fetchone()):return False
+    # It may wait for days, and a copy is made again from the kept patch.
+    if flow["status"]=="waiting_checks":return True
     if (task["status"]=="superseded" or integration and integration["status"]=="integrated"
             or get("SELECT 1 FROM discovered_findings WHERE author_task=? AND status='merged'")):
         # An unsent export or a host claim may still need to settle.
@@ -714,6 +716,18 @@ def _continuation_state(queue,author_task,status,result):
         queue.event("correction_continuation",status,author_task)
 
 
+def _checks_differ(config,approved):
+    """Whether the operator's checks are not the approved ones right now, for example halfway through an edit."""
+    from .integration import project_policy
+    from .local_validation import digest
+    from .validation_queue import project_plan
+    try:
+        project=config.projects[approved["project"]]
+        return (digest(project_plan(config,project))!=approved["validation_plan_digest"]
+                or "policy_digest" in approved and digest(project_policy(project))!=approved["policy_digest"])
+    except (ValueError,KeyError,TypeError,OSError):return True
+
+
 def _review_pending(queue,author_task):
     author=queue.db.execute("SELECT status,result FROM tasks WHERE id=?",(author_task,)).fetchone()
     if author["status"] in ("ready","running"):return True
@@ -845,7 +859,7 @@ def advance_continuations(queue,config):
             if status=="preparing" or isinstance(error,GitCleanupUnconfirmed):
                 queue.pause("Correction preparation/inspection cleanup requires verification",recovery=True)
             _continuation_state(queue,author_task,"blocked",{**result,"publication_authorized":False,
-                "summary":_reason(error)})
+                "summary":_reason(error),**({"checks_differed":True} if _checks_differ(config,approved) else {})})
         if queue.control("paused")=="1":return
 
 
@@ -869,6 +883,9 @@ def publication_plan(queue,config,author_task,*,regression_check,assertion_marke
            "author_task":author_task,"continuation_digest":proposal.digest(canonical(approved)),
            "regression_check":regression_check,"assertion_marker":assertion_marker,"base":_base(project),
            "workflow_tree_digest":workflow_digest(tree_entries(project,_base(project)))}
+    # The host files each publication under its approval, so a fix that started over needs a new one.
+    again=queue.db.execute("SELECT moved FROM moved_fixes WHERE author_task=?",(author_task,)).fetchone()
+    if again:value["started_over"]=again["moved"]
     return {"plan":value,"plan_digest":proposal.digest(canonical(value))}
 
 
@@ -876,6 +893,8 @@ def _current_publication(queue,config,approved):
     if not isinstance(approved,dict):raise ValueError("Explicit publication enrollment required")
     current=publication_plan(queue,config,approved["author_task"],regression_check=approved["regression_check"],
                              assertion_marker=approved["assertion_marker"])
+    # Enrolled by an older version.
+    if "started_over" not in approved:current["plan"].pop("started_over",None)
     if current["plan"]!=approved:raise ValueError("Publication enrollment changed")
     return current
 
@@ -902,11 +921,11 @@ def _publication_state(queue,author_task,status,result):
         queue.event("correction_publication",status,author_task)
 
 
-def _publication_bundle(queue,config,approved,created_at,local):
+def _publication_bundle(queue,config,approved,created_at,local,*,worded=True):
     from .publisher import prepare_correction_bundle,verify_bundle
     _current_publication(queue,config,approved)
     bundle=prepare_correction_bundle(queue,config,approved["author_task"],created_at,
-        regression_check=approved["regression_check"],assertion_marker=approved["assertion_marker"],local=local)
+        regression_check=approved["regression_check"],assertion_marker=approved["assertion_marker"],local=local,worded=worded)
     verify_bundle(bundle,bundle["plan_sha256"])
     _current_publication(queue,config,approved)
     if bundle["plan"]["workflow_tree_digest"]!=approved["workflow_tree_digest"]:
@@ -947,7 +966,7 @@ def publication_export(queue,config,author_task,*,local=None):
     approved=json.loads(row["approval"]);result=json.loads(row["result"])
     _publication_state(queue,author_task,"inspecting",{**result,"resume_status":"ready"})
     try:
-        fresh=_publication_bundle(queue,config,approved,result["created_at"],local)
+        fresh=_publication_bundle(queue,config,approved,result["created_at"],local,worded="title" in result["bundle"]["plan"])
         if fresh!=result["bundle"]:raise ValueError("Publication evidence changed since outbox preparation")
     except (ValueError,KeyError,TypeError,OSError,RuntimeError,subprocess.SubprocessError) as error:
         if isinstance(error,GitCleanupUnconfirmed):queue.pause("Publication inspection cleanup requires verification",recovery=True)
@@ -1082,6 +1101,7 @@ def _block_integration(queue,config,row,result,summary,error=None):
     from . import merge_train
     if isinstance(error,GitCleanupUnconfirmed):
         queue.pause("Integration inspection cleanup requires verification",recovery=True)
+    if error is not None and _checks_differ(config,json.loads(row["approval"])):result={**result,"checks_differed":True}
     project=config.projects.get(json.loads(row["approval"])["project"])
     if "ticket" not in result and result.get("ticketing") and project:
         # Interrupted between admission and recording: find this exact PR head's own ticket.

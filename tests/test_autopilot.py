@@ -80,6 +80,128 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.assertEqual((autonomy.abandoned(self.q, self.project) or {}).get('pr'), 12 if drafts else None)
         self.work();self.finish();self.assertEqual([self.calls.count(k) for k in ('discovery', 'author', 'review', 'final')], [1, 1, 1, finals])
 
+    def replanned(self, finals):
+        """The operator changes the checks. The patch and its first review stay, and nothing counts as an attempt."""
+        self.style_check(broken=False);self.work();self.assertEqual(autonomy.abandoned(self.q, self.project)['pr'], 12)
+        self.finish();self.assertEqual([self.calls.count(k) for k in ('discovery', 'author', 'review', 'final')], [1, 1, 1, finals])
+        # The merged candidate passed the new checks.
+        checks = [json.loads(r[0])['local_validation']['checks'] for r in self.q.db.execute("SELECT result FROM tasks WHERE json_extract(payload,'$.candidate')=?", (self.candidate,))]
+        self.assertEqual([[c['name'] for c in run] for run in checks], [['regression', 'style']])
+
+    def test_changed_checks_after_publication_keep_the_fix(self):self.work();self.publish();self.replanned(1)
+
+    def test_changed_checks_during_full_checks_keep_the_fix(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.replanned(1)
+
+    def test_changed_checks_after_the_final_review_keep_the_fix_but_not_that_review(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();self.replanned(2)
+
+    def test_changed_checks_wait_until_the_host_settled_what_it_may_have_sent(self):
+        self.work();first = self.q.db.execute('SELECT approval,result FROM correction_publications').fetchone();self.style_check(broken=False);self.work()
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0], 'ready')
+        request = bridge_request(self.q, self.cfg, self.project, {'action': 'next_publication'});self.assertIs(request.pop('withdrawn'), True)
+        bridge_request(self.q, self.cfg, self.project, {'action': 'publication_unsent', **request});self.work()
+        again = self.q.db.execute('SELECT approval,result FROM correction_publications').fetchone();branch = lambda row:json.loads(row['result'])['bundle']['plan']['branch']
+        self.assertNotEqual(first['approval'], again['approval']);self.assertNotEqual(branch(first), branch(again));self.finish()
+
+    def test_checks_changed_back_run_again_under_a_new_approval(self):
+        plan = self.plan;self.work();first = self.q.db.execute('SELECT approval FROM correction_publications').fetchone()[0];self.publish()
+        self.style_check(broken=False);self.work();self.publish(14);runs = len(self.runs());self.write_plan(checks=plan['checks']);self.work()
+        self.assertEqual(len(self.runs())-runs, 2);self.assertNotEqual(self.q.db.execute('SELECT approval FROM correction_publications').fetchone()[0], first);self.finish()
+
+    def runs(self):return self.q.db.execute("SELECT 1 FROM local_usage").fetchall()
+
+    def test_starting_over_survives_a_crash_at_any_point(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.setUp();self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();self.style_check(broken=False);real = autonomy.record
+                def crash(queue, project, text, **options):
+                    if late:real(queue, project, text, **options)
+                    if 'checks were changed' in text:raise KeyboardInterrupt
+                with patch.object(autonomy, 'record', side_effect=crash), self.assertRaises(KeyboardInterrupt):self.work()
+                self.restart();self.work();self.finish();self.assertEqual((self.calls.count('author'), self.calls.count('review')), (1, 1))
+
+    def lacking(self):
+        self.final = {'decision': 'checks_needed', 'findings': ['The device build did not run']};self.work();self.publish()
+        autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW)
+
+    def test_a_fix_that_lacks_checks_continues_once_they_exist_and_waits_again_if_they_are_not_enough(self):
+        self.lacking();self.work();self.work();self.assertEqual(self.calls.count('final'), 1)
+        self.style_check(broken=False);self.work();self.publish(14);autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work();self.work()
+        self.assertEqual(self.calls.count('final'), 2);self.assertEqual(self.q.db.execute('SELECT status FROM correction_continuations ORDER BY updated DESC').fetchone()[0], 'waiting_checks')
+        self.final = {};self.write_plan(cache_hours=23);self.work();self.finish();self.assertEqual([self.calls.count(k) for k in ('author', 'review', 'final')], [1, 1, 3])
+
+    def test_an_old_wish_for_checks_is_never_the_reason_for_a_later_failure(self):
+        self.lacking();self.work();flag = self.slow_check();flag.unlink();self.fix = None;self.work();self.publish(14)
+        autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);flag.write_text('');self.work()
+        row = self.findings()[0];self.assertEqual((row['status'], row['attempts']), ('open', 1));self.assertNotIn('device build', row['note'])
+
+    def test_newer_code_neither_ends_the_wait_for_checks_nor_loses_the_fix(self):
+        self.lacking();self.work();self.moved();self.work()
+        self.assertEqual((self.calls.count('final'), self.q.db.execute('SELECT count(*) FROM correction_publications').fetchone()[0]), (1, 0))
+        self.final = {};self.style_check(broken=False);self.work();self.finish();self.assertIn('It changed 1 files, none of them in this change (names are untrusted, at most 100 shown): ["other.txt"]', self.prompts[-1])
+
+    def test_newer_code_in_the_same_files_ends_the_wait_uncounted(self):
+        self.lacking();self.work();self.moved('core.py');row = self.findings()[0];self.assertEqual((row['status'], row['attempts'], row['restarts']), ('open', 0, 0))
+
+    def test_checks_asked_for_just_before_a_crash_and_newer_code_still_only_wait(self):
+        self.lacking();real = correction.advance_integrations
+        def killed(queue, config):
+            if 'final' in self.calls:raise KeyboardInterrupt
+            return real(queue, config)
+        with patch('kikiops.correction.advance_integrations', side_effect=killed), self.assertRaises(KeyboardInterrupt):self.work()
+        self.moved();self.work();self.assertEqual((self.calls.count('final'), self.findings()[0]['attempts']), (1, 0))
+        self.final = {};self.style_check(broken=False);self.work();self.finish()
+
+    def unjudged(self):
+        """The session ends before anything acts on what just happened."""
+        with patch.object(autonomy, '_track', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):self.work()
+
+    def test_changed_checks_never_reopen_work_a_person_took_over(self):
+        self.work();self.publish();self.github.closed = True;autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW)
+        self.assertIn('taken', self.q.db.execute('SELECT result FROM correction_integrations').fetchone()[0])
+        self.style_check(broken=False);self.work();self.assertEqual(self.findings()[0]['status'], 'dropped');self.assertIn('it is theirs now', self.log()[0])
+
+    def test_changed_checks_never_hide_that_a_merge_landed_another_way(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work()
+        self.q.db.execute("UPDATE merge_operations SET status='acknowledged',outcome=?", (json.dumps({'status': 'refused', 'reason': 'merged_differently'}),))
+        self.style_check(broken=False);self.unjudged();self.work();self.assertEqual(self.findings()[0]['status'], 'merged');self.assertIn('not exactly as KikiOps checked it', self.log()[0])
+
+    def test_changed_checks_give_no_second_chance_to_a_fix_that_broke_one(self):
+        before = self.plan['checks'];self.style_check(broken=False);self.fix = {**fixtures.FIX, 'core.py': 'value = 2  # BROKEN\n'}
+        with patch.object(autonomy, '_judge_checks', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):self.work()
+        self.write_plan(checks=before);self.work();row = self.findings()[0];self.assertEqual((row['status'], row['attempts']), ('open', 1));self.assertIn('pass without it: style', row['note'])
+
+    def test_changed_checks_give_no_second_chance_after_the_full_checks_failed(self):
+        flag = self.slow_check();flag.unlink();self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);flag.write_text('');real = correction.advance_integrations
+        def killed(queue, config):
+            if queue.db.execute("SELECT 1 FROM tasks WHERE status='waiting_owner' AND json_extract(payload,'$.candidate')=?", (self.candidate,)).fetchone():raise KeyboardInterrupt
+            return real(queue, config)
+        with patch('kikiops.correction.advance_integrations', side_effect=killed), self.assertRaises(KeyboardInterrupt):self.work()
+        self.write_plan(cache_hours=23);self.work();row = self.findings()[0];self.assertEqual((row['status'], row['attempts']), ('open', 1))
+
+    def test_changed_checks_and_newer_code_in_the_same_files_cost_nothing(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.style_check(broken=False)
+        # A check queued with the old plan is refused when it is its turn, and that ends the integration.
+        self.q.db.execute("UPDATE tasks SET status='failed',result='{}' WHERE json_extract(payload,'$.candidate')=?", (self.candidate,));self.unjudged()
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_integrations').fetchone()[0], 'blocked')
+        self.moved('core.py');self.work();row = self.findings()[0];self.assertEqual((row['status'], row['attempts'], row['restarts']), ('open', 0, 0))
+
+    def test_checks_changed_while_a_fix_is_judged_cost_nothing(self):
+        real = autonomy._judge_checks
+        def changed(*args):self.write_plan(cache_hours=23);raise ValueError('Approve the exact private plan digest from a fresh preview')
+        with patch.object(autonomy, '_judge_checks', side_effect=lambda *a:changed(*a) if self.plan['cache_hours'] != 23 else real(*a)):self.work()
+        self.assertEqual([self.findings()[0][k] for k in ('attempts', 'restarts')], [0, 0]);self.finish()
+
+    def test_a_moved_publication_from_an_older_version_still_merges(self):
+        self.work();self.publish();self.moved();self.work();row = self.q.db.execute('SELECT approval FROM correction_publications').fetchone();old = json.loads(row[0]);del old['started_over']
+        self.q.db.execute('UPDATE correction_publications SET approval=?', (json.dumps(old),));self.q.db.execute('DELETE FROM correction_integrations');self.work();self.finish()
+
+    def test_changed_checks_wait_for_an_unsettled_merge(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);self.work()
+        self.q.db.execute("UPDATE merge_operations SET status='claimed',claim_id='x'");self.style_check(broken=False);self.work()
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_integrations').fetchone()[0], 'exported');self.assertEqual(self.findings()[0]['status'], 'fixing')
+
     def test_other_commits_before_publication_keep_the_fix(self):
         self.work();row = self.q.db.execute("SELECT author_task,approval FROM correction_publications WHERE status='ready'").fetchone()
         correction.block_unsent(self.q, self.project, row[0], correction.proposal.digest(correction.canonical(json.loads(row[1]))));self.carried(drafts=False)
@@ -265,7 +387,7 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
             row = self.q.db.execute("SELECT approval,result FROM correction_publications").fetchone();plan = json.loads(row['result'])['bundle']['plan']
             return row['approval'], plan['branch'], plan['base_sha']
         self.work();first = outbox();self.publish();self.moved();self.work();second = outbox()
-        self.assertEqual(second[1], f'{first[1]}-{self.remote_base[:12]}');self.assertEqual(second[2], self.remote_base)
+        self.assertRegex(second[1], f"^{first[1].rpartition('-')[0]}-{self.remote_base[:12]}-[0-9]{{10}}$");self.assertEqual(second[2], self.remote_base)
         self.assertNotEqual(json.loads(first[0])['base'], json.loads(second[0])['base'])
 
     def test_candidate_for_an_older_base_waits_for_the_move(self):
@@ -320,7 +442,59 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.remote('update-ref', 'refs/heads/hand', self.candidate)
         self.git('fetch', '-q', str(self.remote_repo), 'hand', cwd=self.upstream);self.git('reset', '-q', '--hard', 'FETCH_HEAD', cwd=self.upstream)
         self.remote_base = self.candidate;self.assertTrue(self.sync());self.assertEqual(self.findings()[0]['status'], 'merged')
-        self.assertIn('Someone merged it by hand', self.log()[0]);self.assertIsNone(correction.integration_request(self.q, self.project));self.work();self.assertEqual(self.calls.count('author'), 1)
+        self.assertIn('Someone merged it by hand', self.log()[0]);self.assertIsNone(correction.integration_request(self.q, self.project));self.assertIsNone(autonomy.abandoned(self.q, self.project));self.work();self.assertEqual(self.calls.count('author'), 1)
+
+    def merge_by_hand(self, head, remote=None):
+        """The owner merges one of KikiOps' own PRs, on top of whatever else was merged."""
+        if not hasattr(self, 'upstream'):self.commit()
+        self.git('fetch', '-q', str(remote or self.remote_repo), head, cwd=self.upstream)
+        self.git('-c', 'user.name=F', '-c', 'user.email=f@example.invalid', 'merge', '-q', '--no-ff', '-m', 'Merge by hand', head, cwd=self.upstream)
+        self.remote_base = self.git('rev-parse', 'HEAD', cwd=self.upstream);self.assertTrue(self.sync())
+        self.assertEqual(self.findings()[0]['status'], 'merged');self.assertIn('PR #12 is merged', self.log()[0])
+        self.work();self.assertEqual((self.calls.count('author'), self.findings()[0]['status']), (1, 'merged'))
+
+    def test_a_waiting_fix_the_owner_merges_by_hand_is_not_written_again(self):self.lacking();self.work();self.merge_by_hand(self.head)
+
+    def test_a_fix_merged_by_hand_before_its_missing_checks_were_noted_is_not_written_again(self):
+        self.lacking();real = correction.advance_integrations
+        def killed(queue, config):
+            if 'final' in self.calls:raise KeyboardInterrupt
+            return real(queue, config)
+        with patch('kikiops.correction.advance_integrations', side_effect=killed), self.assertRaises(KeyboardInterrupt):self.work()
+        self.merge_by_hand(self.head)
+
+    def test_an_older_draft_merged_by_hand_ends_the_fix_and_its_newer_draft(self):
+        self.work();self.publish();old = self.head, self.remote_repo;self.moved();self.work();self.publish(14);self.merge_by_hand(*old)
+        self.assertEqual({autonomy.abandoned(self.q, self.project)['pr'] for _ in range(2)}, {12, 14})
+
+    def put_back(self, name, step):
+        """The operator edits the plan just before one step of the controller, and puts it back right after."""
+        real = getattr(correction, name);text = self.plan_path.read_text();done = []
+        def advance(queue, config):
+            if done or not step():return real(queue, config)
+            done.append(1);self.plan_path.write_text(json.dumps({**self.plan, 'cache_hours': 23}));real(queue, config);self.plan_path.write_text(text)
+        with patch.object(correction, name, side_effect=advance):self.work()
+        self.assertTrue(done)
+
+    def unharmed(self):
+        self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
+        self.finish();self.assertEqual((self.calls.count('author'), self.calls.count('review')), (1, 1))
+
+    def test_checks_edited_and_put_back_while_the_new_test_runs_cost_nothing(self):
+        self.put_back('advance_continuations', lambda:self.q.db.execute("SELECT 1 FROM correction_continuations WHERE status='validating'").fetchone()
+                      and not self.q.db.execute("SELECT 1 FROM tasks WHERE status IN ('ready','running')").fetchone())
+        self.unharmed()
+
+    def test_checks_edited_and_put_back_during_full_checks_cost_nothing(self):
+        self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW)
+        self.put_back('advance_integrations', lambda:self.q.db.execute("SELECT 1 FROM tasks WHERE status='complete' AND json_extract(payload,'$.candidate')=?", (self.candidate,)).fetchone())
+        self.unharmed()
+
+    def test_checks_edited_and_put_back_never_excuse_a_fix_that_failed_them(self):
+        flag = self.slow_check();flag.unlink();self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW);flag.write_text('')
+        self.put_back('advance_integrations', lambda:self.q.db.execute(
+            "SELECT 1 FROM tasks WHERE status='waiting_owner' AND json_extract(payload,'$.candidate')=?", (self.candidate,)).fetchone())
+        row = self.findings()[0];self.assertEqual((row['status'], row['attempts']), ('open', 1))
 
     def test_very_long_path_never_hides_other_edited_files(self):
         folder = self.repo/('a'*200)/('b'*200)/('c'*200);folder.mkdir(parents=True);(folder/'x').write_text('1');(self.repo/'core.py').write_text('edited\n')

@@ -11,6 +11,7 @@ from .github import SHA
 from .local_validation import digest
 from .store import task_input_digest
 
+DECISIONS=['merge','changes_requested','checks_needed','escalate']
 HEX=re.compile(r'^[0-9a-f]{64}$')
 BINDING={'repository','pr','head','base','candidate','tree','diff_digest','policy_digest',
          'validation_plan_digest','validation_receipt_digest'}
@@ -36,7 +37,7 @@ def routine_policy(raw,project):
 def review_schema():
     from .runner import SCHEMA
     schema=deepcopy(SCHEMA)
-    schema['properties'].update({'decision':{'type':'string','enum':['merge','changes_requested','escalate']},
+    schema['properties'].update({'decision':{'type':'string','enum':DECISIONS},
                                  'product_change':{'type':'boolean'},'blocking_findings':{'type':'boolean'}})
     schema['required']+=['decision','product_change','blocking_findings']
     return schema
@@ -48,7 +49,7 @@ def validate_review(report):
     if not isinstance(report,dict) or set(report)!=set(review_schema()['required']):
         raise ValueError('Explicit structured integration decision required; legacy reports are advisory')
     validate({k:v for k,v in report.items() if k not in extra})
-    if (report['decision'] not in ('merge','changes_requested','escalate')
+    if (report['decision'] not in DECISIONS
             or type(report['product_change']) is not bool or type(report['blocking_findings']) is not bool):
         raise ValueError('Invalid integration review decision')
     return report

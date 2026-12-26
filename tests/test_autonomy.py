@@ -141,7 +141,7 @@ class Fixture:
         if not request:return None
         self.assertIs(request.pop('withdrawn'), False)
         author = request['author_task'];bundle = correction.publication_export(self.q, self.cfg, author, local=self.local)['bundle']
-        self.remote_repo = self.root/f"remote-{author}-{bundle['plan']['base_sha'][:8]}.git"
+        self.remote_repo = self.root/f"remote-{author}-{number}-{bundle['plan']['base_sha'][:8]}.git"
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(self.remote_repo)], check=True, capture_output=True)
         store = self.q.state.resolve()/'corrections'/bundle['plan']['correction']['preparation_digest']/'objects.git'
         self.remote('fetch', '-q', str(store), 'refs/kikiops/correction');self.tree = bundle['plan']['correction']['correction_tree']
@@ -208,7 +208,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
         self.publish();self.observed();self.work();self.assertEqual(self.calls[-2:], ['review', 'final'])
         # None of them is told to refuse or ask again about what the owner already approved.
         self.assertIn(f'CONTROLLER RECORD: the owner approved findings [{held}].', self.prompts[-3]);self.assertIn('beyond what the CONTROLLER RECORD says the owner approved', self.prompts[-1])
-        for prompt in self.prompts[-3:]:self.assertIn('A change the owner approved is relevant even though it alters intended behavior', prompt)
+        for prompt in self.prompts[-3:-1]:self.assertIn('A change the owner approved is relevant even though it alters intended behavior', prompt)
         for prompt in self.prompts[-2:]:self.assertIn(f'CONTROLLER RECORD: of the offered findings [{held}], this change must fully fix [{held}]', prompt);self.assertIn(f'The owner approved findings [{held}]', prompt)
 
     def test_unsafe_or_unclear_candidates_are_dropped_and_never_fixed(self):
@@ -267,10 +267,98 @@ class AutonomyTests(Fixture, unittest.TestCase):
     def test_every_agent_checks_relevance_and_reviewers_see_what_the_owner_will_read(self):
         self.work();self.publish();self.observed();self.work()
         self.assertEqual(self.calls, ['discovery', 'author', 'review', 'final'])
-        for prompt in self.prompts:self.assertIn('BIG PICTURE: judge the change against the whole product', prompt)
-        for prompt, answer in zip(self.prompts[2:], ('send_back', 'changes_requested')):
-            self.assertIn(f'that the code does not support, list that as a finding and use {answer}.', prompt)
-            self.assertIn('which the owner will read (untrusted): "Corrected the value."', prompt)
+        # Relevance is checked before the first review ends, and not searched for again after it.
+        for prompt in self.prompts[:3]:self.assertIn('BIG PICTURE: the problem must be real and reachable', prompt);self.assertIn('not the whole codebase', prompt)
+        self.assertIn('that the code does not support, list that as a finding and use send_back.', self.prompts[2])
+        self.assertNotIn('BIG PICTURE', self.prompts[3]);self.assertIn('or its summary is incorrect, list that as a finding and use changes_requested.', self.prompts[3])
+        self.assertIn('No newer code was merged since the first review.', self.prompts[3])
+        for prompt in self.prompts[2:]:self.assertIn('which the owner will read (untrusted): "Corrected the value."', prompt)
+
+    def test_reviewers_are_told_which_checks_did_not_run(self):
+        gap = {'name': 'device-build', 'reason': 'This image has no device tools', 'covered_by': 'The hosted release build'}
+        self.write_plan(known_gaps=[gap]);self.work();self.publish();self.observed();self.work()
+        for prompt in self.prompts[2:]:self.assertIn(f'KikiOps runs only these checks: regression. These checks did NOT run and will not run here: {json.dumps([gap])}.', prompt)
+        self.assertIn('Judge that for every check that did not run, and refuse the merge if so.', self.prompts[3])
+
+    def test_no_listed_gap_never_reads_as_everything_checked(self):
+        before = digest(self.plan);self.write_plan(known_gaps=[]);self.assertEqual(digest(self.plan), before)
+        self.work();self.assertIn('No missing check is listed. That does not mean that everything was checked.', self.prompts[2])
+
+    def lacking(self, **changes):
+        """The final reviewer finds the fix right, but wants a check nobody ran."""
+        self.final = {'decision': 'checks_needed', 'risk': 'UNKNOWN', 'findings': ['The device build did not run'], **changes}
+        self.work();self.publish();self.observed();self.work()
+
+    def flow(self):return tuple(self.q.db.execute('SELECT status FROM correction_continuations ORDER BY author_task DESC').fetchone())[0]
+
+    def test_a_right_fix_that_lacks_checks_waits_without_costing_or_blocking_anything(self):
+        self.lacking();row = self.findings()[0]
+        self.assertEqual((row['status'], row['attempts'], row['restarts'], self.flow()), ('fixing', 0, 0, 'waiting_checks'))
+        self.assertIn('these checks are missing: The device build did not run', self.log()[0])
+        # Its draft closes, its lane and its history copy are free, and it uses no slot.
+        self.assertEqual(autonomy.abandoned(self.q, self.project)['pr'], 12);self.assertEqual(self.copies(), [])
+        self.assertEqual(self.q.db.execute("SELECT count(*) FROM merge_train WHERE status IN ('queued','reserved')").fetchone()[0], 0)
+        for name in ('other.py', 'test_other.py'):(self.repo/name).write_text('value = 1\n')
+        self.git('add', '.');self.git('commit', '-qm', 'Other files');self.next_day()
+        self.set_rules(max_waiting_findings=1);self.found = [candidate(title='Another one', paths=['other.py', 'test_other.py'], regression_paths=['test_other.py'])];self.addressed = [2];before = len(self.calls)
+        with patch.object(self, 'originals', {n: 'value = 1\n' for n in ('other.py', 'test_other.py')}), patch.object(self, 'fix', {'other.py': 'value = 2\n', 'test_other.py': 'value = 3\n'}):self.work()
+        self.assertEqual(self.calls[before:], ['discovery', 'author', 'review'])
+
+    def test_a_fix_that_waits_for_checks_is_given_up_after_a_week_and_says_why(self):
+        self.lacking();self.found = [];self.work();self.assertEqual(self.findings()[0]['status'], 'fixing')
+        self.q.db.execute('UPDATE correction_continuations SET updated=updated-7*86400');self.work();row = self.findings()[0]
+        self.assertEqual((row['status'], row['attempts']), ('dropped', 0));self.assertIn('within 7 days: The device build did not run', self.log()[0])
+
+    def test_asking_for_checks_never_hides_a_severe_risk_or_a_business_change(self):
+        for changes in ({'risk': 'HIGH'}, {'product_change': True}):
+            with self.subTest(changes=changes):self.setUp();self.lacking(**changes);self.assertEqual(self.findings()[0]['status'], 'owner')
+
+    def test_a_fix_that_is_wrong_is_still_a_failed_attempt(self):
+        self.lacking(decision='changes_requested');row = self.findings()[0];self.assertEqual((row['status'], row['attempts']), ('open', 1))
+
+    def test_changed_checks_during_the_first_review_cost_nothing(self):
+        real = self.answer
+        def answer(keys):
+            if 'verdict' in keys:self.style_check(broken=False)
+            return real(keys)
+        with patch.object(self, 'answer', side_effect=answer):self.work()
+        self.assertEqual([self.findings()[0][k] for k in ('status', 'attempts', 'restarts')], ['fixing', 0, 0]);self.assertIsNotNone(self.publish())
+
+    def test_changed_checks_while_a_check_runs_cost_nothing(self):
+        real = self.run_task;left = [1]
+        def run(task):
+            if left:left.pop();self.style_check(broken=False)
+            return real(task)
+        with patch.object(self, 'run_task', side_effect=run):self.work()
+        self.assertEqual([self.findings()[0][k] for k in ('status', 'attempts', 'restarts')], ['fixing', 0, 0]);self.assertIsNotNone(self.publish())
+
+    def test_changed_checks_give_no_second_chance_to_a_refused_fix(self):
+        real = correction.advance_integrations;self.final = {'decision': 'changes_requested', 'findings': ['It is wrong']}
+        self.work();self.publish();self.observed()
+        def killed(queue, config):
+            if 'final' in self.calls:raise KeyboardInterrupt
+            return real(queue, config)
+        with patch('kikiops.correction.advance_integrations', side_effect=killed), self.assertRaises(KeyboardInterrupt):self.work()
+        self.style_check(broken=False);self.work();row = self.findings()[0]
+        self.assertEqual((row['status'], row['attempts']), ('open', 1));self.assertIn('It is wrong', row['note'])
+
+    def test_nothing_is_judged_while_the_private_files_name_different_checks(self):
+        self.work();self.publish();self.observed();before = self.project.integration_policy.read_text();self.style_check(broken=False);after = self.project.integration_policy.read_text()
+        self.project.integration_policy.write_text(before);self.work()
+        self.assertIn('names another validation plan', self.log()[0]);self.assertEqual([self.findings()[0][k] for k in ('status', 'attempts')], ['fixing', 0])
+        self.project.integration_policy.write_text(after);self.work()
+        self.assertEqual([self.findings()[0][k] for k in ('status', 'attempts', 'restarts')], ['fixing', 0, 0]);self.assertIsNotNone(self.publish(13))
+
+    def test_a_publication_from_an_older_version_still_settles(self):
+        real = correction._publication_bundle
+        with patch.object(correction, '_publication_bundle', side_effect=lambda *a, **k:real(*a, worded=False)):self.work()
+        plan = json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']
+        self.assertNotIn('title', plan);self.assertRegex(plan['branch'], r'^kikiops/proposal-\d+-[0-9a-f]{16}$');self.assertIsNotNone(self.publish())
+
+    def test_pull_request_wording_names_only_what_the_change_fixes(self):
+        self.found = [candidate(title='first', severity='P1'), candidate(title='Second is `wrong` for @someone, see #12'), candidate(title='third')]
+        self.addressed = [2, 3];self.work();plan = json.loads(self.q.db.execute('SELECT result FROM correction_publications').fetchone()[0])['bundle']['plan']
+        self.assertEqual((plan['title'], plan['summary']), ('Second is wrong for someone, see 12 (and 1 related)', 'Corrected the value.'))
 
     def test_text_in_a_change_cannot_pose_as_the_owners_rule(self):
         from kikiops.config import skill
@@ -469,9 +557,10 @@ class AutonomyTests(Fixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'running again'):correction.publication_export(self.q, self.cfg, row['author_task'], local=self.local)
         self.assertEqual(self.q.db.execute('SELECT status FROM correction_publications').fetchone()[0], 'ready')
 
-    def test_changed_checks_release_a_fix_that_waits_for_the_base(self):
-        self.style_check(broken=True);self.work();self.write_plan(checks=self.plan['checks'][:1]);self.work();row = self.findings()[0]
-        self.assertEqual((row['status'], row['attempts'], row['restarts']), ('open', 0, 0));self.assertIn('checks were changed', self.log()[0])
+    def test_changed_checks_continue_a_fix_that_waits_for_the_base(self):
+        self.style_check(broken=True);self.work();self.assertIsNone(self.publish());self.write_plan(checks=self.plan['checks'][:1]);self.work();row = self.findings()[0]
+        self.assertEqual((row['status'], row['attempts'], row['restarts']), ('fixing', 0, 0));self.assertTrue(any('checks were changed, so this fix is being checked again' in t for t in self.log()))
+        self.assertIsNotNone(self.publish());self.assertEqual(self.calls, ['discovery', 'author', 'review'])
 
     def test_the_log_says_why_a_fix_could_not_be_prepared(self):
         import os

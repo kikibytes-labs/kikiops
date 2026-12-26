@@ -11,7 +11,7 @@ Unattended, it runs in two places. A **host** (the Mac) is the only side that ta
 ## Rules that shape every change
 
 1. **Do not involve the owner.** Work runs from finding to merge without approval. Only a change to business logic, or one that could cause severe or irreversible harm, waits for the owner. Being unsure means "send it back", never "ask".
-2. **Be relevant and correct in the big picture.** Check that a problem is real, reachable and worth fixing for the whole product, and that the fix agrees with everything else that implements or describes the same rule. Never write a guess or an incorrect statement in code, comments, tests, docs or summaries.
+2. **Be relevant and correct in the big picture.** Check that a problem is real and reachable, and that the fix agrees with the other code and docs for the same rule. Read only what that takes, not the whole codebase. Never state a guess as a fact in code, comments, tests, docs or summaries.
 3. **Group related work and keep few pull requests open.** Do not build a backlog.
 4. **Work alongside people.** Someone may push, merge or edit at any moment. Follow their code, never overwrite it, and leave a pull request alone once a person takes it over.
 5. **Keep the log readable.** The owner reads one plain-English log instead of approving things. Say what changed and why it matters, and report problems honestly.
@@ -51,7 +51,7 @@ When you change an agent's rules, check the prompt in `runner.py`, the role file
 - Check outside input for its exact fields, types and size before using it. `type(x) is int` matters where `True` would pass as a number.
 - Refuse with a `ValueError` that says what was expected. Never include private content in an error or log.
 - Catch specific errors. Catch everything only to clean up, then raise again or record that cleanup failed.
-- Missing or unclear evidence means "not proven", never "passed".
+- Missing or unclear evidence means "not proven", never "passed". Say which checks did not run.
 
 **State and processes**
 - Change related rows in one `queue.transaction()`. Pass values as SQL parameters.

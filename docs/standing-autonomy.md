@@ -375,7 +375,7 @@ version refuses publications that a newer VM prepared.
 
 ## Dashboard controls
 
-Open the [Mac dashboard](../README.md#open-the-live-mac-dashboard) to follow one change across tasks. The Mac checks the enrolled VM controller identity. A read opens the existing SQLite database in read-only mode. A decision rechecks a held finding and the latest reassessment under the guest controller lock. No browser request can grant a merge exemption. Rework is a read-only analysis with the owner's feedback. Its finding remains held, and returns to the dashboard inbox once the analysis finishes. Neither Start nor Stop acknowledges recovery.
+Open the [Mac dashboard](../README.md#open-the-live-mac-dashboard) to follow one change across tasks. The Mac checks the enrolled VM controller identity. A read opens the existing SQLite database in read-only mode. A decision rechecks a held finding and the latest reassessment under the guest controller lock. No browser request can grant a merge exemption. Rework is a read-only analysis with the owner's feedback. Its finding remains held, and returns to the dashboard inbox once the analysis finishes. Neither Start nor Stop acknowledges recovery. **Check and continue** does, once KikiOps has found no process or container of the interrupted step.
 
 ## Commands
 

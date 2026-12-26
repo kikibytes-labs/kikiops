@@ -1,6 +1,7 @@
 from __future__ import annotations
 import time
 import json
+import os
 import subprocess
 from .runner import Pause, validate
 from .config import live_providers_authorized, provider_for
@@ -67,6 +68,37 @@ def heal_after_restart(queue, config):
         if project.autonomy_policy:record(queue,project.name,"The machine restarted in the middle of a step. Nothing of it is still running, so KikiOps went on by itself.")
     return True
 
+def still_running(config):
+    """What may be left of an interrupted step, in plain words. The caller holds the controller lock, so no session runs."""
+    from .local_validation import containers_left
+    from .validation_queue import project_plan
+    found=[];places=[str(config.state.resolve()),*(str(p.path.resolve()) for p in config.projects.values())]
+    try:
+        for row in subprocess.run(["ps","-ww","-eo","pid=,uid=,args="],capture_output=True,text=True,timeout=20,check=True).stdout.splitlines():
+            _,user,command=row.split(None,2);names={word.rsplit("/",1)[-1] for word in command.split()[:2]}
+            if int(user)!=os.getuid():continue
+            if names&{"codex","claude"}:found.append("an agent")
+            elif "git" in names and any(place in command for place in places):found.append("a Git process")
+    except (OSError,ValueError,subprocess.SubprocessError):found.append("perhaps a process, because they could not be listed")
+    try:
+        if any(containers_left(project_plan(config,p)) for p in config.projects.values() if p.validation_plan):found.append("a container")
+    except (OSError,ValueError,RuntimeError,AttributeError,subprocess.SubprocessError):found.append("perhaps a container, because the engine does not answer")
+    return list(dict.fromkeys(found))
+
+def check_and_continue(queue, config):
+    """The owner asks to go on after an interrupted step. True once nothing of it is proven left, else what may still run."""
+    from .autonomy import record
+    from .correction import recover_continuations
+    recover_continuations(queue,config)
+    queue.recover()
+    if queue.control("recovery_pending")!="1" and not markers_left(queue):return True
+    if found:=still_running(config):return "Still running: "+", ".join(found)+". Try again when it has ended."
+    for path in (queue.state/"validation").glob("active*.json"):path.unlink()
+    queue.resume(acknowledge_recovery=True)
+    for project in config.projects.values():
+        if project.autonomy_policy:record(queue,project.name,"You asked to continue after an interrupted step. Nothing of it was still running.")
+    return True
+
 def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False,
           local_runner=None,local_only=False):
     """Dispatch independent ready tasks; background mode uses the durable rolling allowance."""
@@ -81,7 +113,8 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
         nonlocal stop_reason
         stop_reason=reason
         return processed,reason
-    with controller_lock(queue.state):
+    # A look at whether a session runs holds the lock for an instant.
+    with controller_lock(queue.state,wait=2):
         from .correction import recover_continuations,remove_old_copies
         recover_continuations(queue,config)
         queue.recover()

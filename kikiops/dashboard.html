@@ -173,6 +173,9 @@ button.event:hover strong,.entry:hover strong,tr:hover .task {color:var(--accent
 .ci-meter progress::-moz-progress-bar {background:var(--tone,var(--blue))}
 .ci-meter span {color:var(--tone,var(--muted))}
 .ci-meter small {font-size:11px}
+.outcome {display:grid;gap:6px;justify-items:start}
+.outcome small {font-size:11px;white-space:normal;color:var(--muted)}
+.next-step {font-weight:600}
 .check-set .ci-meter {margin:16px 0;font-size:14px;gap:8px}
 .check-set .ci-meter small {font-size:13px}
 .check-set .ci-meter progress {height:9px}
@@ -763,13 +766,14 @@ function renderControl() {
   control.hidden=monitor;
   control.disabled=commandPending||phase==="stopping";
   control.classList.toggle("stop",active);
-  control.replaceChildren(icon(active?"stop":"play"),phase==="stopping"?"Stopping…":active?"Stop KikiOps":"Start KikiOps");
+  const recover=data.recovery_pending&&!active;
+  control.replaceChildren(icon(active?"stop":"play"),phase==="stopping"?"Stopping…":active?"Stop KikiOps":recover?"Check and continue":"Start KikiOps");
   const errors={attention:"Autopilot reported a problem. Check the private change log.",
     session_failed:"Autopilot could not finish. Check the private log and whether another cycle is already running."};
   let notice=errors[error]||"";
-  if(data.recovery_pending) notice="A step was interrupted and part of it may still run. Start KikiOps to continue if the VM has restarted since. Otherwise verify abandoned workers and containers have stopped before acknowledging recovery in the CLI.";
+  if(data.recovery_pending) notice="A step was interrupted. Check and continue makes sure that nothing of it still runs, then goes on.";
   else if(data.paused&&data.session.operator_paused) notice="New work is paused. Start KikiOps to resume.";
-  else if(data.paused) notice="KikiOps paused itself, for example at a usage limit. It continues once per daily cycle. Start KikiOps to try now, or inspect the cause with kikiops status.";
+  else if(data.paused) notice="KikiOps paused itself, for example at a usage limit. It continues in the next daily cycle. Start KikiOps to try now.";
   else if(ended&&!notice) notice="The last session ended without finishing. Start KikiOps to continue its work.";
   else if(external&&!notice) notice="This dashboard does not own the recorded session. Check its terminal for current process status.";
   $("notice").textContent=notice;
@@ -985,6 +989,7 @@ function ciFor(id) {
   return data.ci.entries.find(c=>c.review_id===id);
 }
 function ciStatus(ci) {
+  if(ci?.earlier) return "unknown";
   if(ci?.waiting) return "pending";
   if(!ci?.total) return "unknown";
   const c=ci.counts;
@@ -998,7 +1003,7 @@ function ciStatus(ci) {
 function ciMeter(ci,compact=false) {
   const meter=el(compact?"button":"div",undefined,"ci-meter "+ciStatus(ci));
   const counts=Object.entries(ci.counts).filter(([,n])=>n).map(([state,n])=>n+" "+label(state).toLowerCase()).join(" · ");
-  const summary=ci.waiting?"Waiting":ci.total?ci.finished+" / "+ci.total+" finished":"No checks reported";
+  const summary=ci.earlier?"Earlier try":ci.waiting?"Waiting":ci.total?ci.finished+" / "+ci.total+" finished":"No checks reported";
   const bar=el("progress");
   bar.max=ci.total||1;bar.value=ci.finished;
   bar.setAttribute("aria-label","CI checks finished");
@@ -1161,6 +1166,17 @@ function discussion(view) {
   box.append(controls,message);
   return box;
 }
+function nextAction(view) {
+  const again=view.action==="retry",box=el("section",undefined,"discussion");
+  const controls=el("div",undefined,"row decision"),message=el("p");
+  const go=el("button",again?"Try again":"Continue now","primary");
+  message.id="decision-message";message.setAttribute("role","alert");
+  go.onclick=()=>decide(view.action,view,"");
+  controls.append(go);
+  box.append(el("small",again?"KikiOps stopped after its last try. This gives the finding fresh attempts and puts it first.":
+    "Puts this finding first and starts KikiOps if it is not running. Limits, reviews and checks stay as they are."),controls,message);
+  return box;
+}
 async function decide(action,view,feedback) {
   if(commandPending||!taskId) return;
   const current=generation,id=taskId;
@@ -1248,7 +1264,9 @@ function renderDetail() {
     const review=data.review;
     const outcome=el("p","Change · "+label(review.state)+(review.pr?" · PR #"+review.pr:"")+(review.approved?" · Owner approved":""),"phase-label");
     body.append(outcome);
-    if(review.note&&!data.owner) body.append(el("p",review.note,"muted"));
+    if(review.next&&!data.owner) body.append(el("p",(review.next.startsWith("Next up")?"":"Next · ")+review.next,"next-step"));
+    if(review.note&&!data.owner&&review.note!==review.next) body.append(el("p",(review.tries||review.state==="open"?"Earlier try · ":"")+review.note,"muted"));
+    if(review.action) body.append(nextAction(review.action));
   }
   if(t.feedback) body.append(el("p","Owner feedback · "+t.feedback,"muted"));
   if(t.summary) body.append(el("p",t.summary));
@@ -1360,7 +1378,10 @@ function renderRecords() {
       const status=badge(r.status);
       if(r.status==="waiting_owner") status.replaceChildren(el("i",undefined,"dot"),"Owner decision");
       if(r.waiting) status.title=r.waiting;
-      add([cell,route,progress?ciMeter(progress,true):el("span","—","muted no-ci"),status,icon("right")],
+      const outcome=el("div",undefined,"outcome");
+      outcome.append(status);
+      if(r.next) outcome.append(el("small",r.next));
+      add([cell,route,progress?ciMeter(progress,true):el("span","—","muted no-ci"),outcome,icon("right")],
         ()=>openTask(r.id,true,"","step",r.review_id));
     }
   } else if(tasks) {
@@ -1524,20 +1545,21 @@ async function command(action) {
   const current=generation;
   request?.abort();request=undefined;
   $("control").disabled=true;
-  let failed=false;
+  let failed=false,reason="";
   try {
     const response=await api("/api/"+action,"POST");
     if(current!==generation) return;
     if(response.status===401) {lock("Token expired. Check the terminal.");return}
     failed=!response.ok;
+    if(failed&&action==="recover"&&response.status===409) reason=await response.text();
   } catch {
     failed=true;
   }
   if(current!==generation) return;
   commandPending=false;
   await refresh(true);
-  if(failed&&current===generation&&data&&$("notice").hidden) {
-    $("notice").textContent="Command could not be confirmed. Check the current session state before trying again.";
+  if(failed&&current===generation&&data&&($("notice").hidden||action==="recover")) {
+    $("notice").textContent=reason||"Command could not be confirmed. Check the current session state before trying again.";
     $("notice").hidden=false;
   }
 }
@@ -1552,11 +1574,11 @@ $("refresh").onclick=()=>refresh(true);
 $("control").onclick=()=>{
   const s=data.session;
   if(s.phase!=="stopped") return command("stop");
-  $("confirm-text").textContent="This starts one live autopilot cycle using your configured agents and local checks. Eligible changes can publish and merge. Stop pauses new dispatch after current work. Closing the browser leaves the cycle running.";
+  $("confirm-text").textContent=(data.recovery_pending?"KikiOps first checks that no session, agent, Git process or container of the interrupted step is left. ":"")+"This starts one live autopilot cycle using your configured agents and local checks. Eligible changes can publish and merge. Stop pauses new dispatch after current work. Closing the browser leaves the cycle running.";
   $("confirm").showModal();
 };
 $("cancel").onclick=()=>$("confirm").close();
-$("start").onclick=()=>{$("confirm").close();command("start")};
+$("start").onclick=()=>{$("confirm").close();command(data.recovery_pending?"recover":"start")};
 $("close-stage").onclick=()=>selectStage("");
 $("inspect-owner").onclick=()=>selectStage("waiting_owner");
 $("inspect-rework").onclick=()=>showTasks();

@@ -6,8 +6,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from test_autonomy import Fixture, candidate
-from kikiops import autopilot
+from dataclasses import replace
+
+from test_autonomy import FIX, Fixture, candidate
+from kikiops import autonomy, autopilot
 from kikiops.dashboard import project_view
 from kikiops.dashboard_host import AutopilotView
 from kikiops.dashboard_security import make_server
@@ -62,6 +64,154 @@ class AutopilotDashboard(Fixture, unittest.TestCase):
         self.assertIn("+",diff["text"])
         self.assertNotIn(diff["text"], json.dumps(view))
 
+    def entry(self, title="The value is one instead of two"):
+        snapshot = handle(self.cfg,self.project,{"action":"status","selected":0})
+        row, = [r for r in project_view(snapshot,live=True)["reviews"]["entries"] if r["title"]==title]
+        return row, project_view(handle(self.cfg,self.project,{"action":"status","selected":row["id"]}),task_id=row["id"],review_id=row["review_id"],live=True)
+
+    def press(self, view, **changes):
+        action = view["review"]["action"]
+        return handle(self.cfg,self.project,dict(action,feedback="",**changes))
+
+    def failed_once(self):
+        self.fix = {**FIX,"core.py":"value = 3\n"}
+        self.work()
+        self.assertEqual((self.findings()[0]["status"],self.findings()[0]["attempts"]),("open",1))
+        self.fix = FIX
+
+    def test_an_open_finding_says_what_it_waits_for_and_shows_the_failed_try_as_earlier(self):
+        import re
+        self.failed_once()
+        row,view = self.entry()
+        self.assertEqual(row["status"],"open")
+        self.assertRegex(row["next"],r"^Waits for the next daily cycle (tomorrow )?at 13:00$")
+        self.assertEqual((view["review"]["next"],view["review"]["tries"]),(row["next"],1))
+        self.assertEqual([c["earlier"] for c in view["ci"]["entries"]],[True])
+        # The rules themselves answer, so a changed limit changes the text.
+        self.assertTrue(self.press(view))
+        self.cfg = replace(self.cfg,daily_max_jobs=self.q.usage_count())
+        self.assertRegex(self.entry()[0]["next"],r"^Waits for an AI run, free (tomorrow )?at about [0-2][0-9]:[0-5][0-9]\. Then press Continue now, or wait for the next daily run$")
+        # A run from just now frees up a day later, never "today at this same time".
+        self.assertIn("tomorrow",self.entry()[0]["next"])
+        self.cfg = replace(self.cfg,daily_max_jobs=50)
+        self.assertEqual(self.entry()[0]["next"],"Next up")
+        self.q.control("base_checks:fixture",json.dumps({**autonomy._known(self.q,self.project),"failing":["style"]}))
+        self.assertIn("main branch passes style",self.entry()[0]["next"])
+        self.q.control("base_checks:fixture","")
+        autonomy.set_editing(self.q,self.project,["core.py"])
+        self.assertEqual(self.entry()[0]["next"],"Waits while someone is editing its files")
+        autonomy.set_editing(self.q,self.project,[])
+        self.q.pause("x",recovery=True)
+        self.assertEqual(self.entry()[0]["next"],"Waits until an interrupted step has been checked")
+
+    def test_the_free_time_is_when_a_run_can_really_be_claimed(self):
+        self.work()
+        limit = self.q.usage_count()
+        free = self.q.allowance_free_at("usage",limit)
+        self.assertGreaterEqual(self.q.usage_count(free-1),limit)
+        self.assertLess(self.q.usage_count(free),limit)
+        self.assertIsNone(self.q.allowance_free_at("usage",limit+1))
+
+    def test_a_fix_in_progress_says_its_next_step(self):
+        self.work()
+        self.assertEqual(self.entry()[0]["next"],"The Mac opens its pull request next")
+        self.publish()
+        self.assertEqual(self.entry()[0]["next"],"The Mac checks next whether it can be merged")
+        self.q.db.execute("UPDATE tasks SET status='ready' WHERE json_extract(payload,'$.kind')='proposal_review'")
+        full,self.cfg = self.cfg,replace(self.cfg,daily_max_jobs=self.q.usage_count())
+        self.assertRegex(self.entry()[0]["next"],r"free .*\. Then press Start KikiOps, or wait for the next daily run$")
+        self.cfg = full;self.q.db.execute("UPDATE tasks SET status='complete' WHERE json_extract(payload,'$.kind')='proposal_review'")
+        self.observed()
+        self.assertEqual(self.entry()[0]["next"],"Next up: its checks")
+        self.work()
+        self.assertEqual(self.entry()[0]["next"],"Approved. The Mac merges it next")
+
+    def test_continue_now_goes_first_without_the_next_cycle_and_changes_nothing_twice(self):
+        self.failed_once()
+        self.q.db.execute("UPDATE discovered_findings SET severity='P3'")
+        self.git("commit","-qm","Unrelated","--allow-empty")
+        self.found = []
+        self.work()
+        self.assertEqual(self.calls.count("author"),1)
+        view = self.entry()[1]
+        self.assertEqual(view["review"]["action"]["action"],"continue")
+        self.assertFalse(self.press(view,revision="0"*64))
+        self.assertTrue(self.press(view));log = self.log()
+        self.assertTrue(self.press(view));self.assertEqual(self.log(),log)
+        self.set_rules(max_open_fixes=1)
+        self.work()
+        row, = self.findings()
+        self.assertEqual((row["status"],row["attempts"],self.calls.count("author")),("fixing",1,2))
+        self.assertEqual(self.q.control("first:fixture"),"0")
+
+    def test_continue_now_never_passes_a_limit(self):
+        self.failed_once()
+        self.assertTrue(self.press(self.entry()[1]))
+        self.cfg = replace(self.cfg,daily_max_jobs=self.q.usage_count())
+        self.work()
+        self.assertEqual(self.calls.count("author"),1)
+        self.setUp();self.failed_once()
+        self.assertTrue(self.press(self.entry()[1]))
+        with patch.object(autonomy,"_fix_hold",return_value="Waits for another fix to finish"):
+            self.work()
+            self.assertEqual(self.entry()[0]["next"],"Waits for another fix to finish")
+        self.assertEqual(self.calls.count("author"),1)
+
+    def test_try_again_gives_only_what_was_tried_fresh_attempts(self):
+        self.fix = {**FIX,"core.py":"value = 3\n"}
+        self.work();self.next_day();self.work()
+        self.assertEqual((self.findings()[0]["status"],self.calls.count("author")),("dropped",2))
+        view = self.entry()[1]
+        self.assertEqual(view["review"]["action"]["action"],"retry")
+        self.fix = FIX
+        self.assertTrue(self.press(view))
+        self.assertFalse(self.press(view))
+        self.assertEqual((self.findings()[0]["status"],self.findings()[0]["attempts"]),("open",0))
+        self.work()
+        self.assertEqual((self.findings()[0]["status"],self.calls.count("author")),("fixing",3))
+        # What a rule or the owner refused was never tried and is not offered.
+        self.setUp()
+        self.decide(self.held(),"drop")
+        view = self.entry()[1]
+        self.assertIsNone(view["review"]["action"])
+        self.assertFalse(autonomy.put_first(self.q,self.project,1,again=True))
+
+    def test_check_and_continue_acknowledges_only_when_nothing_is_left(self):
+        from kikiops import controller
+        import os
+        state = str(self.cfg.state.resolve());me = os.getuid()
+        for processes,left,said in (("",False,None),(f"7 {me} /usr/bin/git -C {state}/corrections/a/objects.git fsck",False,"a Git process"),(f"7 {me} /usr/bin/codex exec -",False,"an agent"),
+                (f"7 {me} node /opt/bin/claude --print",False,"an agent"),("",True,"a container"),("",ValueError("no engine"),"the engine does not answer"),
+                (f"7 {me} git -C /somewhere/else status\n8 {me+1} /usr/bin/codex exec",False,None)):
+            with self.subTest(processes=processes,left=left):
+                self.setUp()
+                with self.boot("first"):
+                    self.crash("check");self.work()
+                self.assertEqual(self.q.control("recovery_pending"),"1")
+                with self.boot("first",left), patch.object(controller.subprocess,"run",return_value=Mock(stdout=processes.replace(state,str(self.cfg.state.resolve())))) as listed:
+                    answer = handle(self.cfg,self.project,{"action":"recover"})
+                # Without it, ps may cut off the path that shows whose process it is.
+                self.assertIn("-ww",listed.call_args.args[0])
+                markers = list((self.q.state/"validation").glob("active*.json"))
+                if said:
+                    self.assertIn(said,answer);self.assertEqual((self.q.control("recovery_pending"),len(markers)),("1",1))
+                else:
+                    self.assertIs(answer,True);self.assertEqual((self.q.control("recovery_pending"),markers),("0",[]))
+        from kikiops.store import controller_lock
+        with controller_lock(self.cfg.state), self.assertRaises(RuntimeError):handle(self.cfg,self.project,{"action":"recover"})
+
+    def test_a_session_start_waits_out_a_short_look_at_the_lock(self):
+        from kikiops.store import controller_lock
+        held,release = threading.Event(),threading.Event()
+        def look():
+            with controller_lock(self.cfg.state):held.set();release.wait(5)
+        looking = threading.Thread(target=look);looking.start();held.wait(5)
+        self.assertTrue(autopilot.session_running(self.cfg))
+        threading.Timer(0.3,release.set).start()
+        self.work()
+        looking.join(5)
+        self.assertIn("discovery",self.calls)
+
     def test_two_owner_findings_from_one_discovery_keep_independent_decisions(self):
         self.found = [candidate(title="One",risk="HIGH"),candidate(title="Two",changes_business_logic=True)]
         self.work()
@@ -81,10 +231,50 @@ class AutopilotDashboard(Fixture, unittest.TestCase):
         self.assertTrue(handle(self.cfg,self.project,{"action":"start"}))
         self.assertEqual([self.q.control(k) for k in ("operator_paused","recovery_pending","paused")],["0","1","1"])
 
-    def test_start_leaves_every_pause_but_the_owners_to_the_session(self):
-        self.q.pause("Usage limit")
-        self.assertTrue(handle(self.cfg,self.project,{"action":"start"}))
-        self.assertEqual(self.q.control("paused"),"1")
+    def test_start_and_the_buttons_end_an_ordinary_pause_but_never_a_recovery(self):
+        import time
+        self.failed_once()
+        def buttons():
+            yield lambda:handle(self.cfg,self.project,{"action":"start"})
+            yield lambda:self.press(self.entry()[1])
+            self.q.db.execute("UPDATE discovered_findings SET status='dropped',attempts=2")
+            yield lambda:self.press(self.entry()[1])
+        for press in buttons():
+            # Already continued by itself once in this cycle, then paused again.
+            self.q.control("autonomy_resumed",str(time.time()));self.q.pause("Usage limit")
+            self.assertTrue(press())
+            self.assertEqual(self.q.control("paused"),"0")
+        self.q.pause("x",recovery=True)
+        self.assertTrue(self.press(self.entry()[1]))
+        self.assertEqual([self.q.control(k) for k in ("paused","recovery_pending")],["1","1"])
+
+    def test_a_finding_blocked_by_a_fix_to_the_same_files_says_so(self):
+        self.final = {"decision":"checks_needed","findings":["The device build did not run"]}
+        self.work();self.publish();self.observed();self.work()
+        for number,paths in ((2,["core.py","test_core.py"]),(3,["other.py","test_other.py"])):
+            data = {**self.findings()[0]["data"],"title":f"Finding {number}","paths":paths,"regression_paths":paths[1:]}
+            self.q.db.execute("""INSERT INTO discovered_findings(project,source_task,role,digest,title,severity,data,status,note,attempts,created,updated)
+                SELECT project,source_task,role,?,?,severity,?,'open','',0,created,updated FROM discovered_findings WHERE id=1""",(str(number),data["title"],json.dumps(data)))
+        self.next_day()
+        self.assertEqual(self.entry("Finding 2")[0]["next"],"Waits for another fix to the same files")
+        # The queue goes on to the next one, and so does the text.
+        self.assertEqual(self.entry("Finding 3")[0]["next"],"Next up")
+
+    def test_try_again_is_offered_for_a_right_fix_that_lacked_checks_but_not_for_work_taken_over(self):
+        self.failed_once();self.next_day();self.work();self.publish();self.github.closed = True
+        autopilot.observe_candidate(self.broker(),self.fetch,sleep=lambda _:None);self.work()
+        self.assertEqual((self.findings()[0]["status"],self.findings()[0]["attempts"]),("dropped",1))
+        self.assertIsNone(self.entry()[1]["review"]["action"])
+        self.setUp()
+        self.final = {"decision":"checks_needed","findings":["The device build did not run"]}
+        self.work();self.publish();self.observed();self.work()
+        self.q.db.execute("UPDATE correction_continuations SET updated=updated-7*86400")
+        self.work()
+        self.assertEqual((self.findings()[0]["status"],self.findings()[0]["attempts"]),("dropped",0))
+        view = self.entry()[1]
+        self.assertEqual(view["review"]["action"]["action"],"retry")
+        self.assertTrue(self.press(view))
+        self.assertEqual(self.findings()[0]["status"],"open")
 
     def test_a_session_that_died_is_not_running_and_stop_leaves_no_pause(self):
         from kikiops.store import controller_lock
@@ -182,15 +372,21 @@ class HostTests(unittest.TestCase):
         self.assertFalse(autopilot.session(bridge,None,sleep=waits.append,stopped=lambda:len(waits)==2))
         self.assertEqual(len(waits),2)
 
-    def test_a_stop_during_start_wins(self):
+    def test_a_stop_during_start_or_continue_wins(self):
         view = self.view()
         def call(action, **fields):
-            if action=="start":view.stop.set()
+            view.stop.set()
             return True
         view.call = call
         with patch.object(autopilot,"run") as run, patch("kikiops.dashboard_host.subprocess.Popen"):
-            view.command("start");view.worker.join(5)
-            run.assert_not_called()
+            for press in (lambda:view.command("start"),lambda:view.decide(1,"continue","x",""),lambda:view.decide(1,"retry","x","")):
+                self.assertTrue(press());view.worker.join(5)
+                run.assert_not_called()
+            # An earlier Stop does not hold up a later Continue.
+            view.call = lambda *a,**k:True
+            run.return_value = {"status":"finished"}
+            view.decide(1,"continue","x","");view.worker.join(5)
+            run.assert_called_once()
 
     def test_readers_share_one_vm_call_and_a_failed_one_is_never_reused(self):
         import subprocess
@@ -244,6 +440,7 @@ class HostTests(unittest.TestCase):
         view = AutopilotView.__new__(AutopilotView)
         view.call = Mock(return_value=True)
         view.stop = threading.Event()
+        view.commands,view.worker = threading.RLock(),None
         view.start = Mock()
         view.decide(1, "drop", "x", "")
         view.start.assert_not_called()
@@ -255,6 +452,7 @@ class HostTests(unittest.TestCase):
         self.assertEqual(view.start.call_count,2)
         view.call.return_value = False
         self.assertFalse(view.decide(2,"approve","y",""))
+        self.assertFalse(view.decide(2,"continue","y",""))
         self.assertEqual(view.start.call_count,2)
 
     def test_the_start_and_stop_buttons_reach_the_controller(self):
@@ -271,6 +469,13 @@ class HostTests(unittest.TestCase):
         self.assertEqual([c.args for c in view.call.call_args_list], [("start",),("stop",)])
         self.assertEqual(view.call.call_args.kwargs, {"cycle":False})
         self.assertFalse(view.command("restart"))
+        view.stop.clear();view.start.reset_mock()
+        view.call.return_value = "Still running: a container."
+        self.assertEqual(view.command("recover"),"Still running: a container.")
+        view.start.assert_not_called()
+        view.call.return_value = True
+        self.assertTrue(view.command("recover"))
+        view.start.assert_called_once_with()
 
     def test_cooperative_stop_before_next_host_step(self):
         calls = []
@@ -302,6 +507,8 @@ class HostTests(unittest.TestCase):
                 host.decide.assert_not_called()
                 host.decide.return_value = "withheld"
                 self.assertEqual(request(local),422)
+                host.decide.return_value = "Still running: a container."
+                self.assertEqual(request(local),409)
                 host.decide.reset_mock(return_value=True)
                 self.assertEqual(request(local),202)
                 host.decide.assert_called_once_with(1,"drop",revision="1"*64,feedback="")

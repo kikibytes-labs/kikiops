@@ -26,6 +26,46 @@ def waiting_reason(link):
     return ""
 
 
+BUSY = {"implementation":"An agent is writing the fix", "review":"An agent is reviewing the fix", "rework":"An agent is preparing a new recommendation",
+        "validation":"Its checks are running", "final_review":"An agent is doing the final review"}
+QUEUED = {"implementation":"writing the fix", "review":"the review", "rework":"a new recommendation", "validation":"its checks", "final_review":"the final review"}
+
+
+def next_step(group, waits):
+    """What happens next to a change that is not finished. The queue's own rules supply every waiting reason."""
+    first, link = group["findings"][0], group["link"]
+    if first["status"] in ("merged","dropped"):
+        return ""
+    if first.get("revision"):
+        return "Waits for your decision"
+    present = [t for t in group["tasks"] if t["id"] == first["author_task"] or t.get("author") == first["author_task"] or t["id"] == link.get("validation")
+               or t.get("rework") == first["id"]] if first["status"] != "open" else []
+    for t in present:
+        if t["status"] == "running":
+            return BUSY.get(t["phase"], "An agent is working on it")
+    if not waits or waits["hold"]:
+        return waits.get("hold", "")
+    if first["status"] == "open":
+        return waits["open"].get(str(first["id"]), waits["open"].get(first["id"], ""))
+    if any(t["status"] == "interrupted" for t in present):
+        return "Continues its interrupted step with the next run"
+    if group["waiting"]:
+        return group["waiting"]
+    for t in present:
+        if t["status"] == "ready":
+            limited = waits["local" if t["phase"]=="validation" else "model"]
+            return limited+". Then press Start KikiOps, or wait for the next daily run" if limited else "Next up: "+QUEUED.get(t["phase"], "the next step")
+    if link.get("publication") in ("enrolled","ready"):
+        return "The Mac opens its pull request next"
+    if link.get("integration") == "waiting_lane":
+        return "Waits for another merge to finish"
+    if link.get("integration") == "exported":
+        return "Approved. The Mac merges it next"
+    if link.get("integration") == "enrolled":
+        return "The Mac checks next whether it can be merged"
+    return "Continues with the next run"
+
+
 def group_changes(snapshot, tasks):
     """A discovery may lead to multiple fixes. Only group findings the backend assigned together."""
     groups = {}
@@ -71,9 +111,12 @@ def group_changes(snapshot, tasks):
         if held:
             current = next((t for t in reversed(linked) if t.get("rework")==root), current)
         state = "waiting_owner" if held else first["status"]
-        if state in ("fixing","open","owner"):
+        # What is left from an earlier try says nothing about an open finding.
+        if state == "open" and current.get("rework") != root:
+            pass
+        elif state in ("fixing","open","owner"):
             state = current["status"] if current["status"] in ("running","ready","failed","interrupted") else state
-            group["waiting"] = waiting_reason(group["link"])
+            group["waiting"] = "" if state == "open" else waiting_reason(group["link"])
             if group["waiting"] and state not in ("running","ready"):
                 state = "waiting_ci"
         stages = {}
@@ -83,6 +126,8 @@ def group_changes(snapshot, tasks):
                         "title":" · ".join(f["title"] for f in findings), "status":state, "steps":len(linked),
                         "waiting":group.get("waiting",""), "recent":max(first["updated"],current["updated"]), "stages":list(stages.values())}
         group["tasks"] = linked
+        group.setdefault("waiting","")
+        group["row"]["next"] = next_step(group, snapshot.get("waits") or {})
     return {root:g for root,g in groups.items() if g["ids"]}
 
 
@@ -92,13 +137,15 @@ def check_progress(group):
               and t["status"]!="superseded"]
     if not checks:
         return None
-    current = checks[-1]
+    first, now = group["findings"][0], group["link"].get("validation")
+    present = [t for t in checks if first["status"] not in ("open","dropped") and (t["id"] == now or t.get("author") == first["author_task"])]
+    current = (present or checks)[-1]
     counts = Counter(c["status"] for c in current["checks"])
     if not counts and current["status"] in ("ready","running"):
         counts["running" if current["status"]=="running" else "queued"] = 1
     return dict(task=current["id"], review_id=group["row"]["review_id"], project=current["project"],
                 number=group["link"].get("pr"), observed=max([current["updated"]]+[c.get("when") or 0 for c in current["checks"]]),
-                counts=counts, total=sum(counts.values()), local=True, waiting=group["row"]["waiting"],
+                counts=counts, total=sum(counts.values()), local=True, waiting=group["row"]["waiting"], earlier=not present and first["status"] != "merged",
                 finished=sum(n for k,n in counts.items() if k in ("passed","failed","timeout","interrupted","blocked")))
 
 
@@ -121,7 +168,12 @@ def detail(group, selected, live):
         for c in task.get("checks", []):
             checks.append(dict(c, task=task["id"], variant=task.get("variant") or "candidate"))
     patches = [dict(task=t["id"],digest=t["patch"]) for t in group["tasks"] if live and t.get("patch")]
-    review = dict(id=row["review_id"], current=row["id"], title=row["title"], steps=steps,
+    action = None
+    if live and first.get("binding") and not first.get("revision"):
+        stuck = any(t["status"] == "interrupted" and t.get("author", first["author_task"]) == first["author_task"] for t in group["tasks"])
+        name = "retry" if first["status"] == "dropped" else "continue" if first["status"] == "open" or stuck else None
+        action = name and dict(finding=first["id"], action=name, revision=first["binding"])
+    review = dict(id=row["review_id"], next=row["next"], tries=first.get("tries",0), action=action, current=row["id"], title=row["title"], steps=steps,
                   merged=link.get("integrated") if link.get("integration")=="integrated" else None,
                   state=row["status"], pr=link.get("pr"), note=row["waiting"] or first["note"], approved=bool(first["owner_approved"]))
     evidence = dict(thread=thread[-32:], truncated=len(thread)>32, checks=checks, patches=patches)

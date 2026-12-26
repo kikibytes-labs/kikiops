@@ -239,6 +239,12 @@ class Queue:
         now = time.time() if now is None else now
         return self.db.execute("SELECT count(*) FROM local_usage WHERE started > ?",(now-86400,)).fetchone()[0]
 
+    def allowance_free_at(self, table, limit, now=None):
+        """When the rolling day has room for another run, or None if it has now. Counts exactly what `claim` counts."""
+        now = time.time() if now is None else now
+        rows = self.db.execute(f"SELECT started FROM {table} WHERE started > ? ORDER BY started DESC LIMIT ?", (now-86400,limit)).fetchall()
+        return rows[-1]["started"]+86400 if len(rows) >= limit else None
+
     def local_ready_count(self):
         return self.db.execute("SELECT count(*) FROM tasks WHERE status='ready' AND json_extract(payload,'$.kind')='local_validation'").fetchone()[0]
 
@@ -486,17 +492,21 @@ def private_state(state: Path):
     return state
 
 @contextmanager
-def controller_lock(state: Path):
+def controller_lock(state: Path, wait=0):
     private_state(state)
     fd = os.open(state / "controller.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info=os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o077:
             raise ValueError("Controller lock must be private and regular")
-        try:
-            fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("Another KikiOps controller is already running") from None
+        deadline=time.monotonic()+wait
+        while True:
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic()>=deadline:raise RuntimeError("Another KikiOps controller is already running") from None
+                time.sleep(0.05)
         yield
     finally:
         os.close(fd)

@@ -42,7 +42,7 @@ def start_session(queue, config, config_path):
     if not live_providers_authorized(config):raise ValueError("Live agent runs are not enabled")
     if session_running(config):return {"started": False}
     from .controller import heal_after_restart
-    with controller_lock(config.state):heal_after_restart(queue, config)
+    with controller_lock(config.state, wait=2):heal_after_restart(queue, config)
     resume_for_cycle(queue, config)
     if queue.control("paused") == "1":return {"started": False}
     fd = os.open(config.state/"session.log", os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW, 0o600)

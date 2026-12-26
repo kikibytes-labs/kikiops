@@ -35,6 +35,9 @@ MAX_RESTARTS = 3
 MAX_RETRIES = 2
 MAX_WAIT_DAYS = 7
 MAX_TICKETS = 3
+NEXT_CYCLE = "Waits for the next daily cycle"
+THEIRS = "someone closed, merged or changed PR #"
+UNCHECKED = "nobody added the checks it still needs within"
 WITHHELD = "(withheld because it resembled a credential)"
 CLAIM = re.compile(r"owner\s+approved\s+finding", re.I)
 LIVE = ("ready", "running")
@@ -489,18 +492,32 @@ def claims(queue, author_task):
             "owner_approved": owner_approved(defect)}
 
 
-def _start_fix(queue, config, project, rules, head):
-    """Discovery hands over to one grouped fix per daily cycle; unfinished fixes come first."""
-    from .correction import GitCleanupUnconfirmed
+def _fix_hold(queue, project, rules):
+    """Why no ordinary fix may start now, or None. The dashboard shows this same answer."""
     active = queue.db.execute(f"SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing' AND {ACTIVE}", (project.name,)).fetchone()[0]
-    if active >= rules["max_open_fixes"]:return
-    if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return
+    if active >= rules["max_open_fixes"]:return "Waits for another fix to finish"
+    if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return "Waits for today's search for problems to finish"
     # An author that newer code overtook before it began used nothing up.
     if queue.db.execute("""SELECT 1 FROM tasks t WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal' AND json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'
             AND (status!='superseded' OR EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.id AND e.kind='started'))""",
-                        (project.name, cycle_start(rules))).fetchone():return
-    rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute(
-        "SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]
+                        (project.name, cycle_start(rules))).fetchone():return NEXT_CYCLE
+
+
+def _line_up(queue, project):
+    """Open findings in the order they are fixed, and the one the owner put first, if any."""
+    rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]
+    wanted = int(queue.control(f"first:{project.name}") or 0)
+    rows.sort(key=lambda r: (r["id"] != wanted, SEVERITY[r["severity"]], r["id"]))
+    return rows, wanted if rows and rows[0]["id"] == wanted else None
+
+
+def _start_fix(queue, config, project, rules, head):
+    """Discovery hands over to one grouped fix per daily cycle; unfinished fixes come first."""
+    from .correction import GitCleanupUnconfirmed
+    hold = _fix_hold(queue, project, rules);rows, wanted = _line_up(queue, project)
+    # Only the finding the owner put first may start before the next daily cycle.
+    if hold == NEXT_CYCLE and wanted:rows = rows[:1]
+    elif hold:return
     for r in [r for r in rows if not r["owner_approved"] and _owned(rules, r["data"]["paths"])]:
         # The owner's list may have grown since this was found.
         rows.remove(r)
@@ -508,7 +525,6 @@ def _start_fix(queue, config, project, rules, head):
             queue.db.execute("UPDATE discovered_findings SET status='owner',note=?,updated=? WHERE id=?", (OWNED, time.time(), r["id"]))
             record(queue, project.name, f"Needs you: {r['title']} {OWNED}")
     rows = [r for r in rows if not _editing(queue, project.name, r["data"]["paths"])]
-    rows.sort(key=lambda r: (SEVERITY[r["severity"]], r["id"]))
     for index, lead in enumerate(rows):
         group, paths = _group([lead]+rows[:index]+rows[index+1:])
         regression = sorted({p for f in group for p in f["data"]["regression_paths"]})
@@ -532,6 +548,7 @@ def _admit(queue, config, project, rules, head, group, paths, regression):
             title, {"kind": "defect_proposal", "head": head, "paths": sorted(paths), "defect": approved})
         if not new:raise ValueError("Identical work already ran")
         _admit_continuation(queue, continuation_plan(queue, config, project.name, author, regression, max_object_mb=rules["max_object_mb"])["plan"])
+        if queue.control(f"first:{project.name}") in [str(f["id"]) for f in group]:queue.control(f"first:{project.name}", "0")
         for f in group:
             queue.db.execute("UPDATE discovered_findings SET status='fixing',author_task=?,updated=? WHERE id=?", (author, time.time(), f["id"]))
         record(queue, project.name, f"Started fixing: {title}", author_task=author)
@@ -799,6 +816,67 @@ def decide(queue, project, finding, approve):
     write_log(queue)
 
 
+def put_first(queue, project, finding, again=False):
+    """The owner wants this finding next. With `again`, one that KikiOps gave up on gets fresh attempts. Every other rule stays."""
+    with queue.transaction():
+        row = queue.db.execute("SELECT * FROM discovered_findings WHERE id=? AND project=?", (finding, project.name)).fetchone()
+        if not row or not (gave_up(row) if again else row["status"] in ("open", "fixing")):return False
+        if again:
+            # The date makes this a new attempt, even if everything else is as it was.
+            asked = datetime.now(ZoneInfo(policy(project)["timezone"]));note = f"{line(row['note'], 330)} (tried again on request, {asked:%Y-%m-%d %H:%M:%S})"
+            queue.db.execute("UPDATE discovered_findings SET status='open',attempts=0,restarts=0,author_task=NULL,note=?,updated=? WHERE id=?", (note, time.time(), finding))
+            record(queue, project.name, f"You asked to try again: {row['title']}")
+        elif row["status"] == "open" and queue.control(f"first:{project.name}") != str(finding):record(queue, project.name, f"You put this first: {row['title']}")
+        if again or row["status"] == "open":queue.control(f"first:{project.name}", str(finding))
+    return True
+
+
+def gave_up(row):
+    """Whether KikiOps tried this finding and stopped. What it never tried was refused by a rule or by the owner."""
+    # Work that a person took over is theirs. A fix that only lacked checks was right, and counted no attempt.
+    if row["status"] != "dropped" or row["note"].startswith(THEIRS) or "checks" in json.loads(row["data"]):return False
+    return bool(row["attempts"] or row["restarts"]) or row["note"].startswith(UNCHECKED)
+
+
+def _overlaps(queue, project, head, paths):
+    """Whether the queue itself would refuse a fix of these files now."""
+    from .store import Queue
+    try:Queue._check_proposal_overlap(queue, project.name, {"kind": "defect_proposal", "head": head, "paths": paths, "defect": {"evidence": {"evidence_type": "reproduced"}}})
+    except ValueError:return True
+    return False
+
+
+def outlook(queue, config, project):
+    """What each open finding waits for, in plain words, asked from the rules that decide it. Reads only."""
+    rules = policy(project)
+    if not rules:return {"hold": "Automatic fixing is switched off", "open": {}, "model": "", "local": ""}
+    zone = ZoneInfo(rules["timezone"])
+    def at(when, about=""):
+        when = datetime.fromtimestamp(when, zone)
+        return f"{'' if when.date() == datetime.now(zone).date() else 'tomorrow '}at {about}{when:%H:%M}"
+    free = {name: queue.allowance_free_at(table, limit) for name, table, limit in (("model", "usage", config.daily_max_jobs), ("local", "local_usage", config.daily_max_local_jobs))}
+    model = f"Waits for an AI run, free {at(free['model'], 'about ')}" if free["model"] else ""
+    local = f"Waits for room for more local checks, free {at(free['local'], 'about ')}" if free["local"] else ""
+    following = " "+at(cycle_start(rules, time.time()+86400));hold = "";failing = _known(queue, project)["failing"]
+    if queue.control("recovery_pending") == "1":hold = "Waits until an interrupted step has been checked"
+    elif queue.control("operator_paused") == "1":hold = "Waits because you stopped KikiOps"
+    elif queue.control("paused") == "1" and float(queue.control("autonomy_resumed") or 0) >= cycle_start(rules):hold = NEXT_CYCLE+following
+    from .runner import current_base
+    head = current_base(project)
+    waits = {};rows, wanted = _line_up(queue, project);busy = _fix_hold(queue, project, rules);ahead = 0
+    for row in rows:
+        editing = _editing(queue, project.name, row["data"]["paths"]);blocked = "checks" not in row["data"] and _overlaps(queue, project, head, row["data"]["paths"]);cycle = busy == NEXT_CYCLE and row["id"] != wanted
+        if failing and "checks" not in row["data"]:text = f"Waits until the {project.base} branch passes {line(', '.join(failing), 100)}. KikiOps repairs that first"
+        elif editing:text = "Waits while someone is editing its files"
+        elif blocked:text = "Waits for another fix to the same files"
+        elif busy and busy != NEXT_CYCLE:text = busy
+        elif ahead:text = f"In line after {ahead} other finding{'s'*(ahead > 1)}"
+        elif cycle:text = NEXT_CYCLE+following
+        else:text = model+". Then press Continue now, or wait for the next daily run" if model else "Next up"
+        waits[row["id"]] = text;ahead += not (editing or blocked)
+    return {"hold": hold, "open": waits, "model": model, "local": local}
+
+
 def derive_marker(output):
     """The assertion the new test really failed on. Its genuineness is verified separately."""
     lines = output.splitlines() if isinstance(output, str) else []
@@ -995,7 +1073,7 @@ def _track(queue, config, project, rules, checks):
         if task["status"] == "complete":
             _stop(queue, project, author, group, "the fixing agent found no change it could support", final=True);continue
         if task["status"] == "superseded" and (taken := _taken(queue, author)):
-            with queue.transaction():_release(queue, project, group, f"someone closed, merged or changed PR #{taken}, so it is theirs now", final=True, counted=None)
+            with queue.transaction():_release(queue, project, group, f"{THEIRS}{taken}, so it is theirs now", final=True, counted=None)
             continue
         if task["status"] == "superseded":
             # The code moved before the fix ran. That is nobody's failed attempt.
@@ -1024,7 +1102,7 @@ def _track(queue, config, project, rules, checks):
             blocked = [t for t in (flow, publication, integration) if t and t["status"] == "blocked"]
             if flow["status"] == "waiting_checks":
                 if time.time()-flow["updated"] >= MAX_WAIT_DAYS*86400:
-                    _stop(queue, project, author, group, f"nobody added the checks it still needs within {MAX_WAIT_DAYS} days: {json.loads(flow['result'])['needs']}", final=True, counted=None)
+                    _stop(queue, project, author, group, f"{UNCHECKED} {MAX_WAIT_DAYS} days: {json.loads(flow['result'])['needs']}", final=True, counted=None)
             elif needs := _checks_needed(queue, author):
                 _wait_for_checks(queue, config, project, author, group, needs)
             elif integration and json.loads(integration["result"] or "{}").get("merged_differently"):
@@ -1036,7 +1114,7 @@ def _track(queue, config, project, rules, checks):
                 reason = json.loads(blocked[-1]["result"] or "{}")
                 taken = _taken(queue, author)
                 if taken and not owner:
-                    _stop(queue, project, author, group, f"someone closed, merged or changed PR #{taken}, so it is theirs now", final=True, counted=None);continue
+                    _stop(queue, project, author, group, f"{THEIRS}{taken}, so it is theirs now", final=True, counted=None);continue
                 _stop(queue, project, author, group, note or line(reason.get("summary", "a check did not pass"), 300), owner=owner, counted=None if reason.get("moved") else not reason.get("unsent"))
             elif integration and integration["status"] == "integrated":
                 number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)

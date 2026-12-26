@@ -380,8 +380,8 @@ class Queue:
                 self._pause_locked("Unconfirmed abandoned execution",recovery=True)
             return len(rows)
 
-    def withdraw_proposal(self,task_id):
-        """Explicit owner disposition; preserve artifacts and completed review history."""
+    def withdraw_proposal(self,task_id,by="Owner"):
+        """End unresolved work; preserve the patch and completed review history."""
         with self.transaction():
             row=self.db.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
             if (not row or row["status"] not in ("ready","waiting_owner","failed","interrupted")
@@ -394,11 +394,11 @@ class Queue:
                 raise ValueError("Cannot withdraw while reviewer is running")
             now=time.time()
             self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?",(now,task_id))
-            self.event("superseded","Owner withdrew local proposal; artifacts retained, no remote mutation",task_id)
+            self.event("superseded",f"{by} withdrew local proposal; patch and review history retained, no remote mutation",task_id)
             for r in reviews:
                 if r["status"] in ("ready","waiting_ci","waiting_owner","failed","interrupted"):
                     self.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=?",(now,r["id"]))
-                    self.event("superseded","Linked proposal withdrawn by owner",r["id"])
+                    self.event("superseded",f"Linked proposal withdrawn by {by.lower()}",r["id"])
 
     def retry(self, task_id):
         with self.transaction():
@@ -417,6 +417,16 @@ class Queue:
             if cur.rowcount != 1:
                 raise ValueError("Task is not retryable")
             self.event("requeued","Explicit operator request",task_id)
+
+    def recheck_locked(self, ids):
+        """Run finished offline checks again from the start. The caller holds the transaction."""
+        for task_id in ids:
+            if self.db.execute("""UPDATE tasks SET status='ready',result=NULL,updated=?,
+                    payload=json_set(payload,'$.retry_failed',json('true'),'$.fresh',json('true'))
+                    WHERE id=? AND json_extract(payload,'$.kind')='local_validation'
+                    AND status IN ('complete','waiting_owner','failed','interrupted','superseded')""",(time.time(),task_id)).rowcount!=1:
+                raise ValueError("Finished local validation required")
+            self.event("rechecked","Offline checks run again from the start",task_id)
 
     def supersede_issue(self, project, number, keep_keys=()):
         prefix=f"issue:{number}:"

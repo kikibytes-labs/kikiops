@@ -219,7 +219,7 @@ def parser():
     sub.add_parser("pause")
     resume=sub.add_parser("resume");resume.add_argument("--acknowledge-recovery",action="store_true",help="Only after verifying abandoned workers and containers have stopped")
     r=sub.add_parser("retry");r.add_argument("task",type=int)
-    w=sub.add_parser("withdraw-proposal",help="Retain local evidence and cancel unresolved proposal/review; no remote action");w.add_argument("task",type=int)
+    w=sub.add_parser("withdraw-proposal",help="Keep the patch and review history, and cancel unresolved proposal/review; no remote action");w.add_argument("task",type=int)
     s=sub.add_parser("dashboard");s.add_argument("--port",type=int,default=8787)
     return p
 
@@ -609,7 +609,7 @@ def main(argv=None):
                 print("Dispatch enabled; run controller explicitly")
             elif a.command=="withdraw-proposal":
                 with controller_lock(cfg.state):q.withdraw_proposal(a.task)
-                print("Local proposal withdrawn; artifacts retained, no remote action")
+                print("Local proposal withdrawn; patch and review history retained, no remote action")
             elif a.command=="retry":
                 with controller_lock(cfg.state):q.retry(a.task)
                 print("Task requeued")

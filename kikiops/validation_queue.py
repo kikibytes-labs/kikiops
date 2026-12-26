@@ -75,7 +75,7 @@ def project_binding(project):
 
 
 def enqueue_validation(queue,config,project_name,candidate,base,approved_digest,*,targeted=False,
-                       review_task=None,priority="P1"):
+                       review_task=None,priority="P1",checks=None):
     if not config.local_validation_queue_enabled:
         raise ValueError("Queued local execution disabled")
     project=config.projects.get(project_name)
@@ -84,11 +84,12 @@ def enqueue_validation(queue,config,project_name,candidate,base,approved_digest,
     plan=project_plan(config,project)
     if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
         raise ValueError("Explicit validation plan and isolated host approval required")
-    preview=run_local(project,config.state,plan,candidate,base,targeted=targeted)
+    named={} if checks is None else {"checks":checks}
+    preview=run_local(project,config.state,plan,candidate,base,targeted=targeted,**named)
     if not isinstance(approved_digest,str) or approved_digest!=preview["plan_digest"]:
         raise ValueError("Approve the exact private plan digest from a fresh preview")
     payload={"kind":"local_validation","candidate":candidate,"base":base,"plan_digest":approved_digest,
-             "targeted":targeted,"review_task":review_task,"retry_failed":False,"project_binding":project_binding(project)}
+             "targeted":targeted,"review_task":review_task,"retry_failed":False,"project_binding":project_binding(project),**named}
     if review_task is not None:
         if type(review_task) is not int or review_task<1:
             raise ValueError("Invalid linked review task")
@@ -148,6 +149,11 @@ def enqueue_correction_validation(queue,config,project_name,author_task,regressi
                          "Local validation of "+payload["candidate"][:12],payload)
 
 
+def admitted(payload):
+    """The payload as it was first queued. A retry only changes which earlier results may be reused."""
+    return {**{key:value for key,value in payload.items() if key!="fresh"},"retry_failed":False}
+
+
 def execute_queued(task,config,*,local=run_local):
     if not config.local_validation_queue_enabled:
         raise ValueError("Queued local execution disabled")
@@ -156,7 +162,8 @@ def execute_queued(task,config,*,local=run_local):
         raise ValueError("Local validation project/role not allowlisted")
     payload=json.loads(task["payload"])
     fields={"kind","candidate","base","plan_digest","targeted","review_task","retry_failed","project_binding"}
-    if (not isinstance(payload,dict) or set(payload) not in (fields,fields|{"correction"})
+    if (not isinstance(payload,dict) or payload.get("fresh",True) is not True
+            or set(payload)-{"fresh"} not in (fields,fields|{"correction"},fields|{"checks"})
             or payload["kind"]!="local_validation" or type(payload["targeted"]) is not bool
             or type(payload["retry_failed"]) is not bool
             or not isinstance(payload["candidate"],str) or not SHA.fullmatch(payload["candidate"])
@@ -175,11 +182,10 @@ def execute_queued(task,config,*,local=run_local):
             row=queue.db.execute("SELECT * FROM tasks WHERE id=?",(task["id"],)).fetchone()
             if (not row or row["status"]!="running" or row["project"]!=task["project"] or row["role"]!=task["role"]
                     or json.loads(row["payload"])!=payload
-                    or row["dedupe"]!="local-validation:"+digest({**payload,"retry_failed":False})):
+                    or row["dedupe"]!="local-validation:"+digest(admitted(payload))):
                 raise ValueError("Queued correction task changed or is not claimed")
             project,plan,expected=_correction_context(queue,config,task["project"],**binding)
-            expected["retry_failed"]=payload["retry_failed"]
-            if payload!=expected:raise ValueError("Approved correction candidate binding changed")
+            if admitted(payload)!=expected:raise ValueError("Approved correction candidate binding changed")
         finally:queue.close()
     else:
         plan=project_plan(config,project)
@@ -188,7 +194,8 @@ def execute_queued(task,config,*,local=run_local):
     if not plan["enabled"] or not plan["isolated_host_acknowledged"]:
         raise ValueError("Validation plan or host approval revoked")
     report=local(project,config.state,plan,payload["candidate"],payload["base"],
-                 targeted=payload["targeted"],execute=True,retry_failed=payload["retry_failed"])
+                 targeted=payload["targeted"],execute=True,retry_failed=payload["retry_failed"],
+                 **{key:payload[key] for key in ("checks","fresh") if key in payload})
     return compact(report,plan,project,payload["candidate"],payload["base"],evidence_only=False)
 
 

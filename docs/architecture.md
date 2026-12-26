@@ -153,7 +153,8 @@ completion receipt but never repeats incomplete preparation. Missing or invalid
 completion pauses all dispatch for cleanup inspection, even if local validation
 was disabled after interruption. Partial red/green admission reuses the exact
 existing task identities and does not revive failed, completed or retried jobs.
-The operator can withdraw the source proposal to revoke its continuation.
+The operator can withdraw the source proposal to revoke its continuation. The
+patch and reviews stay, but a later controller run deletes the prepared copy.
 
 `validation_finished` means both local observations were recorded, not that the
 expected assertion caused a failure or that the correction passed. Findings and

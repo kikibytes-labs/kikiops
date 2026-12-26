@@ -34,6 +34,7 @@ MAX_RETRIES = 2
 WITHHELD = "(withheld because it resembled a credential)"
 CLAIM = re.compile(r"owner\s+approved\s+finding", re.I)
 LIVE = ("ready", "running")
+BROKEN = ("failed", "timeout")
 OWNER_LINE = "Owner approved finding "
 OWNER_TAG = re.compile(r"^Owner approved finding ([1-9][0-9]*) \(answer [0-9]+\)\.$", re.M)
 
@@ -95,15 +96,17 @@ def summary(queue, limit=200):
 
 
 def markdown(queue):
+    # One log has one clock: the project owner's, not the one of the machine it is written on.
+    zone = queue.control("log_timezone");zone = ZoneInfo(zone) if zone else None
     view = summary(queue);out = ["# What KikiOps has been doing", "", "## Needs you", ""]
     if view["paused"]:out += [f"- **KikiOps is paused and will not start new work.** {line(queue.control('pause_reason') or '', 200)}"]
     out += [f"- **{r['title']}** ({r['project']}, finding {r['id']}): {r['note']}" for r in view["needs_you"]] or ([] if view["paused"] else ["Nothing right now."])
     if view["waiting"]:out += ["", "## Waiting until you finish editing the same files", ""]+[f"- {t}" for t in view["waiting"]]
     out += ["", "## Changes", ""];day = None
     for row in view["changes"]:
-        stamp = time.localtime(row["created"]);today = time.strftime("%A %d %B %Y", stamp)
+        stamp = datetime.fromtimestamp(row["created"], zone);today = stamp.strftime("%A %d %B %Y")
         if today != day:out += ([""] if day else [])+["### "+today, ""];day = today
-        out.append(f"- {time.strftime('%H:%M', stamp)} {row['project']}: {row['text']}")
+        out.append(f"- {stamp:%H:%M} {row['project']}: {row['text']}")
     return "\n".join(out+([] if view["changes"] else ["Nothing yet."]))+"\n"
 
 
@@ -219,14 +222,18 @@ def _triage(config, project, rules, head, row):
 
 
 def _ingest(queue, config, project, rules):
+    from .correction import GitCleanupUnconfirmed
     from .integration import execution
     for run in queue.db.execute("SELECT r.*,t.status FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND r.ingested=0",
                                 (project.name,)).fetchall():
         if run["status"] in LIVE:continue
-        rows = []
+        rows = [];usable = run["status"] in ("complete", "superseded")
         if run["status"] == "complete":
-            task, _ = execution(queue, run["task"])
-            rows = [(row, *_triage(config, project, rules, run["head"], row)) for row in validate_discovery(json.loads(task["result"]))["candidates"]]
+            try:
+                task, _ = execution(queue, run["task"])
+                rows = [(row, *_triage(config, project, rules, run["head"], row)) for row in validate_discovery(json.loads(task["result"]))["candidates"]]
+            except GitCleanupUnconfirmed:raise
+            except (ValueError, KeyError, TypeError):usable = False  # Reading it again would fail again, so it is used up.
         with queue.transaction():
             queue.db.execute("UPDATE discovery_runs SET ingested=1 WHERE task=?", (run["task"],))
             added = {"open": 0, "owner": 0, "dropped": 0}
@@ -238,9 +245,74 @@ def _ingest(queue, config, project, rules):
                     (project.name, run["task"], run["role"], key, clean["title"], row["severity"], json.dumps(clean), status, note, now, now)).rowcount
                 added[status] += new
                 if new and status == "owner":record(queue, project.name, f"Needs you: {clean['title']} {note}")
-            if run["status"] == "complete":
+            if not usable:record(queue, project.name, f"The search for {run['role']} problems gave no usable answer, so nothing was filed from it.")
+            elif run["status"] == "complete":
                 extra = [f"{n} {text}" for n, text in ((added["owner"], "for you to decide"), (added["dropped"], "set aside as unclear or off limits")) if n]
                 record(queue, project.name, f"Checked {run['area']} for {run['role']} problems: {added['open']} to fix"+"".join(", "+t for t in extra)+".")
+
+
+def _base_checks(queue, config, project):
+    """Checks that ran on the base branch alone, oldest answer first."""
+    from .local_validation import digest as plan_digest
+    from .validation_queue import project_plan
+    return queue.db.execute("""SELECT t.*,json_extract(payload,'$.base') AS base,(SELECT max(id) FROM events WHERE task_id=t.id) AS answered FROM tasks t
+        WHERE t.project=? AND json_extract(payload,'$.kind')='local_validation' AND json_extract(payload,'$.candidate')=json_extract(payload,'$.base')
+        AND json_extract(payload,'$.checks') IS NOT NULL AND json_extract(payload,'$.plan_digest')=? ORDER BY answered""",
+        (project.name, plan_digest(project_plan(config, project)))).fetchall()
+
+
+def _known(queue, project):
+    """What the base last answered: the checks it fails, and what the log has said about that."""
+    return json.loads(queue.control(f"base_checks:{project.name}") or '{"plan": "", "event": 0, "head": "", "answered": [], "failing": [], "said": ""}')
+
+
+def _learn(queue, config, project, head):
+    """Read each new answer once, because asking the same question again erases it."""
+    from .local_validation import digest as plan_digest
+    from .validation_queue import project_plan
+    known = _known(queue, project);old = json.dumps(known);plan = plan_digest(project_plan(config, project))
+    if known["plan"] != plan:known.update(plan=plan, event=0, head="", failing=[])
+    if known["head"] != head:known.update(head=head, answered=[])
+    for row in _base_checks(queue, config, project):
+        if row["answered"] <= known["event"]:continue
+        known["event"] = row["answered"]
+        for check in (json.loads(row["result"] or "{}").get("local_validation") or {}).get("checks", []):
+            name = check["name"]
+            # A check that could not run says nothing. An older commit has no say once this one has answered.
+            if check["status"] not in ("passed", *BROKEN) or row["base"] != head and name in known["answered"]:continue
+            if row["base"] == head:known["answered"] = sorted({name, *known["answered"]})
+            known["failing"] = sorted({name, *known["failing"]} if check["status"] in BROKEN else {*known["failing"]}-{name})
+    if json.dumps(known) != old:queue.control(f"base_checks:{project.name}", json.dumps(known))
+
+
+def _base_passes(queue, config, project, rules, head):
+    """Whether new work may start. KikiOps does not repair a base that fails its own checks, it only notices when that ends."""
+    from .validation_queue import enqueue_validation
+    known = _known(queue, project);failing = known["failing"];rows = [r for r in _base_checks(queue, config, project) if r["base"] == head]
+    checks = lambda row:set(json.loads(row["payload"])["checks"])
+    if unasked := [n for n in failing if not any(n in checks(r) for r in rows)]:
+        # Newer code may have repaired it.
+        enqueue_validation(queue, config, project.name, head, head, known["plan"], checks=unasked);return False
+    # A failure may have been a passing one, such as a timeout, so the same code is asked again once per daily cycle.
+    # A question that was cut short or cancelled is asked again at once. So is one that passed here before
+    # other code failed it, when a person has since moved the branch back.
+    due = [r["id"] for r in rows if checks(r) & set(failing) and (
+        r["status"] in ("interrupted", "superseded") or r["status"] == "complete" and checks(r) & set(failing)-set(known["answered"]) or r["status"] in ("waiting_owner", "failed") and r["updated"] < cycle_start(rules))]
+    if due:
+        with queue.transaction():queue.recheck_locked(due)
+        return False
+    if any(r["status"] in LIVE for r in rows):return False
+    names = line(", ".join(failing), 200);text = ""
+    if failing:
+        text = (f"The {project.base} branch fails its own checks ({names}), without any change from KikiOps. KikiOps does not repair that, so a push that fixes them is needed. "
+                "Until then no new work starts, and finished fixes wait.")
+        if not set(failing) <= set(known["answered"]):
+            text = f"The {project.base} branch failed its own checks ({names}), and they could not be run on its newest code. No new work starts until they pass there."
+    if text != known["said"]:
+        with queue.transaction():
+            queue.control(f"base_checks:{project.name}", json.dumps({**known, "said": text}))
+            record(queue, project.name, text or (f"The {project.base} branch passes the checks it failed before" if known["answered"] else "The project's checks were changed")+", so work goes on.")
+    return not failing
 
 
 def _discover(queue, config, project, rules, head):
@@ -386,7 +458,7 @@ def _stop(queue, project, author, rows, note, *, owner=False, final=False, count
     """End one attempt: free its files and send the work back. Its draft PR, if any, is then abandoned."""
     _end_integration(queue, project, author, {"moved": True} if counted is None else {} if counted else {"unsent": True})
     if queue.db.execute("SELECT status FROM tasks WHERE id=?", (author,)).fetchone()["status"] in ("ready", "waiting_owner", "failed", "interrupted"):
-        queue.withdraw_proposal(author)
+        queue.withdraw_proposal(author, by="Controller")
     with queue.transaction():
         _release(queue, project, rows, note, owner=owner, final=final, counted=counted)
 
@@ -441,7 +513,9 @@ def _refused(queue, author):
     for table, key in (("continuations", "correction_task"), ("integrations", "validation_task")):
         row = queue.db.execute(f"SELECT result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
         task = json.loads(row["result"] or "{}").get(key) if row else None
-        if task and queue.db.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()["status"] in ("waiting_owner", "failed"):return True
+        if task and queue.db.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()["status"] in ("waiting_owner", "failed"):
+            # Not refused if the base breaks those checks itself, or nobody knows yet. The new code gets the same test.
+            if table == "integrations" or not json.loads(row["result"]).get("base_failing") and _blame(queue, row)[0] not in ("base", "unknown"):return True
     for table in ("continuations", "publications", "integrations"):
         row = queue.db.execute(f"SELECT status,result FROM correction_{table} WHERE author_task=?", (author,)).fetchone()
         reason = json.loads(row["result"] or "{}") if row else {}
@@ -486,6 +560,9 @@ def move_fixes(queue, config, project, new):
             queue.db.execute("UPDATE correction_continuations SET status='enrolled',result=NULL,updated=? WHERE author_task=?", (time.time(), author))
             queue.db.execute("INSERT OR REPLACE INTO moved_fixes VALUES(?,?,?)", (author, new, time.time()))
             record(queue, project.name, f"Newer code was merged, so this fix is being checked again on top of it: {'; '.join(r['title'] for r in rows)}", author_task=author)
+    # Questions about the old base are out of date.
+    queue.db.execute("""UPDATE tasks SET status='superseded',updated=? WHERE project=? AND status IN ('ready','interrupted') AND json_extract(payload,'$.kind')='local_validation'
+        AND json_extract(payload,'$.checks') IS NOT NULL AND json_extract(payload,'$.base')!=?""", (time.time(), project.name, new))
 
 
 def _note_draft(queue, project, author):
@@ -556,6 +633,82 @@ def derive_marker(output):
     return next((v for v in choices if v.strip() and len(v.encode()) <= 200 and v.isprintable()), None)
 
 
+def _checked(queue, flow, variant):
+    """One finished check run of this fix: its task row, and the status of each check."""
+    task = queue.db.execute("SELECT * FROM tasks WHERE id=?", (json.loads(flow["result"] or "{}").get(variant+"_task"),)).fetchone()
+    report = (json.loads(task["result"] or "{}").get("local_validation") if task else None) or {}
+    return task, {c["name"]: c["status"] for c in report.get("checks", [])}, report.get("environment_digest")
+
+
+def _older(queue, first, second):
+    """Whether the first task's last recorded step came before the second's. Clocks can step back; event numbers cannot."""
+    last = lambda task:queue.db.execute("SELECT coalesce(max(id),0) FROM events WHERE task_id=?", (task["id"],)).fetchone()[0]
+    return last(first) < last(second)
+
+
+def _blame(queue, flow):
+    """Who breaks the checks that failed on the fix: the "fix", the "base", or "unknown". None if none failed.
+
+    The regression run is the base plus the new test. A check that passed there was broken by
+    the fix. One that failed there too may be the base's fault, the new test's own or a passing
+    problem, so only the same check on the base alone, run after the fix's own, can tell.
+    """
+    (_, red, _), (task, green, environment), (base_task, base, base_environment) = (_checked(queue, flow, v) for v in ("regression", "correction", "base"))
+    if base and (base_environment != environment or _older(queue, base_task, task)):base = {}
+    failed = [n for n, status in green.items() if status in BROKEN]
+    if not failed:return None, []
+    fix = [n for n in failed if "passed" in (red.get(n), base.get(n))]
+    if fix:return "fix", fix
+    unknown = [n for n in failed if base.get(n) not in BROKEN]
+    return ("unknown", unknown) if unknown else ("base", failed)
+
+
+def _judge_checks(queue, config, project, author, group, flow, severity):
+    """Act on failed checks. Returns None if there are none, else whether new work was queued."""
+    from .validation_queue import enqueue_validation, project_plan
+    from .local_validation import digest as plan_digest
+    result = json.loads(flow["result"]);waiting = result.get("base_failing")
+    who, names = ("base", waiting) if waiting else _blame(queue, flow)
+    if who is None:return None
+    listed = line(", ".join(names), 200)
+    if who == "fix":
+        _stop(queue, project, author, group, f"these checks fail with this change and pass without it: {listed}")
+        return False
+    approved = json.loads(flow["approval"])["validation_plan_digest"]
+    if plan_digest(project_plan(config, project)) != approved:
+        # Otherwise a repaired check could leave the fix waiting for code that never comes.
+        _stop(queue, project, author, group, "the project's checks were changed", counted=None)
+        return False
+    kept = {k: v for k, v in result.items() if k not in ("base_task", "base_failing")}
+    def save(value, *, status="validation_finished"):
+        queue.db.execute("UPDATE correction_continuations SET status=?,result=?,updated=? WHERE author_task=?", (status, json.dumps(value), time.time(), author))
+    if waiting:
+        known = _known(queue, project)
+        if set(waiting) & set(known["failing"]):return False
+        if json.loads(_checked(queue, flow, "correction")[0]["payload"])["base"] != known["head"]:
+            # Its checks could only run on the old code.
+            _stop(queue, project, author, group, f"the {project.base} branch was moved by hand", counted=None)
+            return False
+        # The old results say nothing about the fix any more, so all of its checks start over.
+        with queue.transaction():
+            queue.recheck_locked([result["regression_task"], result["correction_task"]]);save(kept, status="validating")
+        return True
+    if who == "base":
+        # From here the fix follows what is known about the base, whichever run that comes from.
+        save({**kept, "base_failing": names});return False
+    task, _, _ = _checked(queue, flow, "correction");base_task, _, _ = _checked(queue, flow, "base")
+    if not base_task:
+        commit = json.loads(task["payload"])["base"]
+        result["base_task"], _ = enqueue_validation(queue, config, project.name, commit, commit, approved, checks=names, priority=severity)
+        save(result);return True
+    if base_task["status"] == "superseded" or _older(queue, base_task, task):
+        # An earlier fix asked the same question, or a base move that stopped halfway cancelled it.
+        with queue.transaction():queue.recheck_locked([base_task["id"]])
+        return True
+    _stop(queue, project, author, group, f"it could not be established whether {project.base} itself fails these checks: {listed}", counted=False)
+    return False
+
+
 def _publish(queue, config, author, flow):
     from .correction import enroll_publication, publication_plan
     from .local_validation import read_receipt
@@ -597,7 +750,7 @@ def _taken(queue, author):
 def _linked(queue, author):
     """Every task this fix still depends on."""
     ids = {author, *(r["id"] for r in queue.db.execute("SELECT id FROM tasks WHERE json_extract(payload,'$.author_task')=?", (author,)))}
-    for table, names in (("correction_continuations", ("regression_task", "correction_task")), ("correction_integrations", ("validation_task", "review_task"))):
+    for table, names in (("correction_continuations", ("regression_task", "correction_task", "base_task")), ("correction_integrations", ("validation_task", "review_task"))):
         row = queue.db.execute(f"SELECT result FROM {table} WHERE author_task=?", (author,)).fetchone()
         result = json.loads(row["result"] or "{}") if row else {}
         ids |= {result[n] for n in names if n in result}
@@ -618,14 +771,16 @@ def retry_interrupted(queue, config):
         for r in queue.db.execute("SELECT DISTINCT author_task FROM discovered_findings WHERE project=? AND status='fixing'", (project.name,)).fetchall():
             ids += _linked(queue, r["author_task"])
         for n in _interrupted(queue, ids):
-            if queue.db.execute("SELECT count(*) FROM events WHERE task_id=? AND kind='requeued'", (n,)).fetchone()[0] < MAX_RETRIES:
+            # Every fresh look at the same checks has its own bounded retries.
+            if queue.db.execute("""SELECT count(*) FROM events WHERE task_id=? AND kind='requeued' AND id>
+                    (SELECT coalesce(max(id),0) FROM events WHERE task_id=? AND kind='rechecked')""", (n, n)).fetchone()[0] < MAX_RETRIES:
                 try:queue.retry(n)
                 except ValueError:continue  # Someone's own work now covers these files. This attempt ends uncounted.
 
 
 def _track(queue, config, project, rules):
     """Move each fix to its next stage. Returns whether a stage was newly enrolled."""
-    from .correction import GitCleanupUnconfirmed, enroll_integration, integration_plan
+    from .correction import GitCleanupUnconfirmed, checks_running, enroll_integration, integration_plan
     rows = [dict(r) for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='fixing' ORDER BY id", (project.name,))]
     progressed = False
     get = lambda table, author:queue.db.execute(f"SELECT * FROM {table} WHERE author_task=?", (author,)).fetchone()
@@ -676,7 +831,10 @@ def _track(queue, config, project, rules):
                            "A new test failed before the fix and passes now, and two separate reviews agreed.", author_task=author)
             elif not publication and any(not r["owner_approved"] and _owned(rules, json.loads(r["data"])["paths"]) for r in group):
                 _stop(queue, project, author, group, OWNED, owner=True)
-            elif flow["status"] == "validation_finished" and not publication:_publish(queue, config, author, flow);progressed = True
+            elif flow["status"] == "validation_finished" and not publication and not checks_running(queue, author):
+                queued = _judge_checks(queue, config, project, author, group, flow, task["severity"])
+                if queued is None:_publish(queue, config, author, flow)
+                progressed |= queued is not False
             elif publication and not integration:
                 plan = integration_plan(queue, config, author, priority=task["severity"])
                 enroll_integration(queue, config, plan["plan"], plan["plan_digest"]);progressed = True
@@ -708,22 +866,31 @@ def resume_for_cycle(queue, config):
     return True
 
 
+def _keep_timezone(queue, config):
+    """Remember the first policy's timezone, because the log is also written where no policy is at hand."""
+    for project in config.projects.values():
+        try:rules = policy(project)
+        except (ValueError, OSError):continue  # Reported by the normal cycle.
+        if rules:return queue.control("log_timezone", rules["timezone"])
+
+
 def advance_autonomy(queue, config):
     """Controller-only: turn standing rules into bounded queued work. Never calls a model itself."""
     from .correction import GitCleanupUnconfirmed
     from .runner import current_base
     if queue.control("paused") == "1" or not (config.live_proposals and config.local_validation_queue_enabled):return False
-    progressed = False
+    progressed = False;_keep_timezone(queue, config)
     for project in config.projects.values():
         try:
             rules = policy(project)
             if not rules:continue
+            head = current_base(project);_learn(queue, config, project, head)
             progressed |= _track(queue, config, project, rules)
-            head = current_base(project)
             _ingest(queue, config, project, rules)
             _workflows_current(project, head)
-            _discover(queue, config, project, rules, head)
-            _start_fix(queue, config, project, rules, head)
+            if _base_passes(queue, config, project, rules, head):
+                _discover(queue, config, project, rules, head)
+                _start_fix(queue, config, project, rules, head)
         except GitCleanupUnconfirmed:
             queue.pause("Autonomy inspection cleanup requires verification", recovery=True)
         except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as error:

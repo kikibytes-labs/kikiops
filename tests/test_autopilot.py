@@ -117,6 +117,88 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         with patch.object(autonomy, '_track', return_value=False):self.work()
         self.moved();self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 1))
 
+    def test_a_base_that_fails_its_own_checks_holds_new_work_until_a_push_repairs_it(self):
+        self.style_check(broken=True);self.work();self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
+        self.assertIn('The main branch fails its own checks (style)', self.log()[0]);self.assertEqual(self.base_runs(), [[('style', 'failed')]])
+        self.assertIsNone(bridge_request(self.q, self.cfg, self.project, {'action': 'next_publication'}))
+        before = self.calls[:], self.q.local_usage_count(), self.log()
+        for _ in range(3):self.work()
+        self.assertEqual((self.calls, self.q.local_usage_count(), self.log()), before);self.set_rules(max_open_fixes=3, areas=[f'a{i}' for i in range(9)])
+        for day in range(3):
+            # An unrelated push every day. The new code is asked, and nothing else happens.
+            self.next_day();self.moved(f'n{day}.md');self.found = [fixtures.candidate(title='More', severity='P0')];self.work()
+            self.assertEqual((self.calls, sum('its own checks' in t for t in self.log()), [(f['status'], f['attempts']) for f in self.findings()]), (before[0], 1, [('fixing', 0)]))
+        self.next_day();self.moved('style.txt');self.work();self.assertEqual(sum('passes the checks it failed before' in t for t in self.log()), 1);self.assertEqual([self.calls.count(k) for k in ('discovery', 'author')], [2, 1])
+        self.publish(13);self.assertEqual(self.base, self.git('rev-parse', 'refs/heads/main'))
+
+    def test_newer_code_before_anyone_knows_who_broke_a_check_keeps_the_fix(self):
+        self.style_check(broken=True)
+        with patch.object(autonomy, '_track', return_value=False):self.work()
+        self.moved('style.txt');self.work();self.finish();self.assertEqual(self.calls.count('author'), 1)
+
+    def test_a_base_question_cancelled_by_a_half_finished_move_costs_nothing(self):
+        self.style_check(broken=True);real = self.q.claim;git = correction._git
+        def claim(*args, **options):
+            asked = self.q.db.execute("SELECT 1 FROM tasks WHERE status='ready' AND json_extract(payload,'$.checks') IS NOT NULL").fetchone()
+            return None if asked else real(*args, **options)
+        with patch.object(self.q, 'claim', side_effect=claim):self.work()
+        self.remote_base = self.commit()
+        def crash(path, *args, **options):
+            if args[0] == 'update-ref' and str(path) == str(self.project.path):raise KeyboardInterrupt
+            return git(path, *args, **options)
+        with patch('kikiops.correction._git', side_effect=crash), self.assertRaises(KeyboardInterrupt):self.sync()
+        self.work();self.work();self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('fixing', 0, 0)])
+        self.assertIn('fails its own checks (style)', self.log()[0])
+
+    def test_an_answer_about_the_base_is_not_lost_when_the_session_ends_and_newer_code_arrives(self):
+        self.style_check(broken=True);self.work(fixtures.replace(self.cfg, max_jobs=6));self.assertEqual(self.base_runs(), [[('style', 'failed')]]);self.assertFalse(any('fails its own' in t for t in self.log()))
+        self.moved('a.md');self.send_back();self.next_day();self.q.resume();self.work()
+        self.assertEqual((len(self.base_runs()), self.calls.count('author'), self.calls.count('discovery')), (2, 1, 1));self.assertIn('fails its own checks (style)', self.log()[0])
+
+    def test_newer_code_that_repairs_the_base_lets_ordinary_work_go_on_the_same_day(self):
+        self.style_check(broken=True);self.work();self.send_back();self.moved('style.txt');self.next_day();self.set_rules(areas=['src', 'lib']);self.work()
+        self.assertEqual((self.base_runs()[-1], self.findings()[0]['status'], self.calls.count('discovery')), ([('style', 'passed')], 'fixing', 2))
+
+    def test_a_question_about_an_old_base_is_not_run_after_newer_code(self):
+        self.style_check(broken=True);self.work();self.send_back();self.moved('a.md');self.next_day()
+        with patch.object(self.q, 'claim', return_value=None):self.work()
+        self.moved('b.md');self.work()
+        rows = self.q.db.execute("SELECT status FROM tasks WHERE json_extract(payload,'$.checks') IS NOT NULL ORDER BY id").fetchall();self.assertEqual([r[0] for r in rows], ['waiting_owner', 'superseded', 'waiting_owner'])
+
+    def test_newer_code_right_after_the_base_recovers_keeps_the_waiting_fix(self):
+        flag = self.slow_check();self.work();flag.unlink();self.next_day();real = fixtures.Queue.recheck_locked
+        def crash(queue, ids):
+            if len(ids) > 1:raise KeyboardInterrupt
+            real(queue, ids)
+        # The base passes again, but the run ends before the fix's own old results are replaced.
+        with patch.object(fixtures.Queue, 'recheck_locked', crash), self.assertRaises(KeyboardInterrupt):self.work()
+        self.moved();self.work();self.finish();self.assertEqual(self.calls.count('author'), 1)
+
+    def test_newer_code_gives_no_second_chance_to_a_fix_that_broke_a_check(self):
+        self.style_check(broken=False);self.fix = {**self.fix, 'core.py': 'value = 2  # BROKEN\n'}
+        with patch.object(autonomy, '_track', return_value=False):self.work()
+        self.moved();self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 1))
+        self.assertFalse(any('checked again' in t for t in self.log()))
+
+    def test_a_copy_still_in_use_survives_any_base_change(self):
+        self.work();kept = self.copies();self.remote_base = self.commit();real = correction._git
+        def crash(path, *args, **options):
+            if args[0] == 'update-ref' and str(path) == str(self.project.path):raise KeyboardInterrupt
+            return real(path, *args, **options)
+        # Someone moves the VM's base by hand, so nothing carried this fix over.
+        self.git('commit', '--allow-empty', '-qm', 'By hand');correction.remove_old_copies(self.q, self.cfg);self.assertEqual(self.copies(), kept)
+        self.git('update-ref', 'refs/heads/main', 'HEAD^')
+        # Or a move stops halfway: the fix has let go of its copy, but still belongs to the same base.
+        row = self.q.db.execute('SELECT author_task,approval FROM correction_publications').fetchone()
+        correction.block_unsent(self.q, self.project, row[0], correction.proposal.digest(correction.canonical(json.loads(row[1]))))
+        with patch('kikiops.correction._git', side_effect=crash), self.assertRaises(KeyboardInterrupt):self.sync()
+        correction.remove_old_copies(self.q, self.cfg);self.assertEqual(self.copies(), kept)
+
+    def test_only_the_copy_in_use_stays_on_disk_until_the_merge(self):
+        self.work();first = self.copies();self.publish();self.moved();self.work();second = self.copies()
+        self.assertEqual([len(first), len(second)], [1, 1]);self.assertNotEqual(first, second)
+        self.finish();self.assertEqual(self.copies(), [])
+
     def test_interrupted_base_move_is_safe_to_repeat(self):
         self.work();self.publish();self.remote_base = self.commit();real = correction._git
         def crash(path, *args, **options):

@@ -137,13 +137,13 @@ Enrollment queues the author task and its [validation continuation](docs/archite
 
 ### Avoid competing edits
 
-Two unresolved same-project/same-base proposals cannot overlap existing file scopes; case differences are treated conservatively. Non-overlapping work continues. Exact duplicate queue requests return the same task. An unresolved owner proposal retains its scope until owner disposition or the local base changes. To abandon the local proposal without deleting evidence or closing anything remotely, stop/pause any active controller and explicitly run:
+Two unresolved same-project/same-base proposals cannot overlap existing file scopes; case differences are treated conservatively. Non-overlapping work continues. Exact duplicate queue requests return the same task. An unresolved owner proposal retains its scope until owner disposition or the local base changes. To abandon the local proposal without deleting its patch or reviews, or closing anything remotely, stop/pause any active controller and explicitly run:
 
 ```sh
 python3 -m kikiops --config /path/to/private/config.json withdraw-proposal TASK_ID
 ```
 
-Withdrawal refuses active author/reviewer execution, supersedes unresolved linked review tasks and retains artifacts and completed review history. It does not cancel an existing remote PR. Exact withdrawn work is not silently replayed; prepare fresh evidence/scope/base for a new task. Retrying interrupted/failed author work also respects conflict checks; waiting-owner proposals require disposition, not replay.
+Withdrawal refuses active author/reviewer execution, supersedes unresolved linked review tasks and keeps the patch and completed review history. A prepared copy of the project history, which nothing can use after a withdrawal, is deleted by a later controller run. It does not cancel an existing remote PR. Exact withdrawn work is not silently replayed; prepare fresh evidence/scope/base for a new task. Retrying interrupted/failed author work also respects conflict checks; waiting-owner proposals require disposition, not replay.
 
 
 ## Start locally (no AI calls)

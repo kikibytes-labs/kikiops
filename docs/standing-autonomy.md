@@ -50,6 +50,55 @@ disk space is retried up to twice. A fix restarts if GitHub could not be reached
 before the approval expired. After three restarts the finding is dropped, and the
 log says why.
 
+## When the base branch fails its own checks
+
+KikiOps does not repair a base branch that fails its own checks. That needs a
+push from someone else.
+
+A failed check sends a fix back only when the fix or its new test caused it. If
+the check passed on the base plus the new test, the fix broke it. If it failed
+there too, the VM runs that one check on the base alone. Only an answer from
+after the fix's own run counts. This uses the local job allowance, not a model
+run.
+
+When the base fails it as well, nothing could be merged. Until the base passes:
+
+- No discovery and no new fix starts. Only a discovery run that was already queued,
+  and the author run and first review of a fix that had already started, may still
+  finish.
+- A finished fix keeps its patch and first review and waits. This is not a failed
+  attempt.
+- The log says once which checks fail and that a push is needed. It says more only
+  when other checks fail, when they cannot be run on newer code, or when they pass
+  again.
+
+It ends in one of three ways:
+
+- **Newer code repairs it.** After every push, the checks that failed run on the
+  new base before anything else starts.
+- **The failure was a passing one,** such as a timeout on a busy machine. Once per
+  daily cycle the failed checks run on the base again.
+- **The owner changes the validation plan.** A waiting fix then returns to the
+  queue uncounted.
+
+After that, new work starts again, and all checks of a waiting fix start over. No
+earlier result is reused.
+
+Nothing is judged or published while one of these checks is queued or running.
+
+## When no new work starts
+
+| Reason | It ends when |
+| --- | --- |
+| The base fails its own checks | they pass, or the validation plan changes |
+| Those checks are queued or running | they answer, or the local job allowance frees up |
+| Those checks cannot be run on newer code | they can, which is tried once per daily cycle |
+| `max_open_fixes` fixes are in progress, including waiting ones | one of them ends |
+| Today's discovery run or new fix has been used | the next daily cycle starts |
+| Every area has been examined on this code | newer code is merged |
+| The model allowance is used up | it frees up |
+| Hosted workflows changed, or a pause | a person acts, or the next daily cycle clears an ordinary stop |
+
 ## Working alongside people
 
 People can commit, push and merge to the same project at any time. KikiOps works
@@ -67,11 +116,18 @@ A KikiOps PR that a person closes, pushes to or retargets is theirs. KikiOps
 stops working on it and leaves it alone. Marking its draft ready is fine.
 
 If the base branch is rewritten, KikiOps cannot follow it. No agent runs until
-someone resets its copy, and every run says so.
+someone resets its copy, and every run says so. Resetting it by hand costs a fix
+whose checks are still running one attempt. A fix that waits for the base returns to
+the queue uncounted.
 
 Newer code never counts as a failed attempt or a restart. A fix that a check or reviewer
 already refused gets no second chance this way. The base waits only while a
 publication or merge request is unsettled at GitHub.
+
+Each fix, and each move to newer code, needs its own full copy of the project's
+history in the VM. KikiOps deletes a copy once its fix has ended or moved on and
+nothing can still read it. A copy with unexpected contents, or one whose merge or
+publication is unsettled, is kept. The log says when one could not be deleted.
 
 New fixes also stay out of files a person is still changing: uncommitted files in
 `checkout`, and commits on its current branch that are not merged yet. The Mac
@@ -147,7 +203,8 @@ other two answer a held finding. Approving one still sends it through every
 check. KikiOps does not install a schedule.
 
 The readable log is written to `log`, and the VM dashboard shows the same text.
-Anything that needs the owner is listed first.
+Anything that needs the owner is listed first. Days and times in it use the
+`timezone` of the first project with a policy.
 
 To stop, run `pause` in the VM or set `enabled` to `false`. Work already sent to
 GitHub still settles through its own receipt.

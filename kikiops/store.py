@@ -297,7 +297,7 @@ class Queue:
             WHERE task_id=? AND status='running'""",
             (status,time.time(),hashlib.sha256(encoded).hexdigest(),task_id))
 
-    def finish(self, task_id, status, result, *, pause_reason=None):
+    def finish(self, task_id, status, result, *, pause_reason=None, recovery=False):
         if status not in STATES or status in ("ready","running"):
             raise ValueError("Invalid terminal or waiting state")
         with self.transaction():
@@ -307,7 +307,7 @@ class Queue:
                 raise RuntimeError("Task no longer running")
             self._finish_execution(task_id,status,result)
             self.event(status, str(result.get("summary",""))[:500],task_id)
-            if pause_reason is not None:self._pause_locked(pause_reason)
+            if pause_reason is not None:self._pause_locked(pause_reason,recovery=recovery)
 
     def finish_proposal(self, task_id, report, manifest):
         """Atomically record a proposal and queue its separate reviewer task."""

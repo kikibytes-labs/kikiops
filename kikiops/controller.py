@@ -3,6 +3,7 @@ import time
 import json
 import os
 import subprocess
+from .providers import AgentMayRun
 from .runner import Pause, validate
 from .config import live_providers_authorized, provider_for
 from .proposal import ProposalOutcome
@@ -201,7 +202,7 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         queue.finish(task["id"],"failed",{"summary":"Remote evidence unavailable; inspect privately."})
                         continue
                     reason=str(error)
-                    queue.finish(task["id"],"interrupted",{"summary":reason},pause_reason=reason)
+                    queue.finish(task["id"],"interrupted",{"summary":reason},pause_reason=reason,recovery=isinstance(error,AgentMayRun))
                     return stop("paused")
                 except subprocess.TimeoutExpired:
                     if is_local:

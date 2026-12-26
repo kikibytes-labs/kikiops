@@ -21,6 +21,9 @@ from .host_security import private_metadata, storage_preflight
 class Pause(Exception):
     pass
 
+class AgentMayRun(Pause):
+    """An agent's processes could not be confirmed as ended. Nothing may start until that is checked."""
+
 def sanitized_env():
     # Not a security boundary: use a dedicated OS account without privileged credentials.
     keys = ("HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL","TERM","CODEX_HOME")
@@ -62,12 +65,12 @@ def terminate(p):
             try:os.killpg(p.pid,signal.SIGKILL)
             except ProcessLookupError:pass
             if not _wait_group(p,3):
-                raise Pause("Provider process-group cleanup unconfirmed; inspect before recovery")
+                raise AgentMayRun("Provider process-group cleanup unconfirmed; inspect before recovery")
         p.wait(timeout=3)
     except BaseException:
         # A second interrupt must not turn unconfirmed cleanup into an ordinary
         # operator stop, which would let the next controller dispatch again.
-        raise Pause("Provider process-group cleanup failed; inspect before recovery") from None
+        raise AgentMayRun("Provider process-group cleanup failed; inspect before recovery") from None
 
 
 def bounded_exchange(proc,prompt,timeout,*,stdout_limit=1_000_000,stderr_limit=256_000):

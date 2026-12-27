@@ -9,12 +9,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
 
 from .config import integer, read_private
 from .github import SHA, Unreachable
+from .merge_broker import BRANCH
 from .store import controller_lock
 
 PASSES = 500  # Several per fix. Every one but the last made progress.
@@ -22,6 +24,8 @@ POLL_SECONDS = 20
 SESSION_SECONDS = 8*60*60
 SETTLE_SECONDS = 15
 ATTEMPTS = 8
+BRANCH_WAIT = 600
+BRANCH_SENDS = 3
 MAX_BASE_PACK = 256*1024*1024
 ERRORS = (ValueError, RuntimeError, OSError, LookupError, TypeError, subprocess.SubprocessError)
 
@@ -190,10 +194,54 @@ def close_abandoned(broker):
         ours = pr.get("merged") is not True and pr.get("state") == "open" and (pr.get("draft") is True or broker.marked(envelope) is not None)
     except ValueError:ours = False
     if ours:
+        # Before the draft closes, so an interruption right after it cannot forget the branch.
+        broker.queue.db.execute("INSERT INTO broker_branches VALUES(?,?,?,?,'wanted',0,?) ON CONFLICT DO UPDATE SET status='wanted' WHERE status='left'",
+                                (policy["repository"].lower(), request["pr"], request["head"], request["author_task"], time.time()))
         broker.api(envelope, f"/pulls/{request['pr']}", "PATCH", {"state": "closed"})
         if broker.api(envelope, f"/pulls/{request['pr']}").get("state") != "closed":raise ValueError("Draft closure unconfirmed")
     vm.call({"action": "abandoned_ack", "author_task": request["author_task"], "pr": request["pr"], "closed": ours})
     return True
+
+
+def remove_branches(broker, now=time.time):
+    """Delete the branch of each PR that KikiOps closed or merged, if it is still exactly what KikiOps published.
+
+    One request is journaled before it is sent. Only a later look that still finds the same commit allows another.
+    """
+    policy = broker.enrollment["policy"];repository = policy["repository"].lower();db = broker.queue.db;failure = None
+    db.execute("""INSERT OR IGNORE INTO broker_branches SELECT repository,json_extract(envelope,'$.evidence.pr'),json_extract(envelope,'$.evidence.head'),
+        json_extract(envelope,'$.evidence.author_task'),'wanted',0,? FROM broker_operations WHERE repository=? AND status='acknowledged' AND json_extract(outcome,'$.status')='merged'""", (now(), repository))
+    rows = db.execute("SELECT * FROM broker_branches WHERE repository=? AND status IN ('wanted','sent') ORDER BY updated LIMIT 20", (repository,)).fetchall()
+    if not rows:return False
+    ask = lambda suffix, method="GET":broker.transport.request(method, f"repos/{policy['repository']}{suffix}")
+    if ask("").get("id") != policy["repository_id"] or broker.transport.request("GET", "user").get("id") != policy["account_id"]:raise ValueError("Allowlisted repository or account mismatch")
+    for row in rows:
+        settle = lambda status:db.execute("UPDATE broker_branches SET status=?,updated=? WHERE repository=? AND pr=? AND head=?", (status, now(), repository, row["pr"], row["head"]))
+        try:
+            pr = ask(f"/pulls/{row['pr']}");branch = str((pr.get("head") or {}).get("ref"));name = re.fullmatch(BRANCH, branch)
+            try:broker.pr_identity(pr, {"evidence": {"pr": row["pr"], "head": row["head"]}, "target": policy["base"]})
+            except ValueError:name = None
+            # Reopened, pushed to or used for another PR: it belongs to whoever did that.
+            if not name or int(name[1]) != row["author_task"] or pr.get("state") != "closed" or ask(f"/pulls?state=open&head={policy['repository'].split('/')[0]}:{branch}&per_page=1"):
+                settle("left");continue
+            def commit():
+                refs = ask("/git/matching-refs/heads/"+branch)
+                if not isinstance(refs, list):raise ValueError("Branch lookup incomplete")
+                return next((r["object"]["sha"] for r in refs if r.get("ref") == "refs/heads/"+branch), None)
+            at = commit()
+            if at != row["head"]:
+                settle("left" if at else "gone");return True
+            if row["status"] == "sent" and now()-row["updated"] < BRANCH_WAIT:continue
+            if row["sends"] >= BRANCH_SENDS:raise ValueError(f"GitHub kept the branch {branch} of the finished PR #{row['pr']}. Delete it by hand")
+            if db.execute("UPDATE broker_branches SET status='sent',sends=sends+1,updated=? WHERE repository=? AND pr=? AND head=? AND status=? AND sends=?",
+                          (now(), repository, row["pr"], row["head"], row["status"], row["sends"])).rowcount != 1:continue
+            try:ask("/git/refs/heads/"+branch, "DELETE")
+            except RuntimeError:pass  # Whatever the answer, only reading tells.
+            if commit() is None:
+                settle("gone");return True
+        except ERRORS as error:failure = failure or error
+    if failure:raise failure
+    return False
 
 
 def publish(bridge, enrollment, folder, transport, moved=lambda: False):
@@ -348,7 +396,7 @@ def run(path, *, approve=None, decline=None, stopped=lambda: False):
                     return session(bridge, bridge.start_session, stopped=stopped)
                 cycle([("merge", lambda:integrate(broker, events)),
                        ("publish", lambda:publish(bridge, settings["enrollment"], folder, PatientReads(GhTransport()), lambda:remote_base(broker) != vm_base())),
-                       ("update", update), ("tidy", lambda:close_abandoned(broker)),
+                       ("update", update), ("tidy", lambda:close_abandoned(broker)), ("branches", lambda:remove_branches(broker)),
                        ("check", lambda:observe_candidate(broker, fetch)), ("editing", lambda:report_editing(bridge, checkout, vm_base()))],
                       agents, notes.append, stopped=stopped)
             text = bridge.call({"action": "changes"})["text"]

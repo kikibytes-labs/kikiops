@@ -11,7 +11,8 @@ Codex is the backward-compatible default when no mapping is specified. Claude Co
   "correctness": "claude",
   "reviewer": "codex",
   "maintenance": "codex",
-  "performance": "claude"
+  "performance": "claude",
+  "security": "codex"
 }
 ```
 

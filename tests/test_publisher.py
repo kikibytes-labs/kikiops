@@ -679,8 +679,23 @@ class EnrolledCorrectionPublicationTests(PublisherFixture):
         sent=next(data for method,path,data in api.calls if method=='POST' and path.endswith('/pulls'))
         self.assertEqual(sent['title'],'Fix: The value is one instead of two')
         self.assertEqual(sent['body'].split('\n')[0],'What changed: Counts a shared square once.');self.assertIn('It stays a draft until',sent['body'])
-        # The commit keeps its own fixed message, which also carries the skip instruction.
-        self.assertEqual(api.commit_message,'KikiOps scoped proposal #1 [skip ci]')
+        # The commit says the same, and also carries the skip instruction.
+        self.assertEqual(api.commit_message,'Fix: The value is one instead of two [skip ci]')
+
+    def test_a_commit_requested_by_an_older_version_keeps_its_text(self):
+        from kikiops import publisher
+        self.worded('The value is one instead of two');api=NoHostedCIFake();old='KikiOps scoped proposal #1'
+        real=publisher._pr_text
+        # The older version stopped after its commit was sent and before the branch.
+        def stop(step):
+            if step=='commit':raise RuntimeError('Connection lost')
+        api.before_post=lambda step:stop('commit') if step=='ref' else None
+        with patch.object(publisher,'_pr_text',lambda plan:(old,real(plan)[1])),self.assertRaises(RuntimeError):self.go(api)
+        self.assertEqual(api.commit_message,old+' [skip ci]')
+        path=next(self.state.glob('*.json'));record=json.loads(path.read_text());self.assertIn('commit',record['steps'])
+        record['steps'].pop('ref',None);path.write_text(json.dumps(record,sort_keys=True,separators=(',',':')))
+        api.before_post=lambda step:None
+        self.go(api);self.assertEqual(sum(m=='POST' and p.endswith('/commits') for m,p,_ in api.calls),1)
 
     def test_pull_request_names_the_quick_checks_and_says_the_rest_is_still_to_come(self):
         def listed(case,names,key='quick_checks'):case.described(**{key:names})

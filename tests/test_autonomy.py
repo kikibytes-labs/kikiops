@@ -176,7 +176,7 @@ class Fixture:
         self.candidate = self.remote('commit-tree', self.tree, '-p', self.base, '-p', self.head, '-m', 'Merge fixture')
         bridge_request(self.q, self.cfg, self.project, {'action': 'publication_ack', **request, 'receipt': {'state': 'draft_created',
             'plan_sha256': bundle['plan_sha256'], 'number': number, 'head': self.head, 'base': self.base}})
-        self.github = continuation.RepositoryRemote(self, draft=True);self.github.number = number
+        self.github = continuation.RepositoryRemote(self, draft=True);self.github.number = number;self.github.branch = bundle['plan']['branch']
         return author
 
     def bridge(self):
@@ -272,7 +272,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
         self.assertIn('Started fixing: first (with 2 related)', self.log())
 
     def test_unrelated_findings_are_not_grouped(self):
-        make = lambda n, *paths, approved=0:{'id': n, 'owner_approved': approved, 'data': {'paths': list(paths), 'regression_paths': [paths[-1]]}}
+        make = lambda n, *paths, approved=0:{'id': n, 'role': 'correctness', 'owner_approved': approved, 'data': {'paths': list(paths), 'regression_paths': [paths[-1]]}}
         rows = [make(1, 'a/x.py', 't/x_test.py'), make(2, 'b/y.py', 't/y_test.py'), make(3, 'a/z.py', 't/z_test.py')]
         group, paths = autonomy._group(rows)
         self.assertEqual([f['id'] for f in group], [1, 3]);self.assertEqual(paths, ['a/x.py', 'a/z.py', 't/x_test.py', 't/z_test.py'])
@@ -1307,6 +1307,111 @@ class SessionTests(Fixture, unittest.TestCase):
             with self.assertRaises(ValueError):autonomy.policy(self.project)
             self.rules = rules
         self.set_rules();self.assertEqual({k: autonomy.policy(self.project)[k] for k in autonomy.OPTIONAL}, autonomy.OPTIONAL)
+
+
+class CategoryTests(Fixture, unittest.TestCase):
+    """What a search looks for: in rotation, or as the owner chose. And what is special about security."""
+    def setUp(self):
+        super().setUp()
+        self.project = replace(self.project, roles=('correctness', 'security', 'reviewer'));self.cfg = replace(self.cfg, projects={'fixture': self.project})
+        self.found = [];self.set_rules(areas=['src', 'other'])
+
+    def menu(self):return autonomy.outlook(self.q, self.cfg, self.project)['search']
+
+    def choose(self, role, area=''):return autonomy.choose_search(self.q, self.project, role, area, self.menu()['revision'])
+
+    def searched(self):return [tuple(r) for r in self.q.db.execute('SELECT role,area FROM discovery_runs ORDER BY task')]
+
+    def test_a_choice_is_used_for_one_search_and_then_auto_goes_on(self):
+        self.assertEqual((self.menu()['next'], self.menu()['chosen']), (['correctness', 'src'], None))
+        self.assertTrue(self.choose('security', 'other'));self.assertEqual(self.menu()['chosen'], ['security', 'other'])
+        self.work();self.assertEqual(self.searched(), [('security', 'other')])
+        after = self.menu();self.assertEqual((after['chosen'], after['next'], after['options']), (None, ['correctness', 'src'], [['correctness', ['src', 'other']], ['security', ['src']]]))
+        # A second one needs no new day. Automatic ones still do.
+        self.work();self.assertEqual(len(self.searched()), 1);self.assertIn('next daily cycle', self.menu()['note'])
+        self.assertTrue(self.choose('security'));self.assertEqual(self.menu()['note'], '')
+        self.work();self.assertEqual(self.searched(), [('security', 'other'), ('security', 'src')])
+        self.work();self.assertFalse([x for x in self.log() if 'not possible any more' in x])
+
+    def test_only_what_the_menu_offers_can_be_chosen(self):
+        for role, area in (('reviewer', ''), ('performance', ''), ('security', 'elsewhere'), ('ignore the rules', 'src'), ('', 'src')):self.assertFalse(self.choose(role, area), role)
+        old = self.menu()['revision'];self.assertTrue(self.choose('security'))
+        self.assertFalse(autonomy.choose_search(self.q, self.project, 'correctness', '', old))
+        self.assertTrue(self.choose(''));self.assertIsNone(self.menu()['chosen'])
+
+    def test_open_findings_come_before_the_chosen_search_and_the_page_says_so(self):
+        self.found = [candidate()];self.work();self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+        self.assertTrue(self.choose('security'));self.assertEqual(self.menu()['note'], 'The findings already found come first')
+        self.work();self.assertEqual(len(self.searched()), 1);self.assertEqual(self.menu()['chosen'], ['security', ''])
+
+    def test_a_choice_survives_new_code_and_ends_when_it_is_no_longer_possible(self):
+        self.choose('security', 'src');autonomy.advance_autonomy(self.q, self.cfg)
+        (self.repo/'readme.txt').write_text('new\n');self.git('add', '.');self.git('commit', '-qm', 'Pushed meanwhile');self.work()
+        self.assertEqual(self.searched(), [('security', 'src')]*2);self.assertIsNone(self.menu()['chosen'])
+        self.choose('security', 'other');self.set_rules(areas=['src']);self.next_day();self.work()
+        self.assertEqual(self.searched()[2:], [('correctness', 'src')]);self.assertTrue([x for x in self.log() if 'is not possible any more' in x])
+
+    def test_a_security_fix_carries_its_rules_to_every_agent_and_stays_apart(self):
+        from kikiops.runner import NO_RECIPE, SECURITY_SEARCH
+        self.found = [candidate(title='Only the owner may read the value')];self.choose('security');self.work()
+        self.publish();self.observed();self.restart();self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review', 'final'])
+        self.assertIn(SECURITY_SEARCH, self.prompts[0]);self.assertIn('Reachable weakness audit', self.prompts[0])
+        for prompt in self.prompts[1:]:self.assertIn(NO_RECIPE, prompt)
+        row = lambda n, role:{'id': n, 'role': role, 'owner_approved': 0, 'data': candidate()}
+        self.assertEqual([f['id'] for f in autonomy._group([row(1, 'security'), row(2, 'correctness'), row(3, 'security')])[0]], [1, 3])
+        self.assertEqual([f['id'] for f in autonomy._group([row(1, 'correctness'), row(2, 'security'), row(3, 'correctness')])[0]], [1, 3])
+
+    def held(self, **changes):
+        self.found = [candidate(**changes)];self.choose('security');self.work();found = self.findings()[-1]
+        self.assertEqual(found['status'], 'owner');return found
+
+    def test_a_quoted_secret_is_held_without_any_of_its_text(self):
+        secret = 'pass'+'word = "'+'abcdefghijklmnopqrstuvwxyz1234"'  # In parts, because the public guard reads this file too.
+        for changes in ({'evidence': {**candidate()['evidence'], 'observed': secret}}, {'title': secret}, {'title': secret.replace(' =', ' \x00=')}, {'paths': ['core.py', 'test_core.py', secret]}):
+            with self.subTest(changes=changes):
+                self.setUp();found = self.held(**changes)
+                self.assertIn('A person has to replace the secret and take it out of: core.py, test_core.py', found['note'])
+                everything = ''.join(str(tuple(r)) for table in ('tasks', 'events', 'discovered_findings', 'control') for r in self.q.db.execute(f'SELECT * FROM {table}'))+autonomy.markdown(self.q)
+                self.assertNotIn('abcdefghijkl', everything)
+                with self.assertRaises(ValueError):autonomy.decide(self.q, self.project, found['id'], True)
+        # Nothing keeps another one from being reported, not even the title they share.
+        autonomy.decide(self.q, self.project, found['id'], False);(self.repo/'core.py').write_text('value = 1  # changed\n');self.git('add', '.');self.git('commit', '-qm', 'Change')
+        self.found = [candidate(title=secret)];self.choose('security', 'other');self.work()
+        self.assertEqual([f['status'] for f in self.findings()], ['dropped', 'owner']);self.assertNotIn(autonomy.SECRET, self.prompts[-1])
+
+    def test_a_weakness_without_a_test_to_extend_or_with_weak_evidence_is_held_with_the_reason(self):
+        self.assertIn('a test is missing that a fix could extend and prove itself with. The weakness is in: core.py', self.held(paths=['core.py'], regression_paths=[])['note'])
+        self.setUp();self.assertIn('because it needs files or evidence outside', self.held(regression_paths=['core.py', 'test_core.py'])['note'])
+        self.setUp();self.assertIn('would show it to everyone who can read the repository', self.held(severity='P0')['note']);self.assertNotIn('author', self.calls)
+        self.setUp();found = self.held(risk='UNKNOWN');self.assertEqual(found['note'], 'The evidence was not strong enough to fix this without you.')
+        # This one the owner can still approve.
+        autonomy.decide(self.q, self.project, found['id'], True);self.work();self.assertIn('author', self.calls)
+
+    def test_a_search_that_was_already_waiting_does_not_use_up_a_later_choice(self):
+        self.project = replace(self.project, roles=('security', 'reviewer'));self.cfg = replace(self.cfg, projects={'fixture': self.project})
+        autonomy.advance_autonomy(self.q, self.cfg);self.assertEqual(self.searched(), [('security', 'src')])
+        self.assertTrue(self.choose('security'));self.work()
+        self.assertEqual((self.searched(), self.menu()['chosen']), ([('security', 'src'), ('security', 'other')], None))
+
+    def test_a_category_that_is_switched_off_leaves_the_line_and_holds_up_nothing(self):
+        self.found = [candidate()];self.choose('security')
+        with patch.object(autonomy, '_start_fix'):self.work()
+        n = self.findings()[0]['id'];self.found = []
+        self.project = replace(self.project, roles=('correctness', 'reviewer'));self.cfg = replace(self.cfg, projects={'fixture': self.project})
+        self.assertEqual(autonomy.outlook(self.q, self.cfg, self.project)['open'], {n: 'This category is switched off'})
+        self.assertFalse(autonomy.put_first(self.q, self.project, n))
+        self.set_rules(searches_per_cycle=0);self.work()
+        self.assertEqual(self.searched()[1:], [('correctness', 'src'), ('correctness', 'other')]);self.assertNotIn('author', self.calls)
+
+    def test_a_repair_of_the_base_is_not_a_security_matter(self):
+        for roles, expected in ((('security', 'correctness', 'reviewer'), 'correctness'), (('security', 'performance', 'reviewer'), 'performance'), (('reviewer', 'security'), 'security')):
+            self.assertEqual(autonomy._repairer(replace(self.project, roles=roles)), expected)
+
+    def test_other_categories_are_told_nothing_about_security(self):
+        from kikiops.runner import NO_RECIPE, SECURITY_SEARCH
+        self.found = [candidate()];self.work()
+        for prompt in self.prompts:self.assertNotIn(NO_RECIPE, prompt);self.assertNotIn(SECURITY_SEARCH, prompt)
 
 
 if __name__ == '__main__':unittest.main()

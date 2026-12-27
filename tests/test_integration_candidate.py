@@ -529,11 +529,19 @@ class RepositoryRemote:
     def __init__(self,test,draft=False):
         self.test=test;self.merged=None;self.sends=0;self.during_send=lambda:None;self.draft=draft;self.writes=[];self.closed=False
         self.git=getattr(test,'remote',test.git);self.head=test.head;self.base=test.base;self.mergeable=True
-        self.account=101;self.author=101;self.repository_id=100;self.target='main';self.number=12
+        self.branch=None;self.at=test.head;self.lost=None;self.account=101;self.author=101;self.repository_id=100;self.target='main';self.number=12
     def request(self,method,path,payload=None):
         t=self.test
         if method!='GET':self.writes.append(method)
         if method=='POST':self.draft=False;return {'data':{}}
+        if method=='DELETE':
+            assert path=='repos/example/example/git/refs/heads/'+self.branch,path
+            # GitHub's answer may get lost after the deletion, or the request before it.
+            if self.lost!='request':self.at=None
+            if self.lost:from kikiops.github import Unreachable;raise Unreachable('Connection lost')
+            return {}
+        if '/git/matching-refs/heads/' in path:return [{'ref':'refs/heads/'+self.branch,'object':{'sha':self.at}}] if self.at else []
+        if '/pulls?state=open&head=example:' in path:return []
         if method=='PUT':
             self.sends+=1;self.during_send()
             self.merged=self.git('commit-tree',t.tree,'-p',t.base,'-p',t.head,'-m','Actual server merge fixture')
@@ -543,7 +551,7 @@ class RepositoryRemote:
         if suffix=='':return {'id':self.repository_id,'full_name':'example/example','private':True,'archived':False,'allow_merge_commit':True}
         if suffix==f'/pulls/{self.number}':return {'number':self.number,'state':'closed' if self.merged or self.closed else 'open','draft':self.draft,'mergeable':self.mergeable,'node_id':'PR_node12',
             'merged':bool(self.merged),'merge_commit_sha':self.merged or t.candidate,'user':{'id':self.author},
-            'head':{'sha':self.head,'repo':{'id':100}},'base':{'sha':t.base,'ref':self.target,'repo':{'id':100}}}
+            'head':{'sha':self.head,'repo':{'id':100},**({'ref':self.branch} if self.branch else {})},'base':{'sha':t.base,'ref':self.target,'repo':{'id':100}}}
         if suffix=='/git/ref/heads/main':return {'object':{'sha':self.base}}
         if suffix.startswith('/git/commits/'):
             sha=suffix.rsplit('/',1)[1]

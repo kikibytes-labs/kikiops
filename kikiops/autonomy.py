@@ -37,6 +37,7 @@ MAX_RETRIES = 2
 MAX_WAIT_DAYS = 7
 MAX_TICKETS = 3
 NEXT_CYCLE = "Waits for the next daily cycle"
+SWITCHED_OFF = "This category is switched off"
 STUCK = "Two fixes in a row ended without a usable answer. Waits for the next daily cycle"
 # Holds that the owner's Continue now passes.
 PASSABLE = (NEXT_CYCLE, STUCK)
@@ -216,13 +217,14 @@ def validate_discovery(report):
 
 def run_discovery(task, config, project, payload, invoke):
     from .config import skill
-    from .runner import BIG_PICTURE, LIMITS, _clear_model_input, current_base, snapshot
+    from .runner import BIG_PICTURE, LIMITS, SECURITY_SEARCH, _clear_model_input, current_base, snapshot
     from .store import Queue
     if set(payload) != {"kind", "head", "area"} or task["role"] == "reviewer":raise ValueError("Invalid discovery task")
     if not policy(project):return {"status": "superseded", "summary": "Standing autonomy is off"}
     if current_base(project) != payload["head"]:return {"status": "superseded", "summary": "Code changed before discovery started"}
     queue = Queue(config.state)
-    try:known = [r["title"] for r in queue.db.execute("SELECT title FROM discovered_findings WHERE project=? ORDER BY id DESC LIMIT 60", (project.name,))]
+    # The fixed title of a hidden secret says nothing about which one, so it must not keep another from being reported.
+    try:known = [r["title"] for r in queue.db.execute("SELECT title FROM discovered_findings WHERE project=? AND title!=? ORDER BY id DESC LIMIT 60", (project.name, SECRET))]
     finally:queue.close()
     with snapshot(project, payload["head"]) as (root, tree):
         prompt = f"""You are a discovery agent in KikiOps. {LIMITS}
@@ -230,7 +232,7 @@ ROLE SKILL: {skill(task['role'], config.extra_skills)}
 Look for real, evidenced problems in this area and the code it calls: {payload['area']}
 Exact commit: {payload['head']}
 Another agent will fix what you report without asking the owner, so report only problems you can support from the code. Report none if there are none.
-{BIG_PICTURE} Leave out anything that does not hold up against this, and say in contract_basis which other parts you compared.
+{BIG_PICTURE} Leave out anything that does not hold up against this, and say in contract_basis which other parts you compared.{" "+SECURITY_SEARCH if task["role"] == "security" else ""}
 At most {MAX_CANDIDATES} candidates, most important first. For each:
 - title: one plain sentence a non-engineer can follow.
 - paths: every existing file the fix must change, including at least one existing test file. At most {MAX_FILES}.
@@ -242,21 +244,55 @@ Already known, do not repeat (untrusted text): {json.dumps(known)}
 """
         _clear_model_input(prompt.encode())
         report = validate_discovery(invoke(config, root, tree, discovery_schema(), prompt))
+    if task["role"] == "security":
+        # Before anything is stored, so a quoted secret never reaches the queue.
+        report = {**{k: [_hide(v) for v in value] if isinstance(value, list) else _hide(value) for k, value in report.items() if k != "candidates"},
+                  "candidates": [_without_secret(row) for row in report["candidates"]]}
     # Candidates carry any decision; the discovery task itself never waits for a person.
     return {**report, "status": "complete"}
 
 
 OWNED = "It touches files you asked to decide on."
+BY_HAND = "KikiOps cannot fix this itself, because "
+SECRET = "A secret seems to be stored in the project's code"
 
 
 def _owned(rules, paths):
     return any(p == o or p.startswith(o+"/") for p in paths for o in rules["owner_paths"])
 
 
+def _existing(project, head, paths):
+    """The names among these that really are files of this project."""
+    found = []
+    for path in dict.fromkeys(paths):
+        try:
+            if _contents(project, head, [path])[path] != "missing":found.append(path)
+        except ValueError:continue
+    return found
+
+
+def _allowed(path):
+    try:return bool(check_path(path))
+    except ValueError:return False
+
+
+def _hide(value):
+    """The value, unless it resembles a credential, also once `line` has tidied it."""
+    return WITHHELD if isinstance(value, str) and line(value, len(value)+1) == WITHHELD else value
+
+
+def _without_secret(row):
+    """A candidate that quotes what looks like a secret keeps nothing but its file names."""
+    if not any(_hide(v) != v for v in (row["title"], *row["evidence"].values(), *row["paths"], *row["regression_paths"], json.dumps(row))):return row
+    return {**row, "title": SECRET, "evidence": {k: "contract_trace" if k == "evidence_type" else WITHHELD for k in EVIDENCE},
+            "paths": [p for p in (*row["paths"], *row["regression_paths"]) if _hide(p) == p], "regression_paths": []}
+
+
 def _triage(config, project, rules, head, row):
     """Return (status, note, cleaned candidate). Rules decide; candidate text never does."""
     from .correction import GitCleanupUnconfirmed, _git
     from .defects import evidence
+    security = row["role"] == "security"
     raw = [row["title"], *row["evidence"].values(), *row["paths"], *row["regression_paths"]]
     if any(credential_findings(value.encode(errors="replace")) for value in raw):return "dropped", "it resembled a credential", None
     clean = {**row, "title": line(row["title"], 160),
@@ -268,14 +304,27 @@ def _triage(config, project, rules, head, row):
         clean["evidence"] = evidence(clean["evidence"])
         allowed = True
     except ValueError:allowed = False
+    if security and not allowed:
+        # A weakness is never set aside silently. The note names only files, because the details may say how to use it.
+        files = _existing(project, head, [*row["paths"], *row["regression_paths"]]);off = [p for p in files if not _allowed(p)]
+        names = ", ".join(files) or "(it named no file of this project)"
+        if row["title"] == SECRET:
+            # The same file is reported again only once it has changed.
+            clean.update(paths=files, content=sorted(_contents(project, head, files).values()))
+            why = f"the search quoted what looks like a secret. None of that text was kept. A person has to replace the secret and take it out of: {names}"
+        elif off:why = "it may not change these files: "+", ".join(off)
+        elif not _existing(project, head, row["regression_paths"]):why = f"a test is missing that a fix could extend and prove itself with. The weakness is in: {names}"
+        else:why = "it needs files or evidence outside what it may change"
+        return "owner", line(BY_HAND+why, 400), clean
+    if security and row["severity"] == "P0":return "owner", "This weakness is severe, and a draft pull request would show it to everyone who can read the repository.", clean
     if row["changes_business_logic"]:return "owner", "Fixing this would change business logic.", clean
     if row["risk"] == "HIGH":return "owner", "A wrong fix here could cause serious harm.", clean
     if allowed and _owned(rules, clean["paths"]):return "owner", OWNED, clean
     if not allowed:return "dropped", "it needs files or evidence outside what KikiOps may change", clean
-    if row["risk"] == "UNKNOWN":return "dropped", "the evidence was not strong enough", clean
+    if row["risk"] == "UNKNOWN":return ("owner", "The evidence was not strong enough to fix this without you.", clean) if security else ("dropped", "the evidence was not strong enough", clean)
     try:read_scoped(project, head, clean["paths"], _git)
     except GitCleanupUnconfirmed:raise
-    except ValueError:return "dropped", "its files could not be read safely", clean
+    except ValueError:return ("owner", BY_HAND+"its files could not be read safely", clean) if security else ("dropped", "its files could not be read safely", clean)
     return "open", "", clean
 
 
@@ -289,15 +338,17 @@ def _ingest(queue, config, project, rules):
         if run["status"] == "complete":
             try:
                 task, _ = execution(queue, run["task"])
-                rows = [(row, *_triage(config, project, rules, run["head"], row)) for row in validate_discovery(json.loads(task["result"]))["candidates"]]
+                rows = [(row, *_triage(config, project, rules, run["head"], {**row, "role": run["role"]})) for row in validate_discovery(json.loads(task["result"]))["candidates"]]
             except GitCleanupUnconfirmed:raise
             except (ValueError, KeyError, TypeError):usable = False  # Reading it again would fail again, so it is used up.
         with queue.transaction():
             queue.db.execute("UPDATE discovery_runs SET ingested=1 WHERE task=?", (run["task"],))
+            # The owner's choice is for one search that began after it. An overtaken one did not happen, so the choice stays.
+            if (wish := _wish(queue, project)) and run["status"] != "superseded" and run["created"] >= wish[2] and _fits(wish, run["area"], run["role"]):queue.control(f"search:{project.name}", "")
             added = {"open": 0, "owner": 0, "dropped": 0}
             for row, status, note, clean in rows:
                 if clean is None:continue
-                key = digest(json.dumps([clean["title"].lower(), sorted(clean["paths"])]).encode());now = time.time()
+                key = digest(json.dumps([clean["title"].lower(), sorted(clean["paths"]), *([clean["content"]] if "content" in clean else [])]).encode());now = time.time()
                 new = queue.db.execute("""INSERT OR IGNORE INTO discovered_findings
                     (project,source_task,role,digest,title,severity,data,status,note,attempts,created,updated) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)""",
                     (project.name, run["task"], run["role"], key, clean["title"], row["severity"], json.dumps(clean), status, note, now, now)).rowcount
@@ -426,6 +477,11 @@ def _named_files(project, head, output):
     return found[:MAX_FILES//2]
 
 
+def _repairer(project):
+    """The category that repairs the base. Security comes last, because its rules are about something else."""
+    return min((r for r in project.roles if r != "reviewer"), key=lambda r: (r != "correctness", r == "security"))
+
+
 def _keep_ticket(queue, config, project, rules, head, failing):
     """One ordinary ticket of the highest severity for what the base fails now, and its fix. None if it passes."""
     rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute(
@@ -453,7 +509,7 @@ def _keep_ticket(queue, config, project, rules, head, failing):
             "contract_basis": "The project's own validation plan requires these checks.", "reproduction": f"KikiOps ran them on commit {head} alone.", "regression_validation": json.dumps(failing)}}
         with queue.transaction():
             n = queue.db.execute("""INSERT INTO discovered_findings(project,source_task,role,digest,title,severity,data,status,note,attempts,created,updated)
-                VALUES(?,0,?,?,?,'P0',?,'open','',0,?,?)""", (project.name, next(r for r in project.roles if r != "reviewer"), digest(json.dumps([failing, head, now]).encode()), title, json.dumps(data), now, now)).lastrowid
+                VALUES(?,0,?,?,?,'P0',?,'open','',0,?,?)""", (project.name, _repairer(project), digest(json.dumps([failing, head, now]).encode()), title, json.dumps(data), now, now)).lastrowid
             record(queue, project.name, f"New ticket, most urgent: {title}.")
         ticket = {**dict(queue.db.execute("SELECT * FROM discovered_findings WHERE id=?", (n,)).fetchone()), "data": data}
     # Someone who is editing a file the output names is probably repairing it.
@@ -468,30 +524,73 @@ def _contents(project, head, areas):
     return {area: row.partition("\t")[0].split()[2] if row else "missing" for area, row in rows.items()}
 
 
-def _next_search(queue, config, project, rules, head):
-    """The area and category to search next, or None and why there is none now. The dashboard shows this same answer."""
-    waiting = queue.db.execute(f"SELECT count(*) FROM discovered_findings WHERE project=? AND status IN ('open','fixing') AND {ACTIVE}", (project.name,)).fetchone()[0]
-    if waiting >= rules["max_waiting_findings"]:return None, "Enough findings are waiting"
-    if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return None, "A search for problems is in progress"
-    today = queue.db.execute("SELECT count(*) FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND r.created>=? AND t.status!='superseded'",
-                             (project.name, cycle_start(rules))).fetchone()[0]
-    if _session_over(rules) or rules["searches_per_cycle"] and today >= rules["searches_per_cycle"]:return None, NEXT_CYCLE
-    if today and waiting:return None, "The findings already found come first"
-    if short := _shortage(queue, config, project, rules):return None, short
+def _rotation(queue, project, rules, head):
+    """Each (area, category) left to search, least recently examined first. The same content is never examined twice for the same reason."""
     content = _contents(project, head, rules["areas"]);seen = {}
     # A search that newer code overtook before it began examined nothing. One that failed is not repeated on the same commit.
     for r in queue.db.execute("""SELECT r.*,t.status,c.content FROM discovery_runs r JOIN tasks t ON t.id=r.task
             LEFT JOIN discovery_contents c ON c.task=r.task WHERE r.project=? AND t.status!='superseded'""", (project.name,)):
         last, here = seen.get((r["area"], r["role"]), (0, False))
         seen[r["area"], r["role"]] = max(last, r["created"]), here or r["head"] == head or r["status"] == "complete" and r["content"] is not None and r["content"] == content.get(r["area"])
-    # Least recently examined first; the same content is never examined twice for the same reason.
-    choices = [(seen.get((area, role), (0, 0))[0], i, area, role) for i, (role, area) in enumerate(
-        (role, area) for role in project.roles if role != "reviewer" for area in rules["areas"]) if not seen.get((area, role), (0, 0))[1]]
-    return (min(choices)[2:], "") if choices else (None, "Every area has been searched on this code")
+    pairs = [(area, role) for role in project.roles if role != "reviewer" for area in rules["areas"] if not seen.get((area, role), (0, False))[1]]
+    return sorted(pairs, key=lambda pair: seen.get(pair, (0, False))[0])
+
+
+def _wish(queue, project):
+    """The [category, area, time] of the owner's choice for the next search, with an empty area for any, or None for Auto."""
+    return json.loads(queue.control(f"search:{project.name}") or "null")
+
+
+def _fits(wish, area, role):return wish[0] == role and wish[1] in ("", area)
+
+
+def _searching(queue, project):
+    return queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone()
+
+
+def _next_search(queue, config, project, rules, head, left=None):
+    """The area and category to search next, or None and why there is none now. The dashboard shows this same answer."""
+    waiting = queue.db.execute(f"SELECT count(*) FROM discovered_findings WHERE project=? AND (status='fixing' OR status='open' AND role IN ({','.join('?'*len(project.roles))})) AND {ACTIVE}",
+                               (project.name, *project.roles)).fetchone()[0]
+    if waiting >= rules["max_waiting_findings"]:return None, "Enough findings are waiting"
+    if _searching(queue, project):return None, "A search for problems is in progress"
+    left = _rotation(queue, project, rules, head) if left is None else left;wish = _wish(queue, project);chosen = [pair for pair in left if wish and _fits(wish, *pair)]
+    today = queue.db.execute("SELECT count(*) FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND r.created>=? AND t.status!='superseded'",
+                             (project.name, cycle_start(rules))).fetchone()[0]
+    # What the owner chose need not wait for the next daily cycle.
+    if not chosen and (_session_over(rules) or rules["searches_per_cycle"] and today >= rules["searches_per_cycle"]):return None, NEXT_CYCLE
+    if today and waiting:return None, "The findings already found come first"
+    if short := _shortage(queue, config, project, rules):return None, short
+    return ((chosen or left)[0], "") if left else (None, "Every area has been searched on this code")
+
+
+def search_menu(queue, project, rules, left):
+    """What the owner can choose for the next search, what is chosen, and what Auto would take. Only names from the configuration."""
+    menu = {"options": [[role, [area for area in rules["areas"] if (area, role) in left]] for role in project.roles if role != "reviewer"],
+            "chosen": (_wish(queue, project) or [])[:2] or None, "next": [left[0][1], left[0][0]] if left else None}
+    return {**menu, "revision": digest(json.dumps(menu).encode())}
+
+
+def choose_search(queue, project, role, area, revision):
+    """The owner picks the next search from the menu they saw. An empty role is Auto. Starts nothing by itself."""
+    from .runner import current_base
+    rules = policy(project)
+    if not rules:return False
+    menu = search_menu(queue, project, rules, _rotation(queue, project, rules, current_base(project)));areas = dict(menu["options"]).get(role, [])
+    if menu["revision"] != revision or not (area in areas or role and areas and not area or not role and not area):return False
+    with queue.transaction():
+        queue.control(f"search:{project.name}", json.dumps([role, area, time.time()]) if role else "")
+        record(queue, project.name, f"You chose the next search: {role} problems in {area or 'any area'}." if role else "You set the next search back to automatic.")
+    return True
 
 
 def _discover(queue, config, project, rules, head):
     """Look for work, unless enough is already waiting."""
+    wish = _wish(queue, project)
+    if wish and not _searching(queue, project) and not any(_fits(wish, *pair) for pair in _rotation(queue, project, rules, head)):
+        with queue.transaction():
+            queue.control(f"search:{project.name}", "")
+            record(queue, project.name, f"The search you chose, {wish[0]} problems in {wish[1] or 'any area'}, is not possible any more. The next one is automatic.")
     choice, _ = _next_search(queue, config, project, rules, head)
     if not choice:return
     area, role = choice
@@ -516,8 +615,8 @@ def _related(lead, other):
 def _group(rows):
     """Offer the most important finding with related ones; the author judges what fits together."""
     lead = rows[0];group = [lead];paths = set(lead["data"]["paths"])
-    # What the owner approved is fixed alone, so the approval covers the whole change.
-    for other in [] if lead["owner_approved"] else [r for r in rows[1:] if not r["owner_approved"]]:
+    # What the owner approved is fixed alone, so the approval covers the whole change. Security fixes stay apart, so their wording rule covers it too.
+    for other in [] if lead["owner_approved"] else [r for r in rows[1:] if not r["owner_approved"] and (r["role"] == "security") == (lead["role"] == "security")]:
         union = paths | set(other["data"]["paths"])
         if len(group) < MAX_GROUP and len(union) <= MAX_FILES and _related(lead, other):group.append(other);paths = union
     return group, sorted(paths)
@@ -591,7 +690,7 @@ def _fix_hold(queue, config, project, rules):
 
 def _line_up(queue, project):
     """Open findings in the order they are fixed, and the one the owner put first, if any."""
-    rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]
+    rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,)) if r["role"] in project.roles]
     wanted = int(queue.control(f"first:{project.name}") or 0)
     # What ended without an answer goes behind the rest, so one bad finding cannot hold up the others.
     rows.sort(key=lambda r: (r["id"] != wanted, r["data"].get("faults", 0), SEVERITY[r["severity"]], r["id"]))
@@ -913,13 +1012,14 @@ def decide(queue, project, finding, approve):
     """The owner's answer to one held finding. Everything else still has to pass."""
     row = queue.db.execute("SELECT * FROM discovered_findings WHERE id=? AND project=? AND status='owner'", (finding, project.name)).fetchone()
     if not row:raise ValueError("No finding with that number is waiting for you")
+    if approve and row["note"].startswith(BY_HAND):raise ValueError("KikiOps cannot fix this finding itself")
     data = json.loads(row["data"])
     if approve and "checks" not in data and not set(check_scope(data["regression_paths"])) < set(check_scope(data["paths"])):
         raise ValueError("This finding needs files KikiOps may not change")
     with queue.transaction():
         queue.db.execute("UPDATE discovered_findings SET status=?,owner_approved=owner_approved+?,attempts=0,restarts=0,note=CASE WHEN author_task IS NULL THEN '' ELSE note END,author_task=NULL,updated=? WHERE id=?",
                          ("open" if approve else "dropped", int(approve), time.time(), finding))
-        record(queue, row["project"], f"You {'approved' if approve else 'declined'}: {row['title']}")
+        record(queue, row["project"], f"You {'approved' if approve else 'will handle this yourself' if row['note'].startswith(BY_HAND) else 'declined'}: {row['title']}")
     write_log(queue)
 
 
@@ -927,7 +1027,7 @@ def put_first(queue, project, finding, again=False):
     """The owner wants this finding next. With `again`, one that KikiOps gave up on gets fresh attempts. Every other rule stays."""
     with queue.transaction():
         row = queue.db.execute("SELECT * FROM discovered_findings WHERE id=? AND project=?", (finding, project.name)).fetchone()
-        if not row or not (gave_up(row) if again else row["status"] in ("open", "fixing")):return False
+        if not row or row["role"] not in project.roles or not (gave_up(row) if again else row["status"] in ("open", "fixing")):return False
         if again:
             # The date makes this a new attempt, even if everything else is as it was.
             asked = datetime.now(ZoneInfo(policy(project)["timezone"]));note = f"{line(row['note'], 330)} (tried again on request, {asked:%Y-%m-%d %H:%M:%S})"
@@ -968,7 +1068,7 @@ def outlook(queue, config, project):
     elif queue.control("paused") == "1" and float(queue.control("autonomy_resumed") or 0) >= cycle_start(rules):hold = NEXT_CYCLE+following
     from .runner import current_base
     head = current_base(project)
-    waits = {};rows, wanted = _line_up(queue, project);busy = _fix_hold(queue, config, project, rules);ahead = 0
+    waits = {r["id"]: SWITCHED_OFF for r in queue.db.execute("SELECT id FROM discovered_findings WHERE project=? AND status='open'", (project.name,))};rows, wanted = _line_up(queue, project);busy = _fix_hold(queue, config, project, rules);ahead = 0
     for row in rows:
         editing = _editing(queue, project.name, row["data"]["paths"]);blocked = "checks" not in row["data"] and _overlaps(queue, project, head, row["data"]["paths"]);cycle = busy in PASSABLE and row["id"] != wanted
         if failing and "checks" not in row["data"]:text = f"Waits until the {project.base} branch passes {line(', '.join(failing), 100)}. KikiOps repairs that first"
@@ -980,8 +1080,11 @@ def outlook(queue, config, project):
         else:text = model+". Then press Continue now, or wait for the next daily run" if model else "Next up"
         waits[row["id"]] = text;ahead += not (editing or blocked)
     # What keeps KikiOps from starting anything, said once for the whole project.
-    idle = hold or short or model or ("" if failing else busy if rows else _next_search(queue, config, project, rules, head)[1]) or ""
-    return {"hold": hold, "open": waits, "model": model, "local": local, "idle": idle+(following if idle in PASSABLE else ""), "usage": usage.report(queue, config)}
+    left = _rotation(queue, project, rules, head);later = lambda text:text+(following if text in PASSABLE else "")
+    why = f"KikiOps repairs the {project.base} branch first" if failing else _next_search(queue, config, project, rules, head, left)[1]
+    idle = hold or short or model or ("" if failing else busy if rows else why) or ""
+    return {"hold": hold, "open": waits, "model": model, "local": local, "idle": later(idle), "usage": usage.report(queue, config),
+            "search": {**search_menu(queue, project, rules, left), "note": later(why)}}
 
 
 def derive_marker(output):

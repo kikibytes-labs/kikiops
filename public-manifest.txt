@@ -24,6 +24,7 @@ kikiops/skills/correctness-regression-audit.md
 kikiops/skills/behavior-preserving-code-maintenance.md
 kikiops/skills/measured-performance-bottleneck-audit.md
 kikiops/skills/independent-pr-risk-review.md
+kikiops/skills/reachable-weakness-audit.md
 kikiops/store.py
 kikiops/usage.py
 public-manifest.txt

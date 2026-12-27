@@ -6,7 +6,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ROLES = ("reviewer", "correctness", "performance", "maintenance")
+DEFAULT_ROLES = ("reviewer", "correctness", "performance", "maintenance")
+# A project uses security only if it lists it.
+ROLES = (*DEFAULT_ROLES, "security")
 PROVIDERS = ("codex", "claude")
 DEFECT_POLICIES = ("behavior_preserving", "evidence_backed_proposals")
 DEFAULT_SNAPSHOT_MB = 256
@@ -17,6 +19,7 @@ SKILL_FILES = {
     "correctness": "correctness-regression-audit.md",
     "performance": "measured-performance-bottleneck-audit.md",
     "maintenance": "behavior-preserving-code-maintenance.md",
+    "security": "reachable-weakness-audit.md",
 }
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 REPO = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
@@ -164,7 +167,7 @@ def load(path: Path) -> Config:
         name = item["name"]
         repo = item.get("repository")
         base = item.get("base", "main")
-        roles = tuple(item.get("roles", ROLES))
+        roles = tuple(item.get("roles", DEFAULT_ROLES))
         root = Path(item["path"]).expanduser().resolve()
         if not NAME.fullmatch(name) or name in projects:
             raise ValueError("Invalid or duplicate project name")

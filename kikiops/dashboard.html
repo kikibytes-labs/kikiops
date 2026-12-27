@@ -390,6 +390,9 @@ dd {margin:0;text-align:right;overflow-wrap:anywhere}
 .revision {display:flex;gap:8px;flex-wrap:wrap;margin:15px 0}
 .revision button[aria-pressed=true] {color:var(--accent);border-color:#628344}
 .overview-tools {display:flex;gap:10px;align-items:stretch}
+#search {max-width:260px;font-size:14px}
+#search-note {font-size:12px;color:var(--muted)}
+#search-note:empty {display:none}
 #alerts {position:relative}
 #alerts.has-alerts {color:var(--amber)}
 #alerts-panel {padding:18px 22px;margin:0 0 18px}
@@ -486,8 +489,9 @@ dd {margin:0;text-align:right;overflow-wrap:anywhere}
       <div>
         <div class="row"><h1>Control center</h1><span class="badge" id="phase" role="status"></span></div>
         <p id="health"></p>
+        <p id="search-note"></p>
       </div>
-      <div class="overview-tools"><button class="primary" id="control"></button></div>
+      <div class="overview-tools"><label class="select" id="search-wrap" hidden><select id="search" aria-label="What the next search looks for"></select><span data-icon="down"></span></label><button class="primary" id="control"></button></div>
     </section>
     <p id="notice" role="alert" hidden></p>
     <section id="owner-banner" aria-labelledby="owner-title" hidden>
@@ -755,7 +759,55 @@ function renderMap() {
   drawWires();
 }
 
+function renderSearch() {
+  const menu=data.session.search,select=$("search");
+  $("search-wrap").hidden=!menu;
+  if(!menu) return $("search-note").replaceChildren();
+  const named=(role,area)=>label(role)+(area?" in "+area:", any area"),key=JSON.stringify(menu);
+  // Never rebuild the list under an open menu.
+  if(!select.options.length||select.dataset.key!==key&&document.activeElement!==select) {
+    const option=(text,role,area)=>{const o=el("option",text);o.value=JSON.stringify([role,area]);return o};
+    select.replaceChildren(option("Auto","",""));
+    for(const [role,areas] of menu.options) {
+      const group=el("optgroup");
+      group.label=label(role)+(areas.length?"":" · nothing left to search");
+      if(areas.length) group.append(option(named(role,""),role,""),...areas.map(a=>option(named(role,a),role,a)));
+      select.append(group);
+    }
+    const value=JSON.stringify(menu.chosen||["",""]);
+    if(![...select.options].some(o=>o.value===value)) select.append(option(named(...menu.chosen),...menu.chosen));
+    select.value=value;select.dataset.key=key;select.dataset.revision=menu.revision;
+  }
+  select.disabled=commandPending;
+  $("search-note").textContent=(menu.chosen?"Next search: "+named(...menu.chosen)+", then Auto again.":
+    menu.next?"Auto looks next for: "+named(...menu.next)+".":"")+(menu.note?" "+menu.note+".":"");
+}
+async function chooseSearch() {
+  if(commandPending||!data) return;
+  const current=generation,select=$("search"),[role,area]=JSON.parse(select.value);
+  commandPending=true;select.disabled=true;
+  request?.abort();request=undefined;
+  let ok=false;
+  try {
+    const response=await api("/api/search","POST",undefined,{role,area,revision:select.dataset.revision});
+    if(current!==generation) return;
+    if(response.status===401) {lock("Token expired. Check the terminal.");return}
+    ok=response.ok;
+  } catch {
+    // The refreshed list shows what was really saved.
+  }
+  if(current!==generation) return;
+  commandPending=false;
+  select.blur();delete select.dataset.key;
+  await refresh(true);
+  if(!ok&&current===generation&&data) {
+    $("notice").textContent="Your choice could not be confirmed. The list now shows what is saved. Choose again if needed.";
+    $("notice").hidden=false;
+  }
+}
+
 function renderControl() {
+  renderSearch();
   const {mode,phase,error}=data.session;
   const monitor=mode==="monitor"||mode==="review",active=phase!=="stopped"&&!monitor;
   const recorded=["starting","dispatching","idle","intake"].includes(data.controller_state);
@@ -1149,16 +1201,17 @@ function discussion(view) {
     box.append(el("p","This dashboard is monitoring only."));
     return box;
   }
-  box.append(el("p","Approve returns the finding to autopilot for implementation, checks, review and eligible merge. A paused queue stays paused.","reason"));
-  const prompt=el("label","Reason for denial (optional)");
+  box.append(el("p",view.by_hand?"KikiOps cannot fix this itself, so there is nothing to approve. Fix it yourself and choose I will handle it, or ask for another recommendation with a note.":
+    "Approve returns the finding to autopilot for implementation, checks, review and eligible merge. A paused queue stays paused.","reason"));
+  const prompt=el("label",view.by_hand?"Note (optional)":"Reason for denial (optional)");
   prompt.htmlFor="feedback";
   const feedback=el("textarea");
   feedback.id="feedback";feedback.maxLength=1000;feedback.spellcheck=false;
   feedback.placeholder="What should change, or why are you dropping this task?";
   const controls=el("div",undefined,"row decision");
   const approve=el("button","Approve & continue","primary");
-  const deny=el("button","Deny & rework","deny");
-  const drop=el("button","Deny & drop","drop");
+  const deny=el("button",view.by_hand?"Ask again with this note":"Deny & rework","deny");
+  const drop=el("button",view.by_hand?"I will handle it":"Deny & drop","drop");
   const message=el("p");
   message.id="decision-message";message.setAttribute("role","alert");
   approve.onclick=()=>decide("approve",view,"");
@@ -1168,7 +1221,7 @@ function discussion(view) {
     controls.append(drop,deny);
     box.append(prompt,feedback,el("small","Drop ends this finding. Rework asks for a fresh recommendation and brings it back for your decision."));
   }
-  controls.append(approve);
+  if(!view.by_hand) controls.append(approve);
   box.append(controls,message);
   return box;
 }
@@ -1457,7 +1510,7 @@ function lock(message="") {
   $("access-token").value="";$("filter").value="all";
   $("mode").textContent=initialMode;
   $("auth-error").textContent=message;
-  for(const id of ["timestamp","phase","health","notice","control","plans","models","locals","side-title","feed","task-count",
+  for(const id of ["timestamp","phase","health","notice","control","search","search-note","plans","models","locals","side-title","feed","task-count",
     "columns","records","range","lane-note","marker","detail-id","detail-body","confirm-text","wires","path","review-count",
     "journey","review-tools","usage-note","alert-count","alerts-list","inbox-hint",
     "record-guide","ci-count","owner-title","owner-list"]) $(id).replaceChildren();
@@ -1583,6 +1636,7 @@ $("control").onclick=()=>{
   $("confirm-text").textContent=(data.recovery_pending?"KikiOps first checks that no session, agent, Git process or container of the interrupted step is left. ":"")+"This starts one live autopilot cycle using your configured agents and local checks. Eligible changes can publish and merge. Stop pauses new dispatch after current work. Closing the browser leaves the cycle running.";
   $("confirm").showModal();
 };
+$("search").onchange=chooseSearch;
 $("cancel").onclick=()=>$("confirm").close();
 $("start").onclick=()=>{$("confirm").close();command(data.recovery_pending?"recover":"start")};
 $("close-stage").onclick=()=>selectStage("");

@@ -557,8 +557,12 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
         raise ValueError("Published tree differs from the validated correction")
     verified(tree_step,new_tree)
 
-    message=f"KikiOps scoped proposal #{plan['author_task']}"+(" [skip ci]" if no_ci else "")
-    commit_step=send("commit","/git/commits",{"message":message,"tree":new_tree,"parents":[plan["base_sha"]]})
+    title,body=_pr_text(plan);skip=" [skip ci]" if no_ci else ""
+    commit_request=lambda text:{"message":text+skip,"tree":new_tree,"parents":[plan["base_sha"]]}
+    payload=commit_request(title);sent=record["steps"].get("commit");before=commit_request(f"KikiOps scoped proposal #{plan['author_task']}")
+    # A commit that an older version already requested keeps its text, because its request is never sent again.
+    if sent and sent["request_digest"]==digest(canonical({"method":"POST","path":prefix+"/git/commits","payload":before})):payload=before
+    message=payload["message"];commit_step=send("commit","/git/commits",payload)
     head=commit_step["identity"]
     if head is None:raise ValueError("Unconfirmed commit identity; inspect without replay")
     commit=api("GET","/git/commits/"+head)
@@ -575,7 +579,6 @@ def _publish_locked(plan,approved,repo_id,folder,transport,claim_path,now,author
         raise ValueError("Created branch outcome uncertain; stop without retry")
     verified(ref_step,ref_identity)
 
-    title,body=_pr_text(plan)
     send("pr","/pulls",{"title":title,"body":body,"head":plan["branch"],"base":plan["base_branch"],"draft":True})
     return _reconcile_pr(plan,approved,repo_id,folder,journal,record,api,base=plan["base_sha"])
 

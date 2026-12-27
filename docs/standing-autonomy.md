@@ -23,7 +23,39 @@ Paths listed in `owner_paths` also wait.
 4. The Mac opens a draft PR that says in plain words what it fixes, and reports the
    exact merge candidate. The VM runs the full validation plan on it, and a second
    reviewer decides.
-5. The Mac moves the draft to ready and merges it.
+5. The Mac moves the draft to ready and merges it. It then deletes the branch, if that
+   still holds exactly the published commit.
+
+The search looks for one category in one area: `correctness`, `performance`,
+`maintenance` or `security`. A project uses only the `roles` it lists, and `security`
+only if it is listed by name. The owner can choose the next search in the dashboard.
+Open findings still come first, and a search that newer code overtook is not used up.
+
+A `security` finding needs a concrete path in the code from what an attacker controls to
+the harm. Agents never contact a live system or write an attack. The proof is a failing
+test, as for any fix. A secret is reported by its place only and waits for the owner,
+because a person has to replace it. If an agent quotes one anyway in a form that KikiOps
+recognises, such as a known key format, none of its text is stored. Other forms, such as
+a short password in a sentence, are not recognised, so this is a safety net and not a
+guarantee. Security fixes are never combined with others. Their
+agents are told to say in the pull request and the log which rule was missing, not how
+to use the gap. That is an instruction to the agents and the reviewers, not a filter.
+Files that KikiOps may never change, such as those with `password` or `token` in their
+name, stay off limits. A weakness there waits for the owner with only the file's name, and
+so does one without a test file that a fix could extend. These cannot be approved: the
+owner fixes them and chooses **I will handle it**, or asks for another recommendation
+with a note. No security finding is set aside silently. Other categories still set aside
+what KikiOps may not change or what is not proven.
+
+**A security fix shows the weakness.** The draft pull request and its test are readable by
+everyone who can read the repository, from the moment the draft opens. The weakness stays
+usable until the fix is merged and deployed, and KikiOps does not deploy. A severe one
+(P0), or one that touches business logic, goes to the owner first and no draft opens before the
+owner approves it. Drafts that KikiOps closes, and the ones it merges, lose their branch,
+but GitHub keeps showing their changes on the closed pull request.
+
+A category that is taken out of `roles` is switched off. Its open findings stay listed,
+but wait outside the line until it is listed again.
 
 Every agent before the final review checks that the problem is real and reachable,
 and that the fix agrees with the other code and docs for the same rule. They read

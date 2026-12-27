@@ -22,6 +22,8 @@ EVIDENCE=BINDING|{'schema','controller_id','author_task','author_execution','aut
                   'product_change','blocking_findings','reviewed_at','expires_at'}
 
 
+# The names `publisher` gives its own branches.
+BRANCH=r'kikiops/proposal-([1-9][0-9]*)-[0-9a-f]{16}(?:-[0-9a-f]{12})?(?:-[0-9]{10})?'
 NODE=re.compile(r'[A-Za-z0-9_=-]{1,200}')
 READY_MUTATION=('mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id})'
                 '{pullRequest{number isDraft}}}')
@@ -78,6 +80,10 @@ class Broker:
         CREATE TABLE IF NOT EXISTS broker_ready (
             repository TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
             status TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(repository,pr,head)
+        );
+        CREATE TABLE IF NOT EXISTS broker_branches (
+            repository TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL, author_task INTEGER NOT NULL,
+            status TEXT NOT NULL, sends INTEGER NOT NULL, updated REAL NOT NULL, PRIMARY KEY(repository,pr,head)
         );
         ''')
 
@@ -402,6 +408,9 @@ class GhMergeTransport:
         elif method=='PATCH':
             if payload!={'state':'closed'} or not re.fullmatch(r'repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls/[1-9][0-9]*',path):
                 raise ValueError('Broker transport only permits closing one exact PR')
+        elif method=='DELETE':
+            if payload is not None or not re.fullmatch(r'repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/git/refs/heads/'+BRANCH,path):
+                raise ValueError('Broker transport only permits removing a branch KikiOps named')
         elif method not in ('GET','PUT') or (method=='PUT' and not re.fullmatch(r'repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls/[1-9][0-9]*/merge-async',path)):
             raise ValueError('Broker transport only permits reads and the exact non-bypass merge endpoint')
         if method=='PUT' and (not isinstance(payload,dict) or payload.get('bypass_rules') is not False
@@ -420,6 +429,7 @@ class GhMergeTransport:
                                   capture_output=True,env=env,timeout=60)
         except (OSError,subprocess.TimeoutExpired):raise Unreachable('GitHub outcome uncertain; reconcile with GET only') from None
         if result.returncode or len(result.stdout)>8_000_000:raise request_failed('GitHub unavailable or outcome uncertain; retain lane',result.stderr)
+        if method=='DELETE':return {}
         try:value=json.loads(result.stdout)
         except ValueError:raise RuntimeError('GitHub response unavailable; retain lane') from None
         if method=='POST' and (not isinstance(value,dict) or value.get('errors')):raise RuntimeError('Draft transition outcome uncertain; read the PR')

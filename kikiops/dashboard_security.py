@@ -103,21 +103,21 @@ def make_server(page,read_status,port,*,host=None):
 
         def do_POST(self):
             decision=re.fullmatch(r"/api/findings/([1-9][0-9]{0,17})/(approve|deny|drop|continue|retry)",self.path)
-            if host is None or not decision and self.path not in ("/api/start","/api/stop","/api/recover"):
+            if host is None or not decision and self.path not in ("/api/start","/api/stop","/api/recover","/api/search"):
                 return self.method_not_allowed()
             if not self.valid_origin() or not self.headers.get_all("Origin"):
                 return self.reply(403,b"Local origin required")
             if not self.authorized():return self.reply(401,b"Dashboard access token required")
             try:
-                if decision:
+                if decision or self.path=="/api/search":
                     if self.headers.get_all("Content-Type")!=["application/json"]:
                         return self.reply(400,b"JSON required")
                     request=json.loads(self.read_body(8192).decode("utf-8"))
-                    if (not isinstance(request,dict) or set(request)!={"revision","feedback"}
-                            or not isinstance(request["revision"],str) or not re.fullmatch("[0-9a-f]{64}",request["revision"])
-                            or not isinstance(request["feedback"],str) or len(request["feedback"])>1000):
+                    if (not isinstance(request,dict) or set(request)!={"revision",*(("feedback",) if decision else ("role","area"))}
+                            or any(not isinstance(v,str) or len(v)>1000 for v in request.values())
+                            or not re.fullmatch("[0-9a-f]{64}",request["revision"])):
                         return self.reply(400,b"Invalid decision")
-                    accepted=host.decide(int(decision[1]),decision[2],**request)
+                    accepted=host.decide(int(decision[1]),decision[2],**request) if decision else host.search(**request)
                 else:
                     if self.headers.get_all("Content-Length",[]) not in ([],["0"]) or self.headers.get_all("Transfer-Encoding"):
                         return self.reply(400,b"Expected an empty request")

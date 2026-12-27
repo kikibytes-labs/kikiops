@@ -794,6 +794,48 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
         self.assertTrue(autopilot.close_abandoned(self.broker()));self.assertFalse(autopilot.close_abandoned(self.broker()))
         self.assertEqual(self.github.writes, ['PATCH'])
 
+    def test_the_branch_of_a_closed_draft_is_deleted_once(self):
+        self.work();self.publish();self.closable();self.assertFalse(autopilot.remove_branches(self.broker()));self.send_back()
+        autopilot.close_abandoned(self.broker());self.assertTrue(autopilot.remove_branches(self.broker()));self.assertIsNone(self.github.at)
+        self.assertFalse(autopilot.remove_branches(self.broker()));self.assertEqual(self.github.writes, ['PATCH', 'DELETE'])
+
+    def test_the_branch_of_a_merged_fix_is_deleted_too(self):
+        self.work();self.publish();self.observed();self.work()
+        self.assertTrue(autopilot.integrate(self.broker(), 'push_pull_request_only', sleep=NOW));self.assertTrue(autopilot.remove_branches(self.broker()))
+        self.assertIsNone(self.github.at);self.assertEqual(self.github.writes[-1], 'DELETE')
+
+    def test_a_branch_that_is_not_exactly_what_was_published_is_never_deleted(self):
+        def other(github):github.at = 'c'*40
+        def renamed(github):github.branch = 'feature/mine'
+        def foreign(github):github.branch = 'kikiops/proposal-999-'+'a'*16
+        def reopened(github):github.closed = False
+        for change in (other, renamed, foreign, reopened):
+            with self.subTest(change=change.__name__):
+                self.setUp();self.work();self.publish();self.closable();self.send_back();autopilot.close_abandoned(self.broker());change(self.github)
+                autopilot.remove_branches(self.broker());autopilot.remove_branches(self.broker());self.assertEqual(self.github.writes, ['PATCH'])
+
+    def test_an_uncertain_branch_deletion_is_settled_by_reading(self):
+        self.work();self.publish();self.closable();self.send_back();autopilot.close_abandoned(self.broker());later = [time.time()]
+        remove = lambda:autopilot.remove_branches(self.broker(), now=lambda:later[0])
+        # The request never arrived. It is not sent again until a look some time later still finds the branch.
+        self.github.lost = 'request';self.assertFalse(remove());self.assertFalse(remove());self.assertEqual(self.github.writes, ['PATCH', 'DELETE'])
+        for sends in (2, 3, 3):
+            later[0] += 700
+            try:remove()
+            except ValueError as error:self.assertIn('Delete it by hand', str(error))
+            self.assertEqual(self.github.writes.count('DELETE'), sends)
+        # Only the answer got lost: reading shows that it is gone.
+        self.setUp();self.work();self.publish();self.closable();self.send_back();autopilot.close_abandoned(self.broker());self.github.lost = 'answer'
+        self.assertTrue(remove());self.assertFalse(remove());self.assertEqual(self.github.writes, ['PATCH', 'DELETE'])
+
+    def test_the_transport_deletes_nothing_but_a_branch_kikiops_named(self):
+        good = 'repos/example/example/git/refs/heads/kikiops/proposal-12-'+'a'*16+'-'+'b'*12+'-1766750000'
+        for path, payload in (('repos/example/example/git/refs/heads/main', None), (good+'/../main', None), (good.replace('refs/heads', 'refs/tags'), None), ('repos/example/example', None), (good, {})):
+            with patch('subprocess.run') as run, self.assertRaises(ValueError):GhMergeTransport().request('DELETE', path, payload)
+            run.assert_not_called()
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, b'', b'')) as run:self.assertEqual(GhMergeTransport().request('DELETE', good), {})
+        self.assertEqual(run.call_args.args[0][-1], good)
+
     def test_draft_someone_took_over_is_left_alone(self):
         self.work();self.publish();self.closable();self.send_back();self.github.head = 'c'*40
         self.assertTrue(autopilot.close_abandoned(self.broker()));self.assertEqual(self.github.writes, [])

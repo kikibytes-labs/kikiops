@@ -302,6 +302,12 @@ class ProviderTests(unittest.TestCase):
         cfg.write_text(json.dumps(raw))
         with self.assertRaises(ValueError):load(cfg)
         raw["projects"][0]["role_providers"]["correctness"]="claude"
+        # Security is used only by a project that lists it.
+        listed=raw["projects"][0].pop("roles");cfg.write_text(json.dumps(raw))
+        self.assertEqual(load(cfg).projects["fixture"].roles,("reviewer","correctness","performance","maintenance"))
+        raw["projects"][0]["roles"]=[*listed,"security"];raw["projects"][0]["role_providers"]["security"]="claude";cfg.write_text(json.dumps(raw))
+        self.assertEqual(provider_for(load(cfg).projects["fixture"],"security"),"claude")
+        raw["projects"][0]["roles"]=listed;del raw["projects"][0]["role_providers"]["security"]
         raw["daily_max_local_jobs"]=200;cfg.write_text(json.dumps(raw))
         self.assertEqual(load(cfg).daily_max_local_jobs,200)
         raw["daily_max_local_jobs"]=201;cfg.write_text(json.dumps(raw))

@@ -119,6 +119,42 @@ class AutopilotDashboard(Fixture, unittest.TestCase):
         usage.store(self.q,"claude",[{"used":10,"minutes":300,"resets":reset}])
         self.assertEqual(view()["idle"],"")
 
+    def test_a_weakness_in_a_file_kikiops_may_not_change_waits_for_the_owner_who_cannot_approve_it(self):
+        (self.repo/"token_check.py").write_text("ok = True\n");self.git("add",".");self.git("commit","-qm","Protected file")
+        self.project = replace(self.project,roles=("security","reviewer"));self.cfg = replace(self.cfg,projects={"fixture":self.project})
+        self.found = [candidate(title="Expired sessions are still accepted",risk="HIGH",paths=["token_check.py","test_core.py"],evidence={**candidate()["evidence"],"reproduction":"RECIPE"})]
+        self.work();alert, = self.status()["alerts"];view = self.status(alert["id"],alert["review_id"]);owner = view["owner"]
+        self.assertTrue(owner["by_hand"]);self.assertEqual(owner["report"]["summary"],"KikiOps cannot fix this itself, because it may not change these files: token_check.py")
+        self.assertNotIn("RECIPE",json.dumps(view)+autonomy.markdown(self.q))
+        self.assertFalse(self.decide(owner,"approve"))
+        with self.assertRaises(ValueError):autonomy.decide(self.q,self.project,owner["finding"],True)
+        self.assertEqual(self.findings()[0]["status"],"owner")
+        self.assertTrue(self.decide(owner,"drop"));self.work()
+        self.assertEqual((self.findings()[0]["status"],self.calls),("dropped",["discovery"]))
+        self.assertTrue(any("You will handle this yourself" in text for text in self.log()))
+
+    def test_a_switched_off_category_says_so_and_offers_no_button(self):
+        self.failed_once();self.project = replace(self.project,roles=("performance","reviewer"));self.cfg = replace(self.cfg,projects={"fixture":self.project})
+        row,view = self.entry()
+        self.assertEqual((row["next"],view["review"]["action"]),("This category is switched off",None))
+
+    def test_other_categories_still_set_aside_what_kikiops_may_not_change(self):
+        (self.repo/"token_check.py").write_text("ok = True\n");self.git("add",".");self.git("commit","-qm","Protected file")
+        self.found = [candidate(paths=["token_check.py","test_core.py"])];self.work()
+        self.assertEqual(self.findings()[0]["status"],"dropped")
+
+    def test_the_menu_sends_a_choice_to_the_queue_even_while_a_session_runs(self):
+        from kikiops.store import controller_lock
+        self.project = replace(self.project,roles=("correctness","security","reviewer"));self.cfg = replace(self.cfg,projects={"fixture":self.project})
+        view = lambda:json.loads(json.dumps(project_view(handle(self.cfg,self.project,{"action":"status","selected":0}),live=True)))["session"]["search"]
+        shown = view();self.assertEqual((shown["next"],shown["chosen"]),(["correctness","src"],None))
+        ask = lambda **changes:handle(self.cfg,self.project,{"action":"search","role":"security","area":"src","revision":shown["revision"],**changes})
+        self.assertFalse(ask(revision="0"*64));self.assertFalse(ask(area="else"))
+        with controller_lock(self.q.state):self.assertTrue(ask())
+        self.assertEqual(view()["chosen"],["security","src"]);self.assertEqual(self.calls,[])
+        # The page was read before this choice, so it may not change it any more.
+        self.assertFalse(ask(role="",area=""))
+
     def test_the_free_time_is_when_a_run_can_really_be_claimed(self):
         self.work()
         limit = self.q.usage_count()
@@ -527,6 +563,19 @@ class HostTests(unittest.TestCase):
                 host.decide.reset_mock(return_value=True)
                 self.assertEqual(request(local),202)
                 host.decide.assert_called_once_with(1,"drop",revision="1"*64,feedback="")
+                def search(origin=local, token=token, **changes):
+                    c = http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=2)
+                    try:
+                        c.request("POST","/api/search",json.dumps({"role":"security","area":"src","revision":"1"*64,**changes}),
+                                  {"Authorization":"Bearer "+token,"Content-Type":"application/json",**({"Origin":origin} if origin else {})})
+                        return c.getresponse().status
+                    finally:c.close()
+                self.assertEqual([search(None),search("http://example.invalid"),search(token="wrong"),search(feedback=""),search(role=["x"]),search(revision="1")],[403,403,401,400,400,400])
+                host.search.assert_not_called()
+                host.search.return_value = True
+                self.assertEqual(search(),202);host.search.assert_called_once_with(role="security",area="src",revision="1"*64)
+                host.search.return_value = False
+                self.assertEqual(search(),409)
             finally:
                 server.shutdown()
                 thread.join(timeout=2)

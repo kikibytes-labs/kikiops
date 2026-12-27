@@ -73,6 +73,7 @@ def snapshot(db, state, project, plan, selected):
     for finding in findings:
         if finding["status"] == "owner":
             finding["revision"] = held_revision(db, finding)
+            finding["by_hand"] = finding["note"].startswith(autonomy.BY_HAND)
         if finding["status"] in ("open","fixing") or autonomy.gave_up(finding):
             finding["binding"] = held_revision(db, finding)
         finding["tries"] = finding.pop("attempts")
@@ -154,6 +155,8 @@ def answer(queue, project, finding, action, revision, feedback):
     if not row or held_revision(queue.db, row) != revision:
         return False
     if action == "approve":
+        if row["note"].startswith(autonomy.BY_HAND):
+            return False
         autonomy.decide(queue, project, finding, True)
         return True
     reason = autonomy.line(feedback, 400)
@@ -254,6 +257,12 @@ def handle(config, target, request):
             if not session_running(config):
                 with controller_lock(config.state, wait=2):
                     end_pause(queue)
+            return True
+        if action == "search":
+            from kikiops import autonomy
+            if not autonomy.choose_search(queue, target, request["role"], request["area"], request["revision"]):
+                return False
+            autonomy.write_log(queue)
             return True
         with controller_lock(config.state):
             if action == "recover":

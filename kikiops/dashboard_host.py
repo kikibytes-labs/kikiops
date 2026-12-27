@@ -124,6 +124,10 @@ class AutopilotView:
             answer = self.call(action)
             return self.start() if answer is True else answer
 
+    def search(self, role, area, revision):
+        """Only remembers what the next search looks for. It starts nothing."""
+        return self.call("search", role=role, area=area, revision=revision) is True
+
     def decide(self, finding, action, revision, feedback):
         if action not in ("approve","deny","drop","continue","retry"):
             return False

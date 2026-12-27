@@ -344,7 +344,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
         self.assertEqual(self.q.db.execute("SELECT count(*) FROM merge_train WHERE status IN ('queued','reserved')").fetchone()[0], 0)
         for name in ('other.py', 'test_other.py'):(self.repo/name).write_text('value = 1\n')
         self.git('add', '.');self.git('commit', '-qm', 'Other files');self.next_day()
-        self.set_rules(max_waiting_findings=1);self.found = [candidate(title='Another one', paths=['other.py', 'test_other.py'], regression_paths=['test_other.py'])];self.addressed = [2];before = len(self.calls)
+        self.set_rules(max_waiting_findings=1, areas=['other.py']);self.found = [candidate(title='Another one', paths=['other.py', 'test_other.py'], regression_paths=['test_other.py'])];self.addressed = [2];before = len(self.calls)
         with patch.object(self, 'originals', {n: 'value = 1\n' for n in ('other.py', 'test_other.py')}), patch.object(self, 'fix', {'other.py': 'value = 2\n', 'test_other.py': 'value = 3\n'}):self.work()
         self.assertEqual(self.calls[before:], ['discovery', 'author', 'review'])
 

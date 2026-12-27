@@ -81,6 +81,7 @@ class Queue:
           task INTEGER PRIMARY KEY, project TEXT NOT NULL, area TEXT NOT NULL, role TEXT NOT NULL,
           head TEXT NOT NULL, created REAL NOT NULL, ingested INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS discovery_contents (task INTEGER PRIMARY KEY, content TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS discovered_findings (
           id INTEGER PRIMARY KEY, project TEXT NOT NULL, source_task INTEGER NOT NULL, role TEXT NOT NULL,
           digest TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL, data TEXT NOT NULL,
@@ -247,6 +248,12 @@ class Queue:
 
     def local_ready_count(self):
         return self.db.execute("SELECT count(*) FROM tasks WHERE status='ready' AND json_extract(payload,'$.kind')='local_validation'").fetchone()[0]
+
+    def next_model_task(self):
+        """The agent run that `claim` would take next."""
+        row = self.db.execute("""SELECT * FROM tasks WHERE status='ready' AND COALESCE(json_extract(payload,'$.kind'),'')!='local_validation'
+            ORDER BY rank,id LIMIT 1""").fetchone()
+        return dict(row) if row else None
 
     def claim(self, daily_limit=None, *, local_limit=None, model_allowed=True):
         with self.transaction():

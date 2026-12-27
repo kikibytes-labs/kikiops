@@ -16,7 +16,8 @@ import subprocess
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import integer, read_private
+from . import usage
+from .config import integer, provider_for, read_private
 from .defects import repaired_checks
 from .privacy import findings as credential_findings
 from .proposal import MAX_FILES, check_path, check_scope, digest, read_scoped
@@ -36,6 +37,12 @@ MAX_RETRIES = 2
 MAX_WAIT_DAYS = 7
 MAX_TICKETS = 3
 NEXT_CYCLE = "Waits for the next daily cycle"
+STUCK = "Two fixes in a row ended without a usable answer. Waits for the next daily cycle"
+# Holds that the owner's Continue now passes.
+PASSABLE = (NEXT_CYCLE, STUCK)
+MAX_FAULTS = 2
+# Fields a policy may leave out. For the first two, 0 means no fixed number.
+OPTIONAL = {"fixes_per_cycle": 1, "searches_per_cycle": 1, "usage_finish_only_percent": 30, "usage_stop_percent": 10}
 THEIRS = "someone closed, merged or changed PR #"
 UNCHECKED = "nobody added the checks it still needs within"
 WITHHELD = "(withheld because it resembled a credential)"
@@ -52,7 +59,7 @@ def policy(project):
     """The owner's standing rules, or None when this project is not autonomous."""
     if project.autonomy_policy is None:return None
     raw = json.loads(read_private(project.autonomy_policy, 32_000))
-    if (not isinstance(raw, dict) or set(raw)-{"nightly_start"} != {"schema", "enabled", "areas", "owner_paths", "max_open_fixes",
+    if (not isinstance(raw, dict) or set(raw)-{"nightly_start", "session_end", *OPTIONAL} != {"schema", "enabled", "areas", "owner_paths", "max_open_fixes",
                                                   "max_waiting_findings", "max_object_mb", "daily_start", "timezone"}
             or type(raw["schema"]) is not int or raw["schema"] != 1 or type(raw["enabled"]) is not bool):
         raise ValueError("Invalid standing autonomy policy")
@@ -63,7 +70,11 @@ def policy(project):
     integer(raw["max_open_fixes"], 1, 10, "max_open_fixes")
     integer(raw["max_waiting_findings"], 1, 100, "max_waiting_findings")
     integer(raw["max_object_mb"], 1, 3072, "max_object_mb")
-    cycle_start(raw);cycle_start(raw, start="nightly_start" if "nightly_start" in raw else "daily_start")
+    raw = {**OPTIONAL, **raw}
+    for key in OPTIONAL:integer(raw[key], 0, 100, key)
+    if raw["usage_stop_percent"] > raw["usage_finish_only_percent"]:raise ValueError("usage_stop_percent cannot exceed usage_finish_only_percent")
+    for key in ("daily_start", "nightly_start", "session_end"):
+        if key in raw:cycle_start(raw, start=key)
     return raw if raw["enabled"] else None
 
 
@@ -78,6 +89,44 @@ def cycle_start(rules, now=None, start="daily_start"):
     # Real instants, first occurrence: a clock change neither repeats a day nor starts one early.
     at = lambda day:day.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0).timestamp()
     return at(today) if at(today) <= now else at(today-timedelta(days=1))
+
+
+def _session_over(rules):
+    """Whether this cycle's optional end time has passed."""
+    return "session_end" in rules and cycle_start(rules, start="session_end") > cycle_start(rules)
+
+
+def _at(rules, when, about=""):
+    zone = ZoneInfo(rules["timezone"]);when = datetime.fromtimestamp(when, zone);days = (when.date()-datetime.now(zone).date()).days
+    return f"{'' if days == 0 else 'tomorrow ' if days == 1 else f'{when:%A} '}at {about}{when:%H:%M}"
+
+
+def _shortage(queue, config, project, rules):
+    """Why the plans' own limits allow no new work now, or None."""
+    low = usage.shortage(queue, config, project, rules)
+    if not low:return None
+    name, share, resets, floor = low
+    return f"Waits for AI usage. {name.capitalize()} has {share}% left and resets {_at(rules, resets)}. {'Any run' if floor == rules['usage_stop_percent'] else 'New work'} needs {floor}%"
+
+
+def _note_shortage(queue, config, project, rules):
+    """One line in the log per shortage, however often it is met before the reset."""
+    low = usage.shortage(queue, config, project, rules)
+    if not low:return
+    name, share, resets, floor = low;stop = floor == rules["usage_stop_percent"];key = f"usage_noted:{project.name}:{floor}"
+    if float(queue.control(key) or 0) > time.time():return
+    queue.control(key, str(resets))
+    record(queue, project.name, f"{name.capitalize()} has {share}% of its plan left and resets {datetime.fromtimestamp(resets, ZoneInfo(rules['timezone'])):%d %B at %H:%M}. "
+           +("No agent runs until then. KikiOps continues with the first run after it." if stop else "Started fixes are finished, and nothing new starts until then."))
+
+
+def provider_of(queue, config, task):
+    """The provider this run may use now, or None while no plan has enough left."""
+    project = config.projects.get(task["project"])
+    if not project or task["role"] not in project.roles:return "codex"  # The controller refuses this task by itself.
+    try:rules = policy(project)
+    except (ValueError, OSError):rules = None
+    return usage.pick(queue, config, project, task["role"], rules["usage_stop_percent"]) if rules else provider_for(project, task["role"])
 
 
 def line(value, limit):
@@ -411,23 +460,50 @@ def _keep_ticket(queue, config, project, rules, head, failing):
     if ticket["status"] == "open" and not _editing(queue, project.name, ticket["data"]["paths"]):_admit(queue, config, project, rules, head, [ticket], ticket["data"]["paths"], [])
 
 
-def _discover(queue, config, project, rules, head):
-    """Start the day by looking for work, unless enough is already waiting."""
+def _contents(project, head, areas):
+    """What each area holds at this commit, as Git's own id. Code outside an area leaves it unchanged."""
+    from .correction import _git
+    # One at a time, because Git leaves out an area that lies above another one. A missing area holds nothing.
+    rows = {area: _git(project.path, "ls-tree", "-z", "--full-tree", head, "--", area).decode(errors="replace") for area in areas}
+    return {area: row.partition("\t")[0].split()[2] if row else "missing" for area, row in rows.items()}
+
+
+def _next_search(queue, config, project, rules, head):
+    """The area and category to search next, or None and why there is none now. The dashboard shows this same answer."""
     waiting = queue.db.execute(f"SELECT count(*) FROM discovered_findings WHERE project=? AND status IN ('open','fixing') AND {ACTIVE}", (project.name,)).fetchone()[0]
-    if waiting >= rules["max_waiting_findings"]:return
-    if queue.db.execute("""SELECT 1 FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND (r.ingested=0 OR r.created>=? AND t.status!='superseded')""",
-                        (project.name, cycle_start(rules))).fetchone():return
-    seen = {(r["area"], r["role"]): (r["last"], r["here"]) for r in queue.db.execute(
-        "SELECT area,role,max(created) AS last,max(head=?) AS here FROM discovery_runs WHERE project=? GROUP BY area,role", (head, project.name))}
-    # Least recently examined first; the same code is never examined twice for the same reason.
+    if waiting >= rules["max_waiting_findings"]:return None, "Enough findings are waiting"
+    if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return None, "A search for problems is in progress"
+    today = queue.db.execute("SELECT count(*) FROM discovery_runs r JOIN tasks t ON t.id=r.task WHERE r.project=? AND r.created>=? AND t.status!='superseded'",
+                             (project.name, cycle_start(rules))).fetchone()[0]
+    if _session_over(rules) or rules["searches_per_cycle"] and today >= rules["searches_per_cycle"]:return None, NEXT_CYCLE
+    if today and waiting:return None, "The findings already found come first"
+    if short := _shortage(queue, config, project, rules):return None, short
+    content = _contents(project, head, rules["areas"]);seen = {}
+    # A search that newer code overtook before it began examined nothing. One that failed is not repeated on the same commit.
+    for r in queue.db.execute("""SELECT r.*,t.status,c.content FROM discovery_runs r JOIN tasks t ON t.id=r.task
+            LEFT JOIN discovery_contents c ON c.task=r.task WHERE r.project=? AND t.status!='superseded'""", (project.name,)):
+        last, here = seen.get((r["area"], r["role"]), (0, False))
+        seen[r["area"], r["role"]] = max(last, r["created"]), here or r["head"] == head or r["status"] == "complete" and r["content"] is not None and r["content"] == content.get(r["area"])
+    # Least recently examined first; the same content is never examined twice for the same reason.
     choices = [(seen.get((area, role), (0, 0))[0], i, area, role) for i, (role, area) in enumerate(
         (role, area) for role in project.roles if role != "reviewer" for area in rules["areas"]) if not seen.get((area, role), (0, 0))[1]]
-    if not choices:return
-    _, _, area, role = min(choices)
+    return (min(choices)[2:], "") if choices else (None, "Every area has been searched on this code")
+
+
+def _discover(queue, config, project, rules, head):
+    """Look for work, unless enough is already waiting."""
+    choice, _ = _next_search(queue, config, project, rules, head)
+    if not choice:return
+    area, role = choice
+    # An overtaken search may come back on the same commit, and is then new work.
+    again = queue.db.execute("SELECT count(*) FROM discovery_runs WHERE project=? AND area=? AND role=? AND head=?", (project.name, area, role, head)).fetchone()[0]
+    content = _contents(project, head, [area]).get(area)
     with queue.transaction():
-        task, new = queue._enqueue_locked(project.name, role, "discovery:"+digest(json.dumps([area, role, head]).encode()), "P3",
+        task, new = queue._enqueue_locked(project.name, role, "discovery:"+digest(json.dumps([area, role, head, *([again] if again else [])]).encode()), "P3",
                                           f"Look for {role} problems in {area}", {"kind": "discovery", "head": head, "area": area})
-        if new:queue.db.execute("INSERT INTO discovery_runs VALUES(?,?,?,?,?,?,0)", (task, project.name, area, role, head, time.time()))
+        if new:
+            queue.db.execute("INSERT INTO discovery_runs VALUES(?,?,?,?,?,?,0)", (task, project.name, area, role, head, time.time()))
+            if content:queue.db.execute("INSERT INTO discovery_contents VALUES(?,?)", (task, content))
 
 
 # ---- Fixing ----------------------------------------------------------------
@@ -456,6 +532,7 @@ def _combined(group):
             rows += [f"Earlier attempt at finding {f['id']} ended: {line(f['note'], 300)}" for f in group if f["note"]]
             # Each restart is new work, even when it ended for the same reason as the last one.
             rows += [f"Finding {f['id']} was tried before: {f['attempts']} refused, {f['restarts']} cut short." for f in group if f["attempts"] or f["restarts"]]
+            rows += [f"Finding {f['id']} was also tried {f['data']['faults']} times without a usable answer." for f in group if f["data"].get("faults")]
         if key == "contract_basis":
             # Only the controller can begin a line, so finding text cannot claim this approval.
             rows += [f"{OWNER_LINE}{f['id']} (answer {f['owner_approved']})." for f in group if f["owner_approved"]]
@@ -492,31 +569,41 @@ def claims(queue, author_task):
             "owner_approved": owner_approved(defect)}
 
 
-def _fix_hold(queue, project, rules):
+def _faults(queue, project, rules):
+    """How many attempts in a row ended without a usable answer in this daily cycle."""
+    count, when = json.loads(queue.control(f"faults:{project.name}") or "[0, 0]")
+    return count if when >= cycle_start(rules) else 0
+
+
+def _fix_hold(queue, config, project, rules):
     """Why no ordinary fix may start now, or None. The dashboard shows this same answer."""
     active = queue.db.execute(f"SELECT count(DISTINCT author_task) FROM discovered_findings WHERE project=? AND status='fixing' AND {ACTIVE}", (project.name,)).fetchone()[0]
     if active >= rules["max_open_fixes"]:return "Waits for another fix to finish"
+    if short := _shortage(queue, config, project, rules):return short
     if queue.db.execute("SELECT 1 FROM discovery_runs WHERE project=? AND ingested=0", (project.name,)).fetchone():return "Waits for today's search for problems to finish"
     # An author that newer code overtook before it began used nothing up.
-    if queue.db.execute("""SELECT 1 FROM tasks t WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal' AND json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'
+    started = queue.db.execute("""SELECT count(*) FROM tasks t WHERE project=? AND created>=? AND json_extract(payload,'$.kind')='defect_proposal' AND json_extract(payload,'$.defect.evidence.evidence_type')!='failing_checks'
             AND (status!='superseded' OR EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.id AND e.kind='started'))""",
-                        (project.name, cycle_start(rules))).fetchone():return NEXT_CYCLE
+                               (project.name, cycle_start(rules))).fetchone()[0]
+    if _session_over(rules) or rules["fixes_per_cycle"] and started >= rules["fixes_per_cycle"]:return NEXT_CYCLE
+    if _faults(queue, project, rules) >= MAX_FAULTS:return STUCK
 
 
 def _line_up(queue, project):
     """Open findings in the order they are fixed, and the one the owner put first, if any."""
     rows = [{**dict(r), "data": json.loads(r["data"])} for r in queue.db.execute("SELECT * FROM discovered_findings WHERE project=? AND status='open'", (project.name,))]
     wanted = int(queue.control(f"first:{project.name}") or 0)
-    rows.sort(key=lambda r: (r["id"] != wanted, SEVERITY[r["severity"]], r["id"]))
+    # What ended without an answer goes behind the rest, so one bad finding cannot hold up the others.
+    rows.sort(key=lambda r: (r["id"] != wanted, r["data"].get("faults", 0), SEVERITY[r["severity"]], r["id"]))
     return rows, wanted if rows and rows[0]["id"] == wanted else None
 
 
 def _start_fix(queue, config, project, rules, head):
-    """Discovery hands over to one grouped fix per daily cycle; unfinished fixes come first."""
+    """Discovery hands over to one grouped fix at a time; unfinished fixes come first."""
     from .correction import GitCleanupUnconfirmed
-    hold = _fix_hold(queue, project, rules);rows, wanted = _line_up(queue, project)
+    hold = _fix_hold(queue, config, project, rules);rows, wanted = _line_up(queue, project)
     # Only the finding the owner put first may start before the next daily cycle.
-    if hold == NEXT_CYCLE and wanted:rows = rows[:1]
+    if hold in PASSABLE and wanted:rows = rows[:1]
     elif hold:return
     for r in [r for r in rows if not r["owner_approved"] and _owned(rules, r["data"]["paths"])]:
         # The owner's list may have grown since this was found.
@@ -571,11 +658,31 @@ def _release(queue, project, rows, note, *, owner=False, final=False, counted=Tr
 
 def _stop(queue, project, author, rows, note, *, owner=False, final=False, counted=True):
     """End one attempt: free its files and send the work back. Its draft PR, if any, is then abandoned."""
-    _end_integration(queue, project, author, {"moved": True} if counted is None else {} if counted else {"unsent": True})
+    # A repair of the base keeps its own bound on attempts.
+    broken = counted is True and not owner and not final and not _repairs(queue, author) and _unanswered(queue, author)
+    seen = max(queue.db.execute("SELECT coalesce(json_extract(data,'$.faults'),0) FROM discovered_findings WHERE id=?", (f["id"],)).fetchone()[0] for f in rows)
+    # Two bad days cost a finding nothing. One that still ends this way after that is itself the likely cause.
+    fault = broken and seen < 2*MAX_FAULTS
+    _end_integration(queue, project, author, {"moved": True} if counted is None else {} if counted and not fault else {"unsent": True})
     if queue.db.execute("SELECT status FROM tasks WHERE id=?", (author,)).fetchone()["status"] in ("ready", "waiting_owner", "failed", "interrupted"):
         queue.withdraw_proposal(author, by="Controller")
     with queue.transaction():
-        _release(queue, project, rows, note, owner=owner, final=final, counted=counted)
+        _release(queue, project, rows, note, owner=owner, final=final, counted=None if fault else counted)
+        if broken:
+            for f in rows:queue.db.execute("UPDATE discovered_findings SET data=json_set(data,'$.faults',coalesce(json_extract(data,'$.faults'),0)+1) WHERE id=?", (f["id"],))
+            count = _faults(queue, project, policy(project))+1;queue.control(f"faults:{project.name}", json.dumps([count, time.time()]))
+            if count == MAX_FAULTS:record(queue, project.name, "Two fixes in a row ended without a usable answer from an agent or a check, so something may be broken. No new fix starts until the next daily cycle, unless you press Continue now on a finding.")
+        elif counted:queue.control(f"faults:{project.name}", "[0, 0]")
+
+
+def _unanswered(queue, author):
+    """Whether an agent or a check of this attempt gave no usable answer, and nothing that did answer refused the fix."""
+    def silent(row):
+        report = json.loads(row["result"] or "{}").get("local_validation")
+        if row["status"] == "failed" or not report:return row["status"] == "failed" or row["status"] == "waiting_owner" and row["kind"] == "local_validation"
+        return any(check["status"] == "blocked" for check in report["checks"])
+    rows = [queue.db.execute("SELECT status,result,json_extract(payload,'$.kind') AS kind FROM tasks WHERE id=?", (n,)).fetchone() for n in _linked(queue, author)]
+    return any(map(silent, rows)) and not _said_no(queue, author)
 
 
 def _end_integration(queue, project, author, why):
@@ -850,31 +957,31 @@ def outlook(queue, config, project):
     """What each open finding waits for, in plain words, asked from the rules that decide it. Reads only."""
     rules = policy(project)
     if not rules:return {"hold": "Automatic fixing is switched off", "open": {}, "model": "", "local": ""}
-    zone = ZoneInfo(rules["timezone"])
-    def at(when, about=""):
-        when = datetime.fromtimestamp(when, zone)
-        return f"{'' if when.date() == datetime.now(zone).date() else 'tomorrow '}at {about}{when:%H:%M}"
     free = {name: queue.allowance_free_at(table, limit) for name, table, limit in (("model", "usage", config.daily_max_jobs), ("local", "local_usage", config.daily_max_local_jobs))}
-    model = f"Waits for an AI run, free {at(free['model'], 'about ')}" if free["model"] else ""
-    local = f"Waits for room for more local checks, free {at(free['local'], 'about ')}" if free["local"] else ""
-    following = " "+at(cycle_start(rules, time.time()+86400));hold = "";failing = _known(queue, project)["failing"]
+    model = f"Waits for an AI run, free {_at(rules, free['model'], 'about ')}" if free["model"] else ""
+    local = f"Waits for room for more local checks, free {_at(rules, free['local'], 'about ')}" if free["local"] else ""
+    short = _shortage(queue, config, project, rules)
+    if any(usage.pick(queue, config, project, role, rules["usage_stop_percent"]) is None for role in project.roles):model = short
+    following = " "+_at(rules, cycle_start(rules, time.time()+86400));hold = "";failing = _known(queue, project)["failing"]
     if queue.control("recovery_pending") == "1":hold = "Waits until an interrupted step has been checked"
     elif queue.control("operator_paused") == "1":hold = "Waits because you stopped KikiOps"
     elif queue.control("paused") == "1" and float(queue.control("autonomy_resumed") or 0) >= cycle_start(rules):hold = NEXT_CYCLE+following
     from .runner import current_base
     head = current_base(project)
-    waits = {};rows, wanted = _line_up(queue, project);busy = _fix_hold(queue, project, rules);ahead = 0
+    waits = {};rows, wanted = _line_up(queue, project);busy = _fix_hold(queue, config, project, rules);ahead = 0
     for row in rows:
-        editing = _editing(queue, project.name, row["data"]["paths"]);blocked = "checks" not in row["data"] and _overlaps(queue, project, head, row["data"]["paths"]);cycle = busy == NEXT_CYCLE and row["id"] != wanted
+        editing = _editing(queue, project.name, row["data"]["paths"]);blocked = "checks" not in row["data"] and _overlaps(queue, project, head, row["data"]["paths"]);cycle = busy in PASSABLE and row["id"] != wanted
         if failing and "checks" not in row["data"]:text = f"Waits until the {project.base} branch passes {line(', '.join(failing), 100)}. KikiOps repairs that first"
         elif editing:text = "Waits while someone is editing its files"
         elif blocked:text = "Waits for another fix to the same files"
-        elif busy and busy != NEXT_CYCLE:text = busy
+        elif busy and busy not in PASSABLE:text = busy
         elif ahead:text = f"In line after {ahead} other finding{'s'*(ahead > 1)}"
-        elif cycle:text = NEXT_CYCLE+following
+        elif cycle:text = busy+following
         else:text = model+". Then press Continue now, or wait for the next daily run" if model else "Next up"
         waits[row["id"]] = text;ahead += not (editing or blocked)
-    return {"hold": hold, "open": waits, "model": model, "local": local}
+    # What keeps KikiOps from starting anything, said once for the whole project.
+    idle = hold or short or model or ("" if failing else busy if rows else _next_search(queue, config, project, rules, head)[1]) or ""
+    return {"hold": hold, "open": waits, "model": model, "local": local, "idle": idle+(following if idle in PASSABLE else ""), "usage": usage.report(queue, config)}
 
 
 def derive_marker(output):
@@ -1120,6 +1227,7 @@ def _track(queue, config, project, rules, checks):
                 number = json.loads(publication["result"])["receipt"]["number"];names = "; ".join(r["title"] for r in group)
                 with queue.transaction():
                     for r in group:queue.db.execute("UPDATE discovered_findings SET status='merged',note='',updated=? WHERE id=?", (time.time(), r["id"]))
+                    queue.control(f"faults:{project.name}", "[0, 0]")
                     title = f": {json.loads(publication['result'])['bundle']['plan']['title']}." if claimed["title"] else f". Fixed: {line(names, 300)}"
                     record(queue, project.name, f"Merged PR #{number}{title} What changed: {line(report['summary'], 200)} "
                            +(f"The {project.base} branch failed {', '.join(claimed['repairs'])} before and passes now" if claimed["repairs"] else "A new test failed before the fix and passes now")+", and two separate reviews agreed.", author_task=author)
@@ -1188,7 +1296,7 @@ def advance_autonomy(queue, config):
             head = current_base(project);checks = _current_plan(config, project);_learn(queue, config, project, head)
             progressed |= _track(queue, config, project, rules, checks)
             _ingest(queue, config, project, rules)
-            _workflows_current(project, head);_nightly(queue, config, project, rules, head)
+            _note_shortage(queue, config, project, rules);_workflows_current(project, head);_nightly(queue, config, project, rules, head)
             if _base_passes(queue, config, project, rules, head):
                 _discover(queue, config, project, rules, head)
                 _start_fix(queue, config, project, rules, head)

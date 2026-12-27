@@ -9,12 +9,12 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from kikiops.config import (Config, Project, ProviderPolicy, ROLES, load,
                             provider_for, provider_authorized, live_providers_authorized)
 from kikiops.controller import drain
-from kikiops.providers import AgentMayRun, Pause, CLAUDE_FLAGS, invoke_claude, resolve_adapter, bounded_exchange, terminate
+from kikiops.providers import AgentMayRun, Pause, CLAUDE_FLAGS, codex_usage, invoke_claude, resolve_adapter, bounded_exchange, terminate
 from kikiops.runner import git, run_analysis, snapshot
 from kikiops.store import Queue
 
@@ -67,6 +67,10 @@ assert not pathlib.Path(".git").exists()
 prompt=sys.stdin.read()
 assert "Synthetic task" in prompt
 assert not any("Synthetic task" in x for x in args)
+report=path.joinpath("claude-usage")
+if report.exists():
+    for info in json.loads(report.read_text()):
+        print(json.dumps({"type":"rate_limit_event","rate_limit_info":info,"uuid":"synthetic-private-id","session_id":"synthetic-private-session"}))
 if mode=="quota":sys.exit(1)
 result={"summary":"Claude fixture only","risk":"UNKNOWN","status":"complete","findings":[],"evidence":[],"next_step":"No actual review"}
 schema=json.loads(args[args.index("--json-schema")+1])
@@ -122,6 +126,18 @@ import json,pathlib,sys
 if sys.argv[1:3]==["login","status"]:
     pathlib.Path(__file__).with_name("codex-auth-called").touch()
     print("Logged in using ChatGPT");sys.exit(0)
+if sys.argv[1:]==["app-server"]:
+    # Recorded protocol: one JSON object per line, and it stays open after the answer.
+    reply=pathlib.Path(__file__).with_name("codex-usage").read_text()
+    hello=json.loads(sys.stdin.readline())
+    if reply=="ends":sys.exit(1)
+    assert hello["method"]=="initialize" and set(hello["params"]["clientInfo"])=={"name","title","version"}
+    print(json.dumps({"id":hello["id"],"result":{"userAgent":"synthetic"}}),flush=True)
+    ready,ask=json.loads(sys.stdin.readline()),json.loads(sys.stdin.readline())
+    assert ready["method"]=="initialized" and "id" not in ready and ask["method"]=="account/rateLimits/read"
+    print(json.dumps({"method":"synthetic/notification","params":{}}),flush=True)
+    print(json.dumps({"id":ask["id"],**json.loads(reply)}),flush=True)
+    sys.stdin.read();sys.exit(0)
 pathlib.Path(__file__).with_name("codex-called").touch()
 args=sys.argv
 prompt=sys.stdin.read()
@@ -286,6 +302,11 @@ class ProviderTests(unittest.TestCase):
         cfg.write_text(json.dumps(raw))
         with self.assertRaises(ValueError):load(cfg)
         raw["projects"][0]["role_providers"]["correctness"]="claude"
+        raw["daily_max_local_jobs"]=200;cfg.write_text(json.dumps(raw))
+        self.assertEqual(load(cfg).daily_max_local_jobs,200)
+        raw["daily_max_local_jobs"]=201;cfg.write_text(json.dumps(raw))
+        with self.assertRaises(ValueError):load(cfg)
+        raw["daily_max_local_jobs"]=2
         raw["providers"]["claude"]["command"]="shell"
         cfg.write_text(json.dumps(raw))
         with self.assertRaises(ValueError):load(cfg)
@@ -348,6 +369,50 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue((self.bin/"codex-called").exists())
         self.assertEqual(self.q.usage_count(),2)
         self.assertEqual(self.q.snapshot()["counts"],{"waiting_owner":1,"complete":1})
+
+    def test_codex_reports_its_plan_without_a_model_run(self):
+        reset=int(time.time())+3600
+        def answer(value):
+            (self.bin/"codex-usage").write_text(value if isinstance(value,str) else json.dumps(value));return codex_usage()
+        primary={"usedPercent":12,"windowDurationMins":300,"resetsAt":reset};secondary={"usedPercent":40,"windowDurationMins":10080,"resetsAt":reset+9}
+        limits={"primary":primary,"secondary":secondary,"rateLimitReachedType":None,"planType":"synthetic-private-plan"}
+        expected=[{"used":12,"minutes":300,"resets":reset},{"used":40,"minutes":10080,"resets":reset+9}]
+        self.assertEqual(answer({"result":{"rateLimits":limits}}),expected)
+        self.assertFalse((self.bin/"codex-called").exists())
+        self.assertEqual(answer({"result":{"rateLimits":{**limits,"secondary":None}}}),expected[:1])
+        self.assertEqual([w["used"] for w in answer({"result":{"rateLimits":{**limits,"rateLimitReachedType":"rate_limit_reached"}}})],[12,100])
+        for unknown in ({"error":{"code":-1}},{"result":{}},{"result":{"rateLimits":{**limits,"primary":{"usedPercent":"12"},"secondary":None}}},"ends"):
+            self.assertEqual(answer(unknown),[],unknown)
+
+    def test_a_codex_that_never_stops_talking_does_not_hold_the_session(self):
+        from kikiops import providers
+        notes=iter([b'{"method":"note"}\n']*50);started=time.monotonic();clock=iter(range(1000))
+        talking=Mock();talking.return_value.__enter__=lambda s:s;talking.return_value.__exit__=Mock(return_value=False);talking.return_value.select.return_value=[1]
+        # A second passes per message, and there is always another one to read.
+        with patch.object(providers.selectors,"DefaultSelector",talking),patch.object(providers.os,"read",lambda *a:next(notes)), \
+                patch.object(providers.time,"monotonic",lambda:started+next(clock)):
+            with self.assertRaisesRegex(ValueError,"No usage answer"):providers._reply(Mock(),2,started+15,bytearray())
+        self.assertGreater(len(list(notes)),30)
+
+    def test_a_claude_run_reports_its_plan_and_nothing_about_the_account(self):
+        reset=int(time.time())+3600
+        def noted(info,mode="success"):
+            self.mode(mode);(self.bin/"claude-usage").write_text(json.dumps(info));notes=[]
+            task={"id":1,"project":"fixture","role":"correctness","title":"Synthetic task","payload":json.dumps({"kind":"manual","head":self.head})}
+            try:run_analysis(task,self.cfg,note=notes.append)
+            except Pause:self.assertEqual(mode,"quota")
+            return notes[0]
+        allowed={"status":"allowed","utilization":0.25,"resetsAt":reset}
+        self.assertEqual(noted([allowed]),[{"used":25,"minutes":None,"resets":reset}])
+        self.assertEqual(noted([{**allowed,"rateLimitType":"five_hour"},{**allowed,"rateLimitType":"seven_day","utilization":0.5}]),
+                         [{"used":25,"minutes":300,"resets":reset},{"used":50,"minutes":10080,"resets":reset}])
+        # A percentage instead of the documented fraction is understood too.
+        self.assertEqual(noted([{**allowed,"utilization":42}])[0]["used"],42)
+        # A refusal ends the run, and is still remembered. So is a plan that already uses paid credits.
+        self.assertEqual(noted([{"status":"rejected","resetsAt":reset}],"quota")[0]["used"],100)
+        self.assertEqual(noted([{**allowed,"isUsingOverage":True}])[0]["used"],100)
+        for unknown in ([],[{"status":"allowed","resetsAt":reset}],[{"status":"allowed","utilization":0.5}],[{**allowed,"utilization":101}],[{**allowed,"utilization":-1}]):
+            self.assertEqual(noted(unknown),[],unknown)
 
     def test_oversized_transport_is_bounded_and_process_terminated(self):
         with subprocess.Popen([sys.executable,"-c","import sys; sys.stdout.buffer.write(b'x'*200000)"],

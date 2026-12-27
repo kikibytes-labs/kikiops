@@ -1095,6 +1095,7 @@ def block_taken(queue,project,author_task,approval_digest,number):
 # Two commits cross from the host. Everything else in the published tree already
 # exists locally, because it is byte-identical to the validated correction.
 MAX_COMMIT_BYTES = 4096
+MAX_RENEWALS = 3
 MAX_TRANSFER_OBJECTS = 2000
 MAX_TRANSFER_BYTES = 16*1024*1024
 INTEGRATION_ERRORS = (ValueError,LookupError,TypeError,OSError,RuntimeError,subprocess.SubprocessError)
@@ -1306,6 +1307,38 @@ def accept_candidate(queue,config,project,request):
         return _block_integration(queue,config,row,result,"Integration candidate requires private inspection; no automatic retry",error)
 
 
+def _renew_evidence(queue,config,project,author_task,status,result,task):
+    """Run the full checks again if they, or the final review, grew too old while this waited. True if the caller must wait.
+
+    Waiting for a usage limit is nobody's failed attempt. The PR, the fix and its first review stay.
+    """
+    from .autonomy import provider_of,record
+    from .integration import merge_recommended,project_policy
+    from .local_validation import read_receipt
+    from .validation_queue import project_plan
+    if status!="reviewing" or task["status"] not in ("ready","complete") or result.get("renewed",0)>=MAX_RENEWALS:return False
+    keep=project_plan(config,project)["cache_hours"]*3600;now=time.time()
+    # A review that starts now still has to end in time.
+    margin=min(config.timeout,keep//4) if task["status"]=="ready" else 0
+    report=json.loads(queue.db.execute("SELECT result FROM tasks WHERE id=?",(result["validation_task"],)).fetchone()["result"])["local_validation"]
+    aged=any(((read_receipt(config.state/"validation",check["receipt"]) or {}).get("finished_at") or 0)+keep<=now+margin for check in report["checks"])
+    if task["status"]=="complete":
+        # A reviewer who refused has answered. Only an approval may grow too old and be asked for again.
+        if not merge_recommended(json.loads(task["result"])):return False
+        ended=queue.db.execute("SELECT max(finished) FROM executions WHERE task_id=?",(task["id"],)).fetchone()[0] or 0
+        aged=aged or ended+project_policy(project)["review_hours"]*3600<=now
+    if not aged:return False
+    # Fresh results would only grow old again while no review can run.
+    if provider_of(queue,config,dict(task)) is None or queue.usage_count()>=config.daily_max_jobs:return True
+    renewed={**{k:v for k,v in result.items() if k!="review_task"},"renewed":result.get("renewed",0)+1}
+    with queue.transaction():
+        queue.db.execute("UPDATE tasks SET status='superseded',updated=? WHERE id=? AND status='ready'",(now,task["id"]))
+        queue.recheck_locked([result["validation_task"]])
+        queue.db.execute("UPDATE correction_integrations SET status='validating',result=?,updated=? WHERE author_task=?",(canonical(renewed).decode(),now,author_task))
+        record(queue,project.name,"A finished fix waited so long that its test results became too old. They run again, and this does not count as a failed attempt.",author_task=author_task)
+    return True
+
+
 def advance_integrations(queue,config):
     """Controller-only: validated candidate, separate review, then one immutable export."""
     from . import integration
@@ -1346,6 +1379,7 @@ def advance_integrations(queue,config):
             while status in ("validating","reviewing"):
                 key="validation_task" if status=="validating" else "review_task"
                 task=queue.db.execute("SELECT * FROM tasks WHERE id=?",(result[key],)).fetchone()
+                if _renew_evidence(queue,config,config.projects[approved["project"]],author_task,status,result,task):break
                 # An interrupted run needs its explicit operator retry, then continues here.
                 if task["status"] in ("ready","running","interrupted"):break
                 if task["status"]!="complete":raise ValueError("Candidate validation or review did not pass")

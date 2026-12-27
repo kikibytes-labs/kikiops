@@ -190,14 +190,14 @@ def from_verdict(value):
     if verdict!="pass" and not report["findings"]:report["findings"]=[report["summary"]]
     return report
 
-def run_analysis(task,config,invoke=None):
+def run_analysis(task,config,invoke=None,note=None):
     project=config.projects.get(task["project"])
     if not project or task["role"] not in project.roles:
         raise ValueError("Project or role not allowlisted")
-    name=provider_for(project,task["role"])
+    name=task.get("provider") or provider_for(project,task["role"])
     if not provider_authorized(config,name):raise Pause("Selected agent provider is disabled or allowance not explicitly acknowledged")
     storage_preflight(config.state)
-    if invoke is None:invoke=resolve_adapter(name)
+    if invoke is None:invoke=resolve_adapter(name,note)
     payload=json.loads(task["payload"])
     _clear_model_values(payload)
     kind=payload.get("kind")

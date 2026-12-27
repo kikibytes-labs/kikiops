@@ -3,6 +3,7 @@ import http.client
 import json
 from pathlib import Path
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,6 +11,7 @@ from dataclasses import replace
 
 from test_autonomy import FIX, Fixture, candidate
 from kikiops import autonomy, autopilot
+from kikiops.config import ProviderPolicy
 from kikiops.dashboard import project_view
 from kikiops.dashboard_host import AutopilotView
 from kikiops.dashboard_security import make_server
@@ -103,6 +105,19 @@ class AutopilotDashboard(Fixture, unittest.TestCase):
         autonomy.set_editing(self.q,self.project,[])
         self.q.pause("x",recovery=True)
         self.assertEqual(self.entry()[0]["next"],"Waits until an interrupted step has been checked")
+
+    def test_the_plan_that_is_left_and_the_reason_for_a_stop_are_shown(self):
+        from kikiops import usage
+        reset = time.time()+3600;ready = ProviderPolicy(True,True,True)
+        self.cfg = replace(self.cfg,providers={"codex":ready,"claude":ready})
+        view = lambda:json.loads(json.dumps(project_view(handle(self.cfg,self.project,{"action":"status","selected":0}),live=True)))["session"]
+        self.assertEqual(view()["plans"],[{"provider":"codex","left":None,"resets":None},{"provider":"claude","left":None,"resets":None}])
+        usage.store(self.q,"codex",[{"used":20,"minutes":300,"resets":reset},{"used":94.5,"minutes":10080,"resets":reset+60}])
+        shown = view()
+        self.assertEqual(shown["plans"][0],{"provider":"codex","left":5,"resets":reset+60})
+        self.assertRegex(shown["idle"],r"^Waits for AI usage\. Codex has 5% left and resets .*\. Any run needs 10%$")
+        usage.store(self.q,"claude",[{"used":10,"minutes":300,"resets":reset}])
+        self.assertEqual(view()["idle"],"")
 
     def test_the_free_time_is_when_a_run_can_really_be_claimed(self):
         self.work()

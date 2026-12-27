@@ -56,7 +56,7 @@ python3 -m kikiops doctor --check-login
 python3 -m kikiops doctor --check-claude-login
 ```
 
-The last two commands explicitly check login modes, not billing eligibility. If a provider is unavailable, unknown, or not approved, stop rather than switch providers automatically. KikiOps reserves one dispatch per selected task before execution, applies the same rolling and session caps to all providers, and pauses on quota/authentication/timeout failures without retry. A user may explicitly change the mapping for future dispatches and inspect/retry an interrupted task, not to evade limits.
+The last two commands explicitly check login modes, not billing eligibility. If a provider is unavailable or not approved, KikiOps stops rather than switch providers. The one exception is a standing autonomy policy, which may use the other authorized provider when a plan is nearly used up. See [usage limits](standing-autonomy.md#usage-limits). KikiOps reserves one dispatch per selected task before execution, applies the same rolling and session caps to all providers, and pauses on quota/authentication/timeout failures without retry. A user may explicitly change the mapping for future dispatches and inspect/retry an interrupted task, not to evade limits.
 
 The old `allow_existing_chatgpt_usage` flag remains sufficient for existing Codex-only configs without an explicit Codex policy. It never enables Claude. For a configured provider policy, all three acknowledgments must be true and live analysis enabled before dispatch. Explicit provider policies take precedence over the legacy flag. Claude's `max_turns` is 1–30 and does not establish a monetary or token cap. Codex has its existing wall-time and dispatch limits; a Claude-style turn count is not accepted for Codex.
 

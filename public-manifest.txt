@@ -25,6 +25,7 @@ kikiops/skills/behavior-preserving-code-maintenance.md
 kikiops/skills/measured-performance-bottleneck-audit.md
 kikiops/skills/independent-pr-risk-review.md
 kikiops/store.py
+kikiops/usage.py
 public-manifest.txt
 pyproject.toml
 scripts/check_public.py

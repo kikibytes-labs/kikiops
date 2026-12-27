@@ -550,6 +550,7 @@ dd {margin:0;text-align:right;overflow-wrap:anywhere}
           <button id="inspect-dropped"><strong class="drop">Deny &amp; drop</strong> <span data-icon="right"></span> No follow-up</button>
         </div>
         <div class="usage row">
+          <span class="row" id="plans-row" hidden><span data-icon="clock"></span>Plan left <b id="plans"></b></span>
           <span class="row"><span data-icon="chip"></span>Model dispatches <b id="models"></b></span>
           <span class="row"><span data-icon="terminal"></span>Local dispatches <b id="locals"></b></span>
           <span class="row period"><span data-icon="clock"></span>Last 24 hours</span>
@@ -744,6 +745,10 @@ function renderMap() {
   $("stage-running").classList.toggle("executing",!!c.running&&["running","stopping"].includes(data.session.phase));
   const {model_limit,local_limit}=data.session;
   const usage=(count,limit)=>limit?count+" / "+limit+" · "+Math.max(0,limit-count)+" left":count;
+  const {plans}=data.session;
+  $("plans").textContent=plans.map(p=>p.provider[0].toUpperCase()+p.provider.slice(1)+" "+
+    (p.left===null?"not known yet":p.left+"%, resets "+new Date(p.resets*1000).toLocaleString([],{weekday:"short",hour:"2-digit",minute:"2-digit"}))).join(" · ");
+  $("plans-row").hidden=!plans.length;
   $("models").textContent=usage(data.dispatches_last_24h,model_limit);
   $("locals").textContent=usage(data.local_dispatches_last_24h,local_limit);
   $("usage-note").textContent=data.truncated?"Showing up to 1,000 recent tasks and findings.":"";
@@ -790,6 +795,7 @@ function renderControl() {
       data.controller_state==="intake"?"Reading configured GitHub sources…":
       data.controller_state==="idle"?"Watching for eligible work. No task is running.":"Checking the queue for eligible work…";
   } else if(monitor) health.textContent="Monitoring the local queue.";
+  else if(data.session.idle) health.textContent="Nothing is running. "+data.session.idle+".";
   else health.textContent="Start runs the enrolled autopilot under your existing rules. Eligible changes can publish and merge.";
   renderElapsed();
   $("marker").textContent=data.controller_observed_at?
@@ -1451,7 +1457,7 @@ function lock(message="") {
   $("access-token").value="";$("filter").value="all";
   $("mode").textContent=initialMode;
   $("auth-error").textContent=message;
-  for(const id of ["timestamp","phase","health","notice","control","models","locals","side-title","feed","task-count",
+  for(const id of ["timestamp","phase","health","notice","control","plans","models","locals","side-title","feed","task-count",
     "columns","records","range","lane-note","marker","detail-id","detail-body","confirm-text","wires","path","review-count",
     "journey","review-tools","usage-note","alert-count","alerts-list","inbox-hint",
     "record-guide","ci-count","owner-title","owner-list"]) $(id).replaceChildren();

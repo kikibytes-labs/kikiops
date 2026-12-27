@@ -200,7 +200,7 @@ def waits(config, target):
         queue.allowance_free_at = lambda table, limit: Queue.allowance_free_at(queue, table, limit)
         try:
             return autonomy.outlook(queue, config, target)
-        except (ValueError, OSError, KeyError, TypeError):
+        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error):  # Also a queue that no newer version opened yet.
             return {}
 
 

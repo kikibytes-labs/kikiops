@@ -445,7 +445,7 @@ class AutopilotTests(fixtures.Fixture, unittest.TestCase):
 
     def test_refused_fix_gets_no_second_chance_from_newer_code(self):
         self.work();self.publish();autopilot.observe_candidate(self.broker(), self.fetch, sleep=NOW)
-        self.final = {'decision': 'reject', 'findings': ['Wrong']}
+        self.final = {'decision': 'changes_requested', 'findings': ['Wrong']}
         with patch.object(autonomy, '_track', return_value=False):self.work()
         self.moved();self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 1))
 

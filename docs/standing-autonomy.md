@@ -40,6 +40,15 @@ Each step starts when the one before it finishes. Only the first has a time. A
 missed start begins when the Mac next runs the command. One cycle normally uses
 three or four model runs, and the rolling daily cap still applies.
 
+To let one session go on, set `fixes_per_cycle` and `searches_per_cycle` to `0`,
+which means no fixed number. When a fix is merged, dropped or handed to you, the next
+open finding starts. When none is open, the next area is searched. The same area is
+never searched twice for the same category while its own files are unchanged. A change
+outside the area does not count. This goes on until
+nothing is left to search, `session_end` has passed, a usage limit is reached, or you
+press Stop. `max_open_fixes` and the single merge lane still apply, so pull requests
+do not pile up.
+
 Rejected work goes back with the reviewer's reason and is tried once more in a
 later cycle. After two failed attempts it is dropped. A draft whose work was sent
 back is closed, unless someone else has changed it.
@@ -47,6 +56,9 @@ back is closed, unless someone else has changed it.
 A fix counts only for findings where it changed both the code and a listed test.
 Anything else the author claimed returns to the queue. A finding the owner
 approved is always fixed alone, so the approval covers the whole change.
+
+An attempt that ended without a usable answer, for example because a reviewer's reply
+could not be read, does not count either. That finding goes to the end of the line.
 
 Interruptions are not failed attempts. A run cut short by a usage limit or low
 disk space is retried up to twice. A fix restarts if GitHub could not be reached
@@ -251,6 +263,33 @@ told which checks run only at night.
 A nightly check cannot also be a quick check, and at least one check without `paths` must
 remain for every change.
 
+## Usage limits
+
+KikiOps reads the plan's own usage before a run instead of only counting runs. **These
+limits apply to every standing policy, also one written before they existed.** To change
+them, set the two fields. `0` switches a limit off.
+
+| Left in any window | What happens |
+| --- | --- |
+| Under `usage_finish_only_percent` (30) | started fixes are finished, and no new search or fix starts |
+| Under `usage_stop_percent` (10) | that provider is not used |
+
+When a provider is not used, the other one takes over if it is authorized in the
+configuration and known to have enough left. Otherwise agent runs stop, the log says
+when the limit resets, and the first run after that continues. Tests need no plan and
+go on. A review stays a separate run, whichever provider it uses.
+
+Codex answers without a model run. Claude reports its usage only during a run, and may
+leave it out, so KikiOps keeps the latest value until its reset time. Usage that is not
+known is shown as such. The configured provider is then still used, with
+`daily_max_jobs` as the limit, but it never counts as a reason to switch to it. Paid
+use is never enabled, and a plan that reports it counts as empty. Only percentages,
+window lengths and reset times are stored.
+
+A finished fix can wait so long for a reset that its test results become too old to merge
+on. The full checks then run again, up to three times, as soon as a review can follow.
+This is no failed attempt.
+
 ## When no new work starts
 
 | Reason | It ends when |
@@ -259,8 +298,10 @@ remain for every change.
 | Those checks are queued or running | they answer, or the local job allowance frees up |
 | Those checks cannot be run on newer code | they can, which is tried once per daily cycle |
 | `max_open_fixes` fixes are in progress, including ones that wait for the base | one of them ends |
-| Today's discovery run or new fix has been used | the next daily cycle starts |
-| Every area has been examined on this code | newer code is merged |
+| This cycle's searches or fixes have been used, or `session_end` has passed | the next daily cycle starts |
+| A plan has too little left | its limit resets |
+| Two fixes in a row ended without a usable answer from an agent or a check | the next daily cycle starts, or you press **Continue now** on a finding |
+| Every area has been examined as it is now | code in one of them changes |
 | The model allowance is used up | it frees up |
 | Hosted workflows changed, or a pause | a person acts, or the next daily cycle clears an ordinary stop |
 | A step was interrupted and something of it might still run | the machine has restarted since, or a person has checked |
@@ -349,7 +390,12 @@ Name a private sibling file with the project's `autonomy_policy`. It requires
  "daily_start": "13:00", "timezone": "America/New_York"}
 ```
 
-Set `max_jobs` well above one cycle's work. Reaching it pauses the controller.
+Optional fields, with their defaults: `fixes_per_cycle` (1), `searches_per_cycle` (1),
+`usage_finish_only_percent` (30), `usage_stop_percent` (10), `nightly_start`, and
+`session_end`, such as `"07:00"`, after which nothing new starts until `daily_start`.
+
+`max_jobs` limits one session. Under a standing policy the next session simply goes on.
+Without one, reaching it pauses the controller.
 
 Credential reviews normally cover one exact commit, so any merge would block
 later model runs. Adding `"carry": "unchanged_files"` to the private review file

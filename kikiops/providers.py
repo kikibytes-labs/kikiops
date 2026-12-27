@@ -1,10 +1,11 @@
 """Agent adapter contract: a single bounded invocation returning structured JSON.
 
-No automatic provider fallback, arbitrary configured commands, credential
+No provider fallback of its own, arbitrary configured commands, credential
 creation or API-key fallback. A provider's CLI is not itself an OS security
 boundary. All adapters share the controller's durable dispatch cap.
 """
 from __future__ import annotations
+from functools import partial
 import json
 import os
 import signal
@@ -133,6 +134,77 @@ def _read_cli(command,*,env,cwd=None):
     stdout,stderr=bounded_exchange(proc,b"",15,stdout_limit=64_000,stderr_limit=64_000)
     return proc.returncode,stdout,stderr
 
+def _reply(proc,number,deadline,pending):
+    """The result of one numbered request. Notifications in between are skipped."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout,selectors.EVENT_READ)
+        while True:
+            while b"\n" in pending:
+                row,_,rest=bytes(pending).partition(b"\n");pending[:]=rest
+                message=json.loads(row)
+                if isinstance(message,dict) and message.get("id")==number:return message["result"]
+            # Checked in every round, because a stream of other messages would never let the wait run out.
+            left=deadline-time.monotonic()
+            if left<=0 or len(pending)>256_000 or not sel.select(left):raise ValueError("No usage answer")
+            chunk=os.read(proc.stdout.fileno(),65536)
+            if not chunk:raise ValueError("No usage answer")
+            pending.extend(chunk)
+
+
+def codex_usage():
+    """The plan windows Codex reports without a model run, or nothing if it does not answer."""
+    ask=lambda proc,**message:os.write(proc.stdin.fileno(),json.dumps({"jsonrpc":"2.0",**message}).encode()+b"\n")
+    try:
+        proc=subprocess.Popen(["codex","app-server"],cwd="/",env=sanitized_env(),stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+    except OSError:return []
+    with proc.stdin,proc.stdout:
+        try:
+            deadline=time.monotonic()+15;pending=bytearray()
+            ask(proc,id=1,method="initialize",params={"clientInfo":{"name":"kikiops","title":"KikiOps","version":"1"}})
+            _reply(proc,1,deadline,pending)
+            ask(proc,method="initialized")
+            ask(proc,id=2,method="account/rateLimits/read")
+            limits=_reply(proc,2,deadline,pending)["rateLimits"]
+            reached=limits.get("rateLimitReachedType") is not None
+            windows=[_window(w.get("usedPercent"),w.get("windowDurationMins"),w.get("resetsAt"))
+                     for w in (limits.get("primary"),limits.get("secondary")) if isinstance(w,dict)]
+            windows=[w for w in windows if w]
+            if reached and windows:max(windows,key=lambda w:w["used"])["used"]=100
+            return windows
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):return []
+        finally:
+            # It ends by itself once nothing more can be asked. Only a stuck one has to be stopped.
+            try:proc.stdin.close();proc.wait(timeout=3)
+            except (OSError,subprocess.TimeoutExpired):pass
+            terminate(proc)
+
+
+def _window(used,minutes,resets):
+    """One plan window without any account detail, or None if it says too little to act on."""
+    number=lambda value:type(value) in (int,float) and 0<=value<1e11
+    if not number(used) or not number(resets):return None
+    return {"used":min(used,100),"minutes":minutes if type(minutes) is int else None,"resets":resets}
+
+
+def claude_windows(events):
+    """What a run reported about the plan. A plan in paid use, or that refused, counts as empty."""
+    lengths={"five_hour":300,"seven_day":10080,"seven_day_opus":10080,"seven_day_sonnet":10080}
+    found={}
+    for event in events:
+        info=event.get("rate_limit_info")
+        if event.get("type")!="rate_limit_event" or not isinstance(info,dict):continue
+        used=info.get("utilization")
+        if info.get("status")=="rejected" or info.get("isUsingOverage") is True:used=1
+        # Documented as a fraction. Above one it can only be a percentage.
+        if type(used) not in (int,float) or not 0<=used<=100:continue
+        used=used*100 if used<=1 else used
+        kind=info.get("rateLimitType")
+        window=_window(used,lengths.get(kind) if isinstance(kind,str) else None,info.get("resetsAt"))
+        if window and (window["minutes"] not in found or window["used"]>=found[window["minutes"]]["used"]):found[window["minutes"]]=window
+    return list(found.values())
+
+
 def model_preflight(config,root,tree):
     """Recheck disposable private storage immediately before provider work."""
     if (private_metadata(root,"directory")!="private" or private_metadata(tree,"directory")!="private"
@@ -223,7 +295,7 @@ def invoke_codex(config,root,tree,schema,prompt):
 # back to ordinary print mode or bare mode (which uses API billing).
 CLAUDE_FLAGS=("--print","--restricted","--tools","--allowedTools","--disallowedTools","--strict-mcp-config",
               "--mcp-config","--no-session-persistence","--no-chrome","--disable-slash-commands",
-              "--setting-sources","--settings","--permission-mode","--max-turns","--json-schema","--output-format","--model")
+              "--setting-sources","--settings","--permission-mode","--max-turns","--json-schema","--output-format","--verbose","--model")
 CLAUDE_SUBSCRIPTIONS={"pro","max","ultra","team","enterprise"}
 
 def claude_env():
@@ -263,7 +335,7 @@ def claude_flags_available(*,cwd=None):
     return code==1 and stderr.decode(errors="replace").strip()==(
         "error: option '--max-turns <turns>' argument 'kikiops-invalid' is invalid. must be a number")
 
-def invoke_claude(config,root,tree,schema,prompt):
+def invoke_claude(config,root,tree,schema,prompt,note=None):
     """Restricted, read-only Claude Code adapter; tested only with offline fixtures.
 
     The operator must independently verify installed CLI behavior, absence of
@@ -281,19 +353,25 @@ def invoke_claude(config,root,tree,schema,prompt):
          "--disallowedTools","mcp__*","--strict-mcp-config","--mcp-config",'{"mcpServers":{}}',
          "--no-session-persistence","--no-chrome","--disable-slash-commands","--setting-sources","",
          "--settings",'{"disableAllHooks":true,"switchModelsOnFlag":false,"fallbackModel":[],"fastMode":false}',"--permission-mode","dontAsk",
-         "--max-turns",str(policy.max_turns),"--output-format","json","--json-schema",json.dumps(schema)]
+         "--max-turns",str(policy.max_turns),"--output-format","stream-json","--verbose","--json-schema",json.dumps(schema)]
     if policy.model is not None:cmd += ["--model",policy.model]
     # Never pass source or prompt text in command arguments. Work only on the
     # disposable committed source snapshot and deny connector/execution tools.
     proc=subprocess.Popen(cmd,cwd=tree,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                           start_new_session=True,env=claude_env())
-    stdout,stderr=bounded_exchange(proc,prompt.encode(),config.timeout)
+    # The stream repeats every file the agent reads.
+    stdout,_=bounded_exchange(proc,prompt.encode(),config.timeout,stdout_limit=32_000_000)
+    events=[]
+    for row in stdout.split(b"\n"):
+        try:event=json.loads(row)
+        except (ValueError,UnicodeError):continue
+        if isinstance(event,dict):events.append(event)
+    if note is not None:note(claude_windows(events))
     if proc.returncode:
         raise Pause("Claude execution, authentication or usage limit error; no automatic retry or fallback")
-    if len(stdout)>1_000_000:raise ValueError("Claude result envelope exceeds size bound")
-    try:result=json.loads(stdout)
-    except (ValueError,UnicodeError):raise ValueError("Invalid Claude result envelope") from None
-    if not isinstance(result,dict) or result.get("type")!="result" or result.get("subtype")!="success" or result.get("is_error") is not False:
+    result=next((e for e in reversed(events) if e.get("type")=="result"),None)
+    if result is None:raise ValueError("Invalid Claude result envelope")
+    if result.get("subtype")!="success" or result.get("is_error") is not False:
         raise Pause("Claude did not complete successfully; inspect privately, no automatic retry")
     if policy.model is not None:
         usage=result.get("modelUsage")
@@ -306,9 +384,9 @@ def invoke_claude(config,root,tree,schema,prompt):
     # (account IDs, raw results and estimated costs) must never enter reports.
     return value
 
-def resolve_adapter(name):
+def resolve_adapter(name,note=None):
     # Extensible in reviewed source, not executable paths or shell strings in
     # private project configs. Every adapter obeys the same invocation contract.
-    adapters={"codex":invoke_codex,"claude":invoke_claude}
+    adapters={"codex":invoke_codex,"claude":partial(invoke_claude,note=note) if note else invoke_claude}
     if name not in adapters:raise ValueError("Unsupported agent adapter")
     return adapters[name]

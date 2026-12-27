@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import signal
 import tempfile
+from . import usage
 from .config import Config, Project, ROLES, load, provider_for, provider_authorized, live_providers_authorized
 from .controller import drain, ingest
 from .dashboard import serve
@@ -23,7 +24,7 @@ from .validation_queue import enqueue_validation, execute_queued
 from .remote_policy import inspect as inspect_remote_policy
 from .merge_readiness import assess as assess_merge_readiness
 from .host_security import observe as observe_host
-from .providers import claude_auth_check, claude_flags_available
+from .providers import claude_auth_check, claude_flags_available, codex_usage
 
 def stop_signal(signum, frame):
     raise KeyboardInterrupt
@@ -599,8 +600,8 @@ def main(argv=None):
                     raise ValueError("Explicit live_analysis and existing-allowance opt-in required for each configured provider")
                 previous=signal.signal(signal.SIGTERM,stop_signal)
                 try:
-                    n,why=drain(q,cfg,lambda t:run_analysis(t,cfg),watch=a.watch,intake=a.sync,live=True,background=a.background,
-                                local_runner=(lambda t:execute_queued(t,cfg)) if cfg.local_validation_queue_enabled else None)
+                    n,why=drain(q,cfg,lambda t:run_analysis(t,cfg,note=lambda windows:usage.store(q,"claude",windows)),watch=a.watch,intake=a.sync,live=True,background=a.background,
+                                local_runner=(lambda t:execute_queued(t,cfg)) if cfg.local_validation_queue_enabled else None,read_usage=codex_usage)
                 finally:
                     signal.signal(signal.SIGTERM,previous)
                 print(f"Dispatched {n} task(s); {why}")

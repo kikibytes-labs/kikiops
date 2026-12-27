@@ -5,6 +5,8 @@ import os
 import subprocess
 from .providers import AgentMayRun
 from .runner import Pause, validate
+from . import usage
+from .autonomy import policy, provider_of
 from .config import live_providers_authorized, provider_for
 from .proposal import ProposalOutcome
 from .store import controller_lock
@@ -100,8 +102,16 @@ def check_and_continue(queue, config):
         if project.autonomy_policy:record(queue,project.name,"You asked to continue after an interrupted step. Nothing of it was still running.")
     return True
 
+def _standing(config):
+    """Whether a standing policy runs a project. Its host starts the next session by itself, within the same limits."""
+    for project in config.projects.values():
+        try:
+            if policy(project):return True
+        except (ValueError,OSError):continue
+    return False
+
 def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep, live=False, background=False,
-          local_runner=None,local_only=False):
+          local_runner=None,local_only=False,read_usage=None):
     """Dispatch independent ready tasks; background mode uses the durable rolling allowance."""
     if background and (not live or not watch or not config.background_enabled or not live_providers_authorized(config)):
         raise ValueError("Background dispatch requires explicit live and allowance opt-in")
@@ -141,6 +151,11 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         queue.pause(str(error))
                         return stop("intake quota blocked")
                     next_sync=time.monotonic()+config.poll_seconds
+                if live and read_usage is not None:
+                    try:usage.refresh(queue,config,read_usage)
+                    except Pause as error:
+                        queue.pause(str(error),recovery=True)
+                        return stop("paused")
                 if local_limit is not None and (live or local_only):
                     from .correction import advance_continuations,advance_publications,advance_integrations
                     from .autonomy import advance_autonomy
@@ -152,7 +167,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     if queue.control("paused")=="1":return stop("paused")
                     # A newly enrolled stage may be ready at once; each stage is enrolled only once.
                     if progressed:continue
-                task=queue.claim(config.daily_max_jobs if live else None,local_limit=local_limit,model_allowed=not local_only)
+                following=queue.next_model_task() if live else None
+                usable=following is None or provider_of(queue,config,following) is not None
+                task=queue.claim(config.daily_max_jobs if live else None,local_limit=local_limit,model_allowed=not local_only and usable)
                 if task is None:
                     if queue.control("paused")=="1":
                         return stop("paused")
@@ -164,10 +181,12 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     model_capped=live and queue.usage_count()>=config.daily_max_jobs
                     if model_capped and not watch:
                         return stop("model allowance exhausted")
-                    if queue.local_ready_count() and not sources and not model_capped:
+                    if not usable and not watch:
+                        return stop("plan usage low")
+                    if queue.local_ready_count() and not sources and not model_capped and usable:
                         return stop("local validation pending approval or capacity")
                     if watch:
-                        queue.heartbeat("budget_wait" if model_capped else "idle")
+                        queue.heartbeat("budget_wait" if model_capped or not usable else "idle")
                         sleep(config.poll_seconds)
                         continue
                     return stop("queue exhausted")
@@ -183,7 +202,9 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                         if local_limit is None:raise ValueError("Local validation not enabled")
                         queue.finish_local_validation(task["id"],local_runner(task))
                         continue
-                    if live:queue.record_provider(task,provider_for(config.projects[task["project"]],task["role"]))
+                    if live:
+                        task["provider"]=provider_of(queue,config,task) or provider_for(config.projects[task["project"]],task["role"])
+                        queue.record_provider(task,task["provider"])
                     report=runner(task)
                     if isinstance(report,ProposalOutcome):
                         queue.finish_proposal(task["id"],validate(report.report),report.manifest)
@@ -218,7 +239,7 @@ def drain(queue, config, runner, *, watch=False, intake=False, sleep=time.sleep,
                     queue.finish(task["id"],"failed",{"summary":f"Task failed validation/execution ({type(error).__name__}); inspect local configuration and evidence."})
             if local_only:
                 return stop("local session job cap reached")
-            queue.pause("Configured session job cap reached")
+            if not live or not _standing(config):queue.pause("Configured session job cap reached")
             return stop("job cap reached")
         finally:
             queue.heartbeat("stopped",stop_reason)

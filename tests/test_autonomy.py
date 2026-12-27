@@ -8,7 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from kikiops import autonomy, correction, integration
+from kikiops import autonomy, correction, integration, usage
+from kikiops.config import ProviderPolicy
 from kikiops.controller import drain
 from kikiops.integration import tree_entries, workflow_digest
 from kikiops.local_validation import digest, validate_plan
@@ -439,7 +440,7 @@ class AutonomyTests(Fixture, unittest.TestCase):
     def test_an_author_answer_without_usable_wording_fields_is_refused(self):
         for bad in ({'title': 7, 'problems': []}, {'title': 'Fine', 'problems': 'x'}, {'title': 'Fine', 'problems': [{'finding': 9, 'wrong': 'x'}]}, {'title': 'Fine', 'problems': [{'finding': 1, 'wrong': 5}]},
                     {'title': 'Fine', 'problems': [{'finding': 1, 'wrong': 'x', 'extra': 'y'}]}, {'title': 'Fine', 'problems': [{'finding': 1, 'wrong': 'x'}]*2}):
-            with self.subTest(bad=bad):self.setUp();self.wording = bad;self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 1))
+            with self.subTest(bad=bad):self.setUp();self.wording = bad;self.work();self.assertEqual((self.findings()[0]['status'], self.findings()[0]['attempts']), ('open', 0))
         # Words left out are no reason to lose a right fix.
         self.setUp();self.wording = {'title': ' ', 'problems': []};self.work();self.assertEqual((self.outbox()['title'], self.outbox()['wrong']), ('Fix: The value is one instead of two', ['The value is one instead of two']))
 
@@ -1095,6 +1096,217 @@ class AutonomyTests(Fixture, unittest.TestCase):
         for bad in ({**row, 'blob_sha256': '2'*64}, {**row, 'path': 'b.txt'}, {**row, 'rule': 'other'}):
             with self.assertRaises(ValueError):check({**review, 'carry': 'unchanged_files'}, findings=[bad])
         with self.assertRaises(ValueError):check({**review, 'carry': 'anything'})
+
+
+class SessionTests(Fixture, unittest.TestCase):
+    """How far one session goes on, and how the plans' own usage limits it."""
+    def spent(self, provider, used, hours=3, minutes=300):
+        usage.store(self.q, provider, [{'used': used, 'minutes': minutes, 'resets': time.time()+hours*3600}])
+
+    def both(self):
+        ready = ProviderPolicy(True, True, True)
+        self.cfg = replace(self.cfg, providers={'codex': ready, 'claude': ready}, live_analysis=True)
+
+    def providers(self):
+        """Who ran each agent of this test, without the inherited fixture's own runs."""
+        return [r[0] for r in self.q.db.execute('SELECT e.provider FROM executions e JOIN tasks t ON t.id=e.task_id WHERE t.created>? AND e.provider IS NOT NULL', (time.time()-100000,))]
+
+    def test_a_session_searches_every_area_once_when_no_number_is_fixed(self):
+        self.found = [];self.set_rules(areas=['src', 'other', 'more']);self.work()
+        self.assertEqual(self.calls, ['discovery'])
+        self.set_rules(searches_per_cycle=2);self.work();self.assertEqual(len(self.calls), 2)
+        self.set_rules(searches_per_cycle=0);self.work();self.work()
+        self.assertEqual(self.calls, ['discovery']*3)
+        self.assertEqual(self.q.db.execute('SELECT count(DISTINCT area) FROM discovery_runs').fetchone()[0], 3)
+        self.assertEqual(autonomy.outlook(self.q, self.cfg, self.project)['idle'], 'Every area has been searched on this code')
+
+    def test_the_next_finding_starts_the_same_day_once_the_first_is_merged(self):
+        from kikiops.autopilot import integrate
+        other = candidate(title='Another problem', evidence={**candidate()['evidence'], 'observed': 'Value is three'})
+        self.found = [candidate(), other];self.addressed = [1]
+        self.set_rules(fixes_per_cycle=0, searches_per_cycle=0, areas=['src', 'other']);self.work()
+        self.assertEqual([f['status'] for f in self.findings()], ['fixing', 'open'])
+        # One fix at a time, and no new search while a finding is still open.
+        self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+        self.publish();self.observed();self.restart();self.work()
+        self.assertTrue(integrate(self.broker(), 'push_pull_request_only', sleep=lambda _: None));self.addressed = [2];self.work()
+        self.assertEqual([f['status'] for f in self.findings()][0], 'merged')
+        # The Mac brings the merged code in, and the next fix to the same file starts on it.
+        self.remote('update-ref', 'refs/heads/merged', self.candidate);self.git('fetch', '-q', str(self.remote_repo), 'refs/heads/merged')
+        self.git('update-ref', 'refs/heads/main', 'FETCH_HEAD');self.work()
+        self.assertEqual(self.calls[:5], ['discovery', 'author', 'review', 'final', 'author'])
+
+    def test_nothing_new_starts_after_the_end_time(self):
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        at = lambda hours:f"{datetime.now(ZoneInfo('America/New_York'))+timedelta(hours=hours):%H:%M}"
+        self.set_rules(daily_start=at(-3), session_end=at(-1), fixes_per_cycle=0, searches_per_cycle=0);self.work()
+        self.assertEqual(self.calls, [])
+        self.assertIn('next daily cycle', autonomy.outlook(self.q, self.cfg, self.project)['idle'])
+        self.set_rules(session_end=at(1));self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+
+    def test_under_the_first_limit_started_work_ends_and_nothing_new_starts(self):
+        real = self.model
+        def model(*a):
+            answer = real(*a)
+            if self.calls[-1] == 'author':self.spent('codex', 75)
+            return answer
+        self.model = model;self.set_rules(fixes_per_cycle=0, searches_per_cycle=0, areas=['src', 'other']);self.work();self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+        self.q.db.execute("UPDATE discovered_findings SET status='dropped'");self.work()
+        self.assertEqual(self.calls.count('discovery'), 1)
+        self.assertEqual(len([x for x in self.log() if '25% of its plan left' in x]), 1)
+        self.assertRegex(autonomy.outlook(self.q, self.cfg, self.project)['idle'], r'^Waits for AI usage\. Codex has 25% left and resets .*\. New work needs 30%$')
+        # The reset ends it without anyone doing anything.
+        self.q.control('usage:codex', json.dumps([{'used': 75, 'minutes': 300, 'resets': time.time()-1}]));self.work()
+        self.assertEqual(self.calls.count('discovery'), 2)
+
+    def test_an_almost_empty_plan_stops_runs_but_not_checks_and_a_later_run_goes_on(self):
+        real = self.model
+        def model(*a):
+            answer = real(*a)
+            if self.calls[-1] == 'author':self.spent('codex', 95)
+            return answer
+        self.model = model
+        self.assertEqual(self.work()[1], 'plan usage low');self.assertEqual(self.work()[1], 'plan usage low')
+        self.assertEqual(self.calls, ['discovery', 'author']);self.assertNotEqual(self.q.control('paused'), '1')
+        self.assertEqual(len([x for x in self.log() if '5% of its plan left' in x]), 1)
+        self.q.control('usage:codex', '[]');self.model = real;self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+
+    def test_another_provider_takes_over_only_when_allowed_and_known_to_have_enough(self):
+        self.spent('codex', 95);self.spent('claude', 20)
+        self.assertEqual(self.work()[0], 0)  # Claude is not authorized here.
+        self.both();self.spent('claude', 95);self.assertEqual(self.work()[0], 0)
+        self.q.control('usage:claude', '[]');self.assertEqual(self.work()[0], 0)
+        self.assertEqual(self.providers(), [])
+        self.spent('claude', 20);self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review']);self.assertEqual(set(self.providers()), {'claude'})
+
+    def test_unknown_usage_is_not_treated_as_empty(self):
+        self.assertIsNone(usage.left(self.q, 'codex'));self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review']);self.assertEqual(set(self.providers()), {'codex'})
+
+    def test_the_plan_is_read_again_for_every_run_and_a_failed_reading_keeps_a_low_one(self):
+        self.both();reads = []
+        def read():
+            reads.append(len(self.calls));return [{'used': 10, 'minutes': 300, 'resets': time.time()+3600}]
+        run = lambda reader:drain(self.q, self.cfg, lambda task: run_analysis(task, self.cfg, invoke=self.model), live=True, local_runner=self.run_task, read_usage=reader)
+        run(read);self.assertEqual(self.calls, ['discovery', 'author', 'review'])
+        self.assertTrue({0, 1, 2} <= set(reads), reads)
+        self.spent('codex', 95);self.q.control('usage_read', '0');run(lambda: [])
+        self.assertEqual(usage.left(self.q, 'codex'), 5)
+
+    def several(self, n):
+        return [candidate(title=f'Problem {i}', evidence={**candidate()['evidence'], 'observed': f'Value {i}'}) for i in range(n)]
+
+    def silent_reviewer(self):
+        real = self.answer
+        self.answer = lambda keys: {**real(keys), 'verdict': 'nonsense'} if 'verdict' in keys else real(keys)
+        return real
+
+    def test_two_attempts_in_a_row_without_an_answer_stop_new_fixes_and_drop_nothing(self):
+        self.found = self.several(6);self.set_rules(fixes_per_cycle=0, searches_per_cycle=0, max_waiting_findings=20);real = self.silent_reviewer()
+        for _ in range(3):self.work()
+        self.assertEqual(self.calls.count('author'), 2)
+        self.assertEqual([(f['status'], f['attempts'], f['restarts']) for f in self.findings()], [('open', 0, 0)]*6)
+        self.assertEqual(len([x for x in self.log() if 'without a usable answer' in x]), 1)
+        view = autonomy.outlook(self.q, self.cfg, self.project)
+        self.assertRegex(view['idle'], r'^Two fixes in a row ended without a usable answer\. Waits for the next daily cycle (tomorrow )?at 13:00$')
+        # Continue now passes it for that finding, and an answer shows that things work again.
+        self.answer = real;last = self.findings()[-1]['id'];self.addressed = [last]
+        self.assertTrue(autonomy.put_first(self.q, self.project, last));self.assertEqual(autonomy.outlook(self.q, self.cfg, self.project)['open'][last], 'Next up')
+        self.work();self.assertEqual(self.calls[-2:], ['author', 'review']);self.assertEqual([f['id'] for f in self.findings('fixing')], [last])
+
+    def test_a_new_day_tries_again_after_two_attempts_without_an_answer(self):
+        self.found = self.several(1);self.set_rules(fixes_per_cycle=0, searches_per_cycle=0);self.silent_reviewer()
+        self.work();self.assertEqual(self.calls.count('author'), 2);self.next_day()
+        self.q.control('faults:fixture', json.dumps([2, time.time()-200000]));self.work()
+        # The same finding again is new work every time, and is still not dropped.
+        self.assertEqual(self.calls.count('author'), 4);self.assertEqual(self.findings()[0]['status'], 'open')
+
+    def test_a_finding_that_never_gets_a_usable_answer_ends_and_searches_go_on(self):
+        self.found = self.several(1);self.set_rules(fixes_per_cycle=0, searches_per_cycle=0, areas=['src', 'other']);self.silent_reviewer()
+        for day in range(3):
+            self.q.control('faults:fixture', '[0, 0]');self.work();self.next_day()
+        self.assertEqual((self.findings()[0]['status'], self.calls.count('author')), ('dropped', 6))
+        self.assertTrue(autonomy.gave_up(self.q.db.execute('SELECT * FROM discovered_findings').fetchone()))  # So the page offers Try again.
+        self.found = [];self.work();self.assertGreater(self.calls.count('discovery'), 1)
+
+    def test_a_reviewer_who_refuses_with_reasons_is_an_answer(self):
+        self.found = self.several(1);self.set_rules(fixes_per_cycle=0, searches_per_cycle=0)
+        self.review = {'verdict': 'send_back', 'findings': ['The other caller breaks.']};self.work()
+        self.assertEqual([(f['status'], f['attempts']) for f in self.findings()], [('dropped', 2)])
+        self.assertFalse([x for x in self.log() if 'without a usable answer' in x])
+
+    def test_a_blocked_check_is_no_answer_either(self):
+        self.found = self.several(1);self.set_rules(fixes_per_cycle=0, searches_per_cycle=0)
+        with patch.object(corrections.FixtureExecutor, 'run', lambda *a, **k: {'status': 'blocked', 'exit_code': None, 'detail': 'Engine unavailable', 'cleanup_confirmed': True}):self.work()
+        self.assertEqual([(f['status'], f['attempts']) for f in self.findings()], [('open', 0)])
+
+    def test_reaching_the_session_cap_lets_the_next_session_go_on(self):
+        self.found = [];self.set_rules(areas=['a', 'b', 'c'], searches_per_cycle=0);small = replace(self.cfg, max_jobs=2)
+        self.assertEqual(self.work(small)[1], 'job cap reached');self.assertNotEqual(self.q.control('paused'), '1')
+        self.work(small);self.assertEqual(self.calls, ['discovery']*3)
+
+    def test_an_area_is_searched_again_only_when_its_own_content_changed(self):
+        def push(name, text):
+            (self.repo/name).parent.mkdir(exist_ok=True);(self.repo/name).write_text(text);self.git('add', '.');self.git('commit', '-qm', 'Change '+name)
+        push('one/x.txt', '1\n');push('two/x.txt', '1\n');self.found = [];self.set_rules(areas=['one', 'two'], searches_per_cycle=0)
+        self.work();self.assertEqual(len(self.calls), 2)
+        push('readme.txt', 'other\n');self.work();self.assertEqual(len(self.calls), 2)
+        push('two/x.txt', '2\n');self.work();self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.q.db.execute('SELECT area FROM discovery_runs ORDER BY task DESC LIMIT 1').fetchone()[0], 'two')
+
+    def test_a_search_that_new_code_overtook_was_no_search(self):
+        for area in ('one', 'two'):(self.repo/area).mkdir();(self.repo/area/'x.txt').write_text('1\n')
+        self.git('add', '.');self.git('commit', '-qm', 'Areas');self.found = [];self.set_rules(areas=['one', 'two']);autonomy.advance_autonomy(self.q, self.cfg)
+        (self.repo/'readme.txt').write_text('new\n');self.git('add', '.');self.git('commit', '-qm', 'Pushed meanwhile');self.work()
+        # So the same area is still first in line.
+        states = [tuple(r) for r in self.q.db.execute("SELECT r.area,t.status FROM discovery_runs r JOIN tasks t ON t.id=r.task ORDER BY t.id")]
+        self.assertEqual((states, self.calls), ([('one', 'superseded'), ('one', 'complete')], ['discovery']))
+
+    def test_test_results_that_grew_old_while_waiting_are_renewed_without_a_failed_attempt(self):
+        self.work();self.publish();self.observed();self.spent('codex', 95, hours=120)
+        self.assertEqual(self.work()[1], 'plan usage low')
+        for path in (self.q.state/'validation').glob('*.json'):
+            receipt = json.loads(path.read_text())
+            if receipt.get('finished_at'):path.write_text(json.dumps({**receipt, 'started_at': receipt['started_at']-5*86400, 'finished_at': receipt['finished_at']-5*86400}))
+        # Nothing runs again while the review could not follow.
+        self.work();self.assertFalse(self.q.db.execute("SELECT 1 FROM events WHERE kind='rechecked'").fetchone())
+        self.q.control('usage:codex', '[]');self.work()
+        self.assertEqual(self.calls, ['discovery', 'author', 'review', 'final'])
+        found = self.findings()[0];self.assertEqual((found['status'], found['attempts'], found['restarts']), ('fixing', 0, 0))
+        self.assertEqual(self.q.db.execute('SELECT status FROM correction_integrations').fetchone()[0], 'exported')
+        self.assertEqual(len([x for x in self.log() if 'became too old' in x]), 1)
+
+    def test_a_refusal_stays_a_refusal_however_old_the_test_results_get(self):
+        self.final = {'decision': 'changes_requested', 'findings': ['It breaks the other caller.']};self.work();self.publish();self.observed()
+        real = corrections.correction.advance_integrations
+        def stopped(queue, config):
+            # The session ends between the reviewer's answer and what follows from it.
+            if 'final' in self.calls:raise KeyboardInterrupt
+            return real(queue, config)
+        with patch('kikiops.correction.advance_integrations', side_effect=stopped), self.assertRaises(KeyboardInterrupt):self.work()
+        for path in (self.q.state/'validation').glob('*.json'):
+            receipt = json.loads(path.read_text())
+            if receipt.get('finished_at'):path.write_text(json.dumps({**receipt, 'started_at': receipt['started_at']-2*86400, 'finished_at': receipt['finished_at']-2*86400}))
+        self.final = {};self.work();self.assertEqual(self.calls.count('final'), 1)
+        self.assertEqual([(f['status'], f['attempts']) for f in self.findings()], [('open', 1)])
+
+    def test_an_area_above_another_one_is_known_by_its_own_content(self):
+        (self.repo/'one/sub').mkdir(parents=True);(self.repo/'one/sub/x.txt').write_text('1\n');self.git('add', '.');self.git('commit', '-qm', 'Areas')
+        held = lambda:autonomy._contents(self.project, self.git('rev-parse', 'HEAD'), ['one', 'one/sub', 'gone']);before = held()
+        self.assertEqual((len({before['one'], before['one/sub']}), before['gone']), (2, 'missing'))
+        (self.repo/'unrelated.txt').write_text('1\n');self.git('add', '.');self.git('commit', '-qm', 'Elsewhere');self.assertEqual(held(), before)
+
+    def test_the_new_fields_are_checked(self):
+        for bad in ({'fixes_per_cycle': -1}, {'searches_per_cycle': True}, {'session_end': '7'}, {'usage_stop_percent': 40}, {'usage_finish_only_percent': 101}):
+            rules = dict(self.rules);self.set_rules(**bad)
+            with self.assertRaises(ValueError):autonomy.policy(self.project)
+            self.rules = rules
+        self.set_rules();self.assertEqual({k: autonomy.policy(self.project)[k] for k in autonomy.OPTIONAL}, autonomy.OPTIONAL)
 
 
 if __name__ == '__main__':unittest.main()

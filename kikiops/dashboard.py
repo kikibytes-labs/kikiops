@@ -248,9 +248,10 @@ def project_view(snapshot, status="all", page=0, task_id=0, review_id=0, *, live
     control = snapshot["control"]
     paused = control.get("paused")=="1"
     limits = snapshot.get("limits",[None,None])
+    waits = snapshot.get("waits") or {}
     public = lambda task:{k:task[k] for k in PUBLIC}
     return dict(session=dict(mode="autopilot" if live else "monitor", phase=("stopping" if paused else "running") if alive else "stopped",
-                             model_limit=limits[0], local_limit=limits[1], operator_paused=control.get("operator_paused")=="1"),
+                             model_limit=limits[0], local_limit=limits[1], plans=waits.get("usage",[]), idle=waits.get("idle",""), operator_paused=control.get("operator_paused")=="1"),
                 counts=Counter(t["status"] for t in ordered), paused=paused, running=public(running)|{"updated":running["updated"]} if running else None,
                 controller_state=control.get("controller_state","unknown"), controller_observed_at=control.get("controller_observed_at"),
                 recovery_pending=control.get("recovery_pending")=="1", controller_stop_reason=None,

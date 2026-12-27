@@ -17,7 +17,7 @@ from .config import integer, read_private
 from .github import SHA, Unreachable
 from .store import controller_lock
 
-PASSES = 30
+PASSES = 500  # Several per fix. Every one but the last made progress.
 POLL_SECONDS = 20
 SESSION_SECONDS = 8*60*60
 SETTLE_SECONDS = 15

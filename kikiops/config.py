@@ -254,7 +254,7 @@ def load(path: Path) -> Config:
                   integer(raw.get("timeout_seconds", 600), 10, 3600, "timeout_seconds"),
                   integer(raw.get("poll_seconds", 60), 5, 3600, "poll_seconds"), enabled, extra, allow_usage,
                   integer(raw.get("daily_max_jobs", 5), 1, 100, "daily_max_jobs"), live_proposals, background_enabled,
-                  local_queue,integer(raw.get("daily_max_local_jobs",2),1,20,"daily_max_local_jobs"),providers)
+                  local_queue,integer(raw.get("daily_max_local_jobs",2),1,200,"daily_max_local_jobs"),providers)
     if background_enabled and not live_providers_authorized(cfg):
         raise ValueError("Background service requires explicit approval for every configured agent provider")
     return cfg
